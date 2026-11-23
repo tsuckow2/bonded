@@ -209,21 +209,53 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     /// App messages (NETunnelProviderSession.sendProviderMessage).
     /// The app asks for the session snapshot with the UTF-8 message
-    /// "snapshot"; the reply is the snapshot JSON. Anything else gets
-    /// a nil reply. 4.98 uses this for the Paths and Relayed cards.
+    /// "snapshot"; the reply is the snapshot JSON. Path controls
+    /// arrive as JSON — {"action":"pausePath","pathIndex":N,
+    /// "paused":true} or {"action":"resetPath","pathIndex":N} — and
+    /// the reply is {"ok":true} or {"ok":false}. Session calls
+    /// (snapshot, pause, reset) all serialize on sessionQueue, per
+    /// the FFI header's contract. Anything else gets a nil reply.
+    /// The app's FFI copy has no session, so pause/reset can only
+    /// reach the session this way (4.103, 10c).
     override func handleAppMessage(
         _ messageData: Data,
         completionHandler: ((Data?) -> Void)?
     ) {
+        guard let message = String(data: messageData, encoding: .utf8) else {
+            completionHandler?(nil)
+            return
+        }
+        if message == "snapshot" {
+            sessionQueue.async {
+                completionHandler?(BondedFFI.snapshot()?.data(using: .utf8))
+            }
+            return
+        }
         guard
-            let message = String(data: messageData, encoding: .utf8),
-            message == "snapshot"
+            let data = message.data(using: .utf8),
+            let object = try? JSONSerialization.jsonObject(with: data),
+            let dict = object as? [String: Any],
+            let action = dict["action"] as? String,
+            let pathIndex = (dict["pathIndex"] as? NSNumber)?.uint32Value
         else {
             completionHandler?(nil)
             return
         }
         sessionQueue.async {
-            completionHandler?(BondedFFI.snapshot()?.data(using: .utf8))
+            let ok: Bool
+            switch action {
+            case "pausePath":
+                ok = BondedFFI.pausePath(
+                    pathIndex, paused: (dict["paused"] as? Bool) ?? true)
+            case "resetPath":
+                ok = BondedFFI.resetPath(pathIndex)
+            default:
+                completionHandler?(nil)
+                return
+            }
+            let reply: [String: Any] = ["ok": ok]
+            completionHandler?(
+                try? JSONSerialization.data(withJSONObject: reply, options: []))
         }
     }
 

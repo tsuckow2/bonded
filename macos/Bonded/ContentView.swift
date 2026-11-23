@@ -21,6 +21,12 @@
 // NO_SESSION. Wiring them needs the provider's handleAppMessage
 // to accept pause/reset messages (follow-up, not this slice).
 // The grade chip tap shows the grade detail instead.
+//
+// UPDATE (4.103, 10c): wired. The provider's handleAppMessage now
+// accepts {"action":"pausePath"/"resetPath","pathIndex":N} and the
+// app sends them from TunnelManager.pausePath/resetPath; path rows
+// expose them as a context menu (the macOS analog of Android's
+// long-press). The grade chip tap still shows the grade detail.
 
 import SwiftUI
 
@@ -153,9 +159,14 @@ struct ContentView: View {
 
 /// Direct transports, one row each: label, kind, RTT, loss,
 /// bytes, grade chip, Active/Paused chips. Mirrors Android's
-/// _PathRow. The network label is "Path N": the C-ABI snapshot
-/// has no network summaries, so the Wi-Fi/Cellular label Android
-/// shows is not available here (follow-up in the FFI).
+/// _PathRow: the title is the network label ("Wi-Fi", "Cellular",
+/// "Ethernet", or "Path N" with no network summary) and the detail
+/// line leads with the bind address when one is known. The network
+/// summaries come from the app's NetworkPathMonitor
+/// (TunnelManager.swift), not the C-ABI snapshot — the Rust core
+/// has no interface-to-kind mapping (4.103, 10b). Right-click
+/// (control-click) a direct path row for Pause/Resume and Reset,
+/// the macOS analog of Android's long-press menu (4.103, 10c).
 struct PathsCard: View {
     @EnvironmentObject var tunnel: TunnelManager
 
@@ -175,7 +186,16 @@ struct PathsCard: View {
                     ForEach(snapshot.directPaths, id: \.gradeKey) { path in
                         PathRow(
                             path: path,
-                            grade: tunnel.gradeTracker.gradeFor(path.gradeKey))
+                            grade: tunnel.gradeTracker.gradeFor(path.gradeKey),
+                            network: snapshot.describePath(path.pathIndex),
+                            onPauseResume: {
+                                guard let index = path.pathIndex else { return }
+                                tunnel.pausePath(index, paused: !path.paused)
+                            },
+                            onReset: {
+                                guard let index = path.pathIndex else { return }
+                                tunnel.resetPath(index)
+                            })
                     }
                 } else {
                     Text("No session — connect to see paths.")
@@ -190,14 +210,20 @@ struct PathsCard: View {
 struct PathRow: View {
     let path: PathStat
     let grade: TransportGrade?
+    /// (label, bind address) from the snapshot's network summaries,
+    /// e.g. ("Wi-Fi", "192.168.1.140"); ("Path N", nil) with no
+    /// summary.
+    let network: (label: String, address: String?)
+    let onPauseResume: () -> Void
+    let onReset: () -> Void
     @State private var showingGradeDetail = false
 
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
-            Image(systemName: "arrow.triangle.2.circlepath")
+            Image(systemName: iconName)
                 .foregroundStyle(path.active ? .teal : .gray)
             VStack(alignment: .leading, spacing: 2) {
-                Text("Path \(path.pathIndex ?? -1)")
+                Text(network.label)
                     .fontWeight(.semibold)
                 Text(detailLine)
                     .font(.caption)
@@ -230,10 +256,40 @@ struct PathRow: View {
             }
         }
         .padding(.vertical, 4)
+        .contextMenu {
+            // Direct paths only: peer-relay transports have no
+            // supervisor path index, so they get no menu — same as
+            // Android, where onLongPress is null for relays.
+            if path.isDirect {
+                Button(path.paused ? "Resume path" : "Pause path") {
+                    onPauseResume()
+                }
+                Button("Reset path", role: .destructive) {
+                    onReset()
+                }
+            }
+        }
+    }
+
+    /// The icon follows the network label, like Android's _PathRow
+    /// (wifi / cellular / fallback route icon).
+    private var iconName: String {
+        switch network.label {
+        case "Wi-Fi":
+            return "wifi"
+        case "Cellular":
+            return "antenna.radiowaves.left.and.right"
+        default:
+            return "arrow.triangle.2.circlepath"
+        }
     }
 
     private var detailLine: String {
-        var parts: [String] = [path.kind]
+        var parts: [String] = []
+        if let address = network.address {
+            parts.append(address)
+        }
+        parts.append(path.kind)
         if path.lastRttMs > 0 {
             parts.append("\(path.lastRttMs) ms")
         }

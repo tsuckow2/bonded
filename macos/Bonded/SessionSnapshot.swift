@@ -26,6 +26,22 @@
 // therefore label direct paths "Path N" plus the transport kind.
 // Filling that gap needs a snapshot change in the FFI (follow-up,
 // not this slice).
+//
+// UPDATE (4.103, 10b): the gap is filled in the app layer, not the
+// FFI — and that is the right layer. The network kind lives only in
+// the platform shell on Android too: AndroidNetworkPathManager
+// (Kotlin) reads ConnectivityManager/NetworkCapabilities
+// (TRANSPORT_WIFI / TRANSPORT_CELLULAR / TRANSPORT_ETHERNET) and
+// BondedVpnService attaches "wifi:192.168.1.140"-style summaries to
+// the snapshot JSON before Dart sees it. The Rust core knows only
+// bind addresses (bare IPs) and has no interface-to-kind mapping on
+// any platform, so no FFI change can supply the kind. On macOS the
+// equivalent source is the Network framework (NWPathMonitor); the
+// app's NetworkPathMonitor (TunnelManager.swift) builds the same
+// "kind:address" summaries and attaches them to the parsed snapshot
+// (withNetworkSummaries) before the UI sees it. describePath below
+// is the Swift port of Dart's describePath in
+// android/lib/models/session_status.dart.
 
 import Foundation
 
@@ -195,6 +211,12 @@ struct SessionSnapshot: Equatable {
     let peerShareError: String?
     let paths: [PathStat]
     let interception: InterceptionInfo?
+    /// "kind:address" network summaries, one per direct path index,
+    /// in Android's shape (e.g. "wifi:192.168.1.140"). The Rust
+    /// snapshot has no such field — the app layer attaches them
+    /// (NetworkPathMonitor, TunnelManager.swift) before the UI sees
+    /// the snapshot. Empty when the monitor has no reading yet.
+    let networkPathSummaries: [String]
 
     static let empty = SessionSnapshot(
         state: "",
@@ -214,7 +236,8 @@ struct SessionSnapshot: Equatable {
         lastError: nil,
         peerShareError: nil,
         paths: [],
-        interception: nil)
+        interception: nil,
+        networkPathSummaries: [])
 
     var isConnected: Bool { state == "connected" }
     var isConnecting: Bool { state == "connecting" }
@@ -253,6 +276,66 @@ struct SessionSnapshot: Equatable {
     var lossDisplay: String {
         guard let rate = lossRate else { return "—" }
         return String(format: "%.1f%%", rate * 100)
+    }
+
+    /// Human (label, address) for a path's network from its
+    /// summary, e.g. ("Wi-Fi", "192.168.1.140"). Falls back to
+    /// "Path N". Port of Dart's describePath in
+    /// android/lib/models/session_status.dart; a bare kind with no
+    /// address ("wifi") still yields its label.
+    func describePath(_ pathIndex: Int?) -> (label: String, address: String?) {
+        if let pathIndex = pathIndex,
+           pathIndex >= 0,
+           pathIndex < networkPathSummaries.count
+        {
+            let summary = networkPathSummaries[pathIndex]
+            if let split = summary.firstIndex(of: ":") {
+                let kind = String(summary[..<split])
+                let label: String
+                switch kind.lowercased() {
+                case "wifi": label = "Wi-Fi"
+                case "cellular": label = "Cellular"
+                case "ethernet": label = "Ethernet"
+                default: label = kind
+                }
+                return (label, String(summary[summary.index(after: split)...]))
+            }
+            if !summary.isEmpty {
+                switch summary.lowercased() {
+                case "wifi": return ("Wi-Fi", nil)
+                case "cellular": return ("Cellular", nil)
+                case "ethernet": return ("Ethernet", nil)
+                default: return (summary, nil)
+                }
+            }
+        }
+        return ("Path \(pathIndex ?? -1)", nil)
+    }
+
+    /// Copy of this snapshot with the network summaries attached
+    /// (the app layer's NetworkPathMonitor supplies them; the Rust
+    /// snapshot JSON carries none).
+    func withNetworkSummaries(_ summaries: [String]) -> SessionSnapshot {
+        SessionSnapshot(
+            state: state,
+            serverAddress: serverAddress,
+            activeTransport: activeTransport,
+            transportCount: transportCount,
+            peerRelayCount: peerRelayCount,
+            outboundBytes: outboundBytes,
+            inboundBytes: inboundBytes,
+            relayedUpBytes: relayedUpBytes,
+            relayedDownBytes: relayedDownBytes,
+            relayedPeers: relayedPeers,
+            heartbeatPingsSent: heartbeatPingsSent,
+            relayTasksStarted: relayTasksStarted,
+            relayTasksEnded: relayTasksEnded,
+            connectedAtMs: connectedAtMs,
+            lastError: lastError,
+            peerShareError: peerShareError,
+            paths: paths,
+            interception: interception,
+            networkPathSummaries: summaries)
     }
 
     /// Parse the snapshot JSON the provider returns via
@@ -305,7 +388,13 @@ struct SessionSnapshot: Equatable {
             lastError: nonEmpty(map["lastError"]),
             peerShareError: nonEmpty(map["peerShareError"]),
             paths: paths,
-            interception: interception)
+            interception: interception,
+            // The Rust snapshot carries no such key; the app layer
+            // attaches summaries with withNetworkSummaries instead.
+            // Parsed here only so a snapshot that already carries
+            // them (e.g. a test fixture) round-trips.
+            networkPathSummaries:
+                map["networkPathSummaries"] as? [String] ?? [])
     }
 }
 
