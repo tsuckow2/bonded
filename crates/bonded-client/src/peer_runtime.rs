@@ -562,13 +562,14 @@ impl ConnectedPeers {
 /// the browse loop so all leg bookkeeping (tracker, renewal, close
 /// re-drive) stays in one place. The peer id is the provider's
 /// device key + instance nonce from the reversed introduction, i.e.
-/// the same key the browse loop tracks forward legs under. The
-/// provider's network name (4.107) rides along from the same
-/// introduction, so the browse loop can book the session transport
-/// with the name the UI shows instead of only the public IP.
+/// the same key the browse loop tracks forward legs under. The peer
+/// device name (4.106) rides along from the same introduction, so
+/// the browse loop can book the session transport with the name the
+/// UI shows instead of only the short id.
 struct ReversedLeg {
     transport: QuicTransport,
     peer_id: String,
+    peer_device_name: Option<String>,
     // No introduction-seeded network name (4.113): the
     // mutual introduction's provider name is the acceptor's
     // OWN name (roles swap, 4.93), so it must never seed
@@ -695,8 +696,13 @@ async fn run_relay_task(
     // Provider-side visibility (4.91): register this consumer's
     // per-peer counters so the app can show one row per served peer
     // on the Paths card. All legs this consumer holds share the one
-    // entry; it is released below when the task ends.
-    let peer_counters = relay_stats.counters_for_consumer(&consumer_key);
+    // entry; it is released below when the task ends. The
+    // consumer's display name (4.106) rides the same entry from
+    // the introduction; `None` falls back to the short id.
+    let peer_counters = relay_stats.counters_for_consumer(
+        &consumer_key,
+        introduction.introduction.consumer_device_name.clone(),
+    );
     // Resilience: if the upstream (provider->server) connection fails,
     // re-establish it instead of terminating the relay permanently.
     // The peer (consumer->provider QUIC) connection is kept alive
@@ -1237,6 +1243,14 @@ async fn run_peer_accept_loop(
                 .send(ReversedLeg {
                     transport: peer,
                     peer_id,
+                    // The peer is the provider device here, so its
+                    // display name is the introduction's provider
+                    // name (4.106); `None` when the charter holds
+                    // none, and the UI falls back to the short id.
+                    peer_device_name: introduction
+                        .introduction
+                        .provider_device_name
+                        .clone(),
                     expires_at,
                 })
                 .is_err()
@@ -1924,6 +1938,7 @@ pub async fn start_peer_share_runtime(
                             .send(ClientTransport::peer_relay(
                                 leg.transport,
                                 peer_id.clone(),
+                                leg.peer_device_name.clone(),
                                 closed_peer_tx.clone(),
                                 leg.expires_at,
                             ))
@@ -2181,6 +2196,15 @@ pub async fn start_peer_share_runtime(
                                 // leg (see bonded-ffi); until its
                                 // first named PONG the UI falls back
                                 // to the public IP.
+                                // The peer is the provider device, so
+                                // its display name is the
+                                // introduction's provider name
+                                // (4.106); `None` falls back to the
+                                // short id in the UI.
+                                introduction
+                                    .introduction
+                                    .provider_device_name
+                                    .clone(),
                                 closed_peer_tx.clone(),
                                 relay_expires_at,
                             ))
@@ -3720,6 +3744,8 @@ mod tests {
             provider_network_ptr: None,
             consumer_network_asn_org: None,
             consumer_network_ptr: None,
+            provider_device_name: None,
+            consumer_device_name: None,
         };
         let mut introduction = SignedPeerShareIntroduction {
             introduction: claims,
@@ -4183,6 +4209,8 @@ mod tests {
             provider_network_ptr: None,
             consumer_network_asn_org: None,
             consumer_network_ptr: None,
+            provider_device_name: None,
+            consumer_device_name: None,
         };
         PeerShareDialBackNotification {
             consumer_device_public_key: consumer_key.to_owned(),
@@ -4393,6 +4421,8 @@ mod tests {
             provider_network_ptr: None,
             consumer_network_asn_org: None,
             consumer_network_ptr: None,
+            provider_device_name: None,
+            consumer_device_name: None,
         };
         let notification = PeerShareDialBackNotification {
             consumer_device_public_key: consumer.public_key_b64.clone(),
@@ -4440,6 +4470,8 @@ mod tests {
             provider_network_ptr: None,
             consumer_network_asn_org: None,
             consumer_network_ptr: None,
+            provider_device_name: None,
+            consumer_device_name: None,
         };
         let notification = PeerShareDialBackNotification {
             consumer_device_public_key: consumer.public_key_b64.clone(),

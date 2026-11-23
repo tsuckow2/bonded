@@ -146,6 +146,21 @@ pub struct PeerShareIntroductionClaims {
     /// `consumer_network_asn_org`.
     #[serde(default)]
     pub consumer_network_ptr: Option<String>,
+    /// Friendly device name of the provider (4.106), from the
+    /// server's device charter (`AuthorizedDevice.device_name`).
+    /// `None` when the charter holds no name for the device — an
+    /// explicit absent value, never an invented one — so the client
+    /// falls back to the short peer id for display. Old servers
+    /// mint no such field and parse as `None`.
+    #[serde(default)]
+    pub provider_device_name: Option<String>,
+    /// Friendly device name of the consumer (4.106), same source
+    /// and same absent-means-unknown rule as
+    /// `provider_device_name`. The provider side (Relayed card)
+    /// reads this one; the consumer side (Paths card) reads the
+    /// provider's.
+    #[serde(default)]
+    pub consumer_device_name: Option<String>,
 }
 
 impl PeerShareIntroductionClaims {
@@ -500,6 +515,8 @@ mod tests {
             provider_network_ptr: None,
             consumer_network_asn_org: None,
             consumer_network_ptr: None,
+            provider_device_name: None,
+            consumer_device_name: None,
         };
 
         let payload =
@@ -527,6 +544,8 @@ mod tests {
             provider_network_ptr: Some("dns.google".to_owned()),
             consumer_network_asn_org: Some("CLOUDFLARENET - Cloudflare, Inc.".to_owned()),
             consumer_network_ptr: None,
+            provider_device_name: None,
+            consumer_device_name: None,
         };
         let parsed: PeerShareIntroductionClaims = serde_json::from_str(
             &serde_json::to_string(&claims).expect("claims should serialize"),
@@ -568,6 +587,44 @@ mod tests {
     }
 
     #[test]
+    fn introduction_claims_carry_device_names_and_old_claims_parse_as_unknown() {
+        // 4.106: a named pair round-trips through JSON, and claims
+        // minted by an old server (no name fields) parse with both
+        // names explicitly absent — never invented.
+        let claims = PeerShareIntroductionClaims {
+            consumer_device_public_key: "consumer".to_owned(),
+            provider_device_public_key: "provider".to_owned(),
+            provider_instance_nonce: "nonce-1".to_owned(),
+            provider_endpoint: "192.168.1.20:54443".to_owned(),
+            listener_transport: "quic".to_owned(),
+            listener_cert_fingerprint: "sha256:abcd".to_owned(),
+            expires_at: 12345,
+            direction: "forward".to_owned(),
+            consumer_endpoints: Vec::new(),
+            provider_device_name: Some("Pixel 7a".to_owned()),
+            consumer_device_name: Some("Pixel 6a".to_owned()),
+            provider_network_asn_org: None,
+            provider_network_ptr: None,
+            consumer_network_asn_org: None,
+            consumer_network_ptr: None,
+        };
+        let parsed: PeerShareIntroductionClaims = serde_json::from_str(
+            &serde_json::to_string(&claims).expect("claims should serialize"),
+        )
+        .expect("claims should parse");
+        assert_eq!(parsed, claims);
+        assert_eq!(parsed.provider_device_name.as_deref(), Some("Pixel 7a"));
+        assert_eq!(parsed.consumer_device_name.as_deref(), Some("Pixel 6a"));
+
+        let old: PeerShareIntroductionClaims = serde_json::from_str(
+            r#"{"consumer_device_public_key":"consumer","provider_device_public_key":"provider","provider_instance_nonce":"nonce-1","provider_endpoint":"192.168.1.20:54443","listener_transport":"quic","listener_cert_fingerprint":"sha256:abcd","expires_at":12345}"#,
+        )
+        .expect("old claims should parse");
+        assert_eq!(old.provider_device_name, None);
+        assert_eq!(old.consumer_device_name, None);
+    }
+
+    #[test]
     fn reversed_introduction_claims_name_roles_and_endpoints() {
         let claims = PeerShareIntroductionClaims {
             consumer_device_public_key: "consumer".to_owned(),
@@ -583,6 +640,8 @@ mod tests {
             provider_network_ptr: None,
             consumer_network_asn_org: None,
             consumer_network_ptr: None,
+            provider_device_name: None,
+            consumer_device_name: None,
         };
         assert!(claims.is_reverse());
         let parsed: PeerShareIntroductionClaims = serde_json::from_str(
@@ -703,6 +762,8 @@ mod tests {
                     provider_network_ptr: None,
                     consumer_network_asn_org: None,
                     consumer_network_ptr: None,
+                    provider_device_name: None,
+                    consumer_device_name: None,
                 },
                 server_signature: "sig".to_owned(),
             },
@@ -739,6 +800,8 @@ mod tests {
                     provider_network_ptr: None,
                     consumer_network_asn_org: None,
                     consumer_network_ptr: None,
+                    provider_device_name: None,
+                    consumer_device_name: None,
                 },
                 server_signature: "sig".to_owned(),
             },

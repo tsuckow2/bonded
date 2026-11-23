@@ -731,6 +731,11 @@ struct AndroidPathStat {
     /// leg's PONG-derived name from the vec position it happens
     /// to land on.
     leg_id: Option<u64>,
+    /// Friendly device name of the provider for peer-relay
+    /// transports (4.106), from the server-signed introduction;
+    /// `None` for direct transports and when the server's charter
+    /// holds no name — the UI falls back to the short peer id.
+    peer_device_name: Option<String>,
 }
 
 static ANDROID_SESSION: OnceLock<Mutex<Option<AndroidSessionHandle>>> = OnceLock::new();
@@ -898,6 +903,11 @@ fn snapshot_json(snapshot: &AndroidSessionSnapshot) -> String {
                 .as_ref()
                 .map(|id| format!("\"{}\"", escape_json(id)))
                 .unwrap_or_else(|| "null".to_owned());
+            let peer_device_name = stat
+                .peer_device_name
+                .as_ref()
+                .map(|name| format!("\"{}\"", escape_json(name)))
+                .unwrap_or_else(|| "null".to_owned());
             let wire_tx = stat
                 .wire_tx_bytes
                 .map(|bytes| bytes.to_string())
@@ -923,7 +933,7 @@ fn snapshot_json(snapshot: &AndroidSessionSnapshot) -> String {
                 .map(|packets| packets.to_string())
                 .unwrap_or_else(|| "null".to_owned());
             format!(
-                "{{\"pathIndex\":{},\"kind\":\"{}\",\"active\":{},\"paused\":{},\"outboundBytes\":{},\"inboundBytes\":{},\"wireTxBytes\":{},\"wireRxBytes\":{},\"quicPingFrames\":{},\"quicLostPackets\":{},\"quicLostBytes\":{},\"quicSentPackets\":{},\"lastRttMs\":{},\"serverSeenAddress\":{},\"networkAsnOrg\":{},\"networkPtr\":{},\"peerId\":{}}}",
+                "{{\"pathIndex\":{},\"kind\":\"{}\",\"active\":{},\"paused\":{},\"outboundBytes\":{},\"inboundBytes\":{},\"wireTxBytes\":{},\"wireRxBytes\":{},\"quicPingFrames\":{},\"quicLostPackets\":{},\"quicLostBytes\":{},\"quicSentPackets\":{},\"lastRttMs\":{},\"serverSeenAddress\":{},\"networkAsnOrg\":{},\"networkPtr\":{},\"peerId\":{},\"peerDeviceName\":{}}}",
                 path_index,
                 escape_json(&stat.kind),
                 stat.active,
@@ -941,6 +951,7 @@ fn snapshot_json(snapshot: &AndroidSessionSnapshot) -> String {
                 network_asn_org,
                 network_ptr,
                 peer_id,
+                peer_device_name,
             )
         })
         .collect::<Vec<_>>()
@@ -950,15 +961,22 @@ fn snapshot_json(snapshot: &AndroidSessionSnapshot) -> String {
     // entry per served consumer with its relayed byte totals, so
     // the app can show one row per peer on the Paths card instead
     // of only the aggregate "Relayed for others" totals. Empty
-    // when peer-share never provided.
+    // when peer-share never provided. The device name (4.106) is
+    // the consumer's charter name, null when the server holds
+    // none — the UI falls back to the short peer id.
     let relayed_peers = snapshot
         .relay_stats
         .relayed_peers_snapshot()
         .iter()
-        .map(|(peer_id, up_bytes, down_bytes)| {
+        .map(|(peer_id, device_name, up_bytes, down_bytes)| {
+            let device_name = device_name
+                .as_ref()
+                .map(|name| format!("\"{}\"", escape_json(name)))
+                .unwrap_or_else(|| "null".to_owned());
             format!(
-                "{{\"peerId\":\"{}\",\"upBytes\":{},\"downBytes\":{}}}",
+                "{{\"peerId\":\"{}\",\"deviceName\":{},\"upBytes\":{},\"downBytes\":{}}}",
                 escape_json(peer_id),
+                device_name,
                 up_bytes,
                 down_bytes,
             )
@@ -1723,6 +1741,12 @@ fn publish_path_stats(
                         _ => None,
                     },
                     leg_id,
+                    peer_device_name: match transport {
+                        ClientTransport::PeerRelay {
+                            peer_device_name, ..
+                        } => peer_device_name.clone(),
+                        _ => None,
+                    },
                 }
             })
             .collect();
@@ -5087,6 +5111,7 @@ mod tests {
                     network_ptr_hostname: None,
                     peer_id: None,
                     leg_id: None,
+                    peer_device_name: None,
                 },
                 AndroidPathStat {
                     path_index: Some(1),
@@ -5107,6 +5132,7 @@ mod tests {
                     network_ptr_hostname: None,
                     peer_id: None,
                     leg_id: None,
+                    peer_device_name: None,
                 },
             ],
             interception: None,
@@ -5205,6 +5231,7 @@ mod tests {
                     network_ptr_hostname: Some("c-75-164-76-151.hsd1.example.net".to_owned()),
                     peer_id: None,
                     leg_id: None,
+                    peer_device_name: None,
                 },
                 AndroidPathStat {
                     path_index: Some(1),
@@ -5225,6 +5252,7 @@ mod tests {
                     network_ptr_hostname: None,
                     peer_id: None,
                     leg_id: None,
+                    peer_device_name: None,
                 },
             ],
             interception: None,
@@ -5249,6 +5277,78 @@ mod tests {
         assert!(
             json.contains("\"serverSeenAddress\":\"75.164.76.151:54321\""),
             "path should still carry its server-seen address: {json}"
+        );
+    }
+
+    #[test]
+    fn snapshot_json_carries_peer_device_names_and_null_when_unknown() {
+        use super::AndroidPathStat;
+        use super::AndroidSessionSnapshot;
+        use super::PeerShareRelayStats;
+        use super::SessionWakeupStats;
+        use std::sync::Arc;
+
+        // 4.106: a peer-relay path and a served peer with charter
+        // names serialize them; a served peer without one serializes
+        // an explicit null, never an invented name.
+        let relay_stats = Arc::new(PeerShareRelayStats::default());
+        relay_stats.counters_for_consumer("consumer-a", Some("Pixel 6a".to_owned()));
+        relay_stats.counters_for_consumer("consumer-b", None);
+        let snapshot = AndroidSessionSnapshot {
+            state: "connected".to_owned(),
+            server_address: "example.test:443".to_owned(),
+            active_transport: "PeerRelay".to_owned(),
+            transport_count: 1,
+            peer_relay_count: 1,
+            accepted_peer_relay_count: 0,
+            outbound_packets: 10,
+            inbound_packets: 9,
+            outbound_bytes: 100,
+            inbound_bytes: 90,
+            relay_stats,
+            wakeup_stats: Arc::new(SessionWakeupStats::default()),
+            connected_at_ms: 1_700_000_000_000,
+            last_error: None,
+            peer_share_error: None,
+            path_stats: vec![AndroidPathStat {
+                path_index: None,
+                kind: "PeerRelay".to_owned(),
+                active: true,
+                paused: false,
+                outbound_bytes: 100,
+                inbound_bytes: 90,
+                wire_tx_bytes: None,
+                wire_rx_bytes: None,
+                quic_ping_frames: None,
+                quic_lost_packets: None,
+                quic_lost_bytes: None,
+                quic_sent_packets: None,
+                last_rtt_ms: 12,
+                server_seen_address: None,
+                network_asn_org: None,
+                network_ptr_hostname: None,
+                peer_id: Some("provider-key:nonce-1".to_owned()),
+                leg_id: None,
+                peer_device_name: Some("Pixel 7a".to_owned()),
+            }],
+            interception: None,
+        };
+        let json = super::snapshot_json(&snapshot);
+        assert!(
+            json.contains("\"peerDeviceName\":\"Pixel 7a\""),
+            "relay path should carry its provider name: {json}"
+        );
+        assert!(
+            json.contains("\"deviceName\":\"Pixel 6a\""),
+            "served peer should carry its consumer name: {json}"
+        );
+        assert!(
+            json.contains("\"deviceName\":null"),
+            "unnamed served peer should carry an explicit null: {json}"
+        );
+        assert!(
+            json.contains("\"peerId\":\"provider-key:nonce-1\""),
+            "relay path should still carry its peer id: {json}"
         );
     }
 
@@ -5467,6 +5567,7 @@ mod tests {
                     network_ptr_hostname: None,
                     peer_id: None,
                     leg_id: None,
+                    peer_device_name: None,
                 },
                 AndroidPathStat {
                     path_index: Some(1),
@@ -5487,6 +5588,7 @@ mod tests {
                     network_ptr_hostname: None,
                     peer_id: None,
                     leg_id: None,
+                    peer_device_name: None,
                 },
             ],
             interception: None,

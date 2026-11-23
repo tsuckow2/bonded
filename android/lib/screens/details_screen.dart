@@ -258,7 +258,9 @@ class _DetailsScreenState extends State<DetailsScreen> {
     for (final path in _status.peerTransports) {
       final leg =
           (legNumber[path.peerId ?? ''] = (legNumber[path.peerId ?? ''] ?? 0) + 1);
-      final label = 'Peer ${_shortKey(path.peerId ?? '')} · leg $leg';
+      // 4.106: the friendly device name when the server knows one,
+      // else the short peer id as before.
+      final label = '${path.displayName} · leg $leg';
       rows.add((
         label,
         [

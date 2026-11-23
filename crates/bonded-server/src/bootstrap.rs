@@ -965,6 +965,20 @@ fn peer_share_introduction_response(ctx: &BootstrapContext, body: &str) -> (Stat
         peer_network_name(ctx, &request.provider_device_public_key);
     let (consumer_network_asn_org, consumer_network_ptr) =
         peer_network_name(ctx, &request.consumer_device_public_key);
+    // Friendly device names (4.106) come from the charter, the
+    // server-side source of truth: `AuthorizedDevice.device_name`.
+    // Either side may be `None` (charter holds no name) — the
+    // claims then carry an explicit absent value and the clients
+    // fall back to the short peer id; a name is never invented.
+    // The same pair of names rides all three introductions below:
+    // the forward one, the reversed one, and the mutual one (where
+    // the roles swap, so the names swap with them).
+    let consumer_device_name = ctx
+        .authorized_keys
+        .device_name(&request.consumer_device_public_key);
+    let provider_device_name = ctx
+        .authorized_keys
+        .device_name(&request.provider_device_public_key);
     let claims = PeerShareIntroductionClaims {
         consumer_device_public_key: request.consumer_device_public_key.clone(),
         provider_device_public_key: request.provider_device_public_key.clone(),
@@ -979,6 +993,8 @@ fn peer_share_introduction_response(ctx: &BootstrapContext, body: &str) -> (Stat
         provider_network_ptr: provider_network_ptr.clone(),
         consumer_network_asn_org: consumer_network_asn_org.clone(),
         consumer_network_ptr: consumer_network_ptr.clone(),
+        provider_device_name: provider_device_name.clone(),
+        consumer_device_name: consumer_device_name.clone(),
     };
     let response = match sign_introduction_claims(ctx, claims) {
         Ok(response) => response,
@@ -1015,6 +1031,8 @@ fn peer_share_introduction_response(ctx: &BootstrapContext, body: &str) -> (Stat
             provider_network_ptr: provider_network_ptr.clone(),
             consumer_network_asn_org: consumer_network_asn_org.clone(),
             consumer_network_ptr: consumer_network_ptr.clone(),
+            provider_device_name: provider_device_name.clone(),
+            consumer_device_name: consumer_device_name.clone(),
         };
         match sign_introduction_claims(ctx, reversed_claims) {
             Ok(reversed) => {
@@ -1109,6 +1127,10 @@ fn peer_share_introduction_response(ctx: &BootstrapContext, body: &str) -> (Stat
                 provider_network_ptr: consumer_network_ptr.clone(),
                 consumer_network_asn_org: provider_network_asn_org.clone(),
                 consumer_network_ptr: provider_network_ptr.clone(),
+                // consumer is now the provider, so their charter
+                // names swap with them.
+                provider_device_name: consumer_device_name.clone(),
+                consumer_device_name: provider_device_name.clone(),
             };
             match sign_introduction_claims(ctx, mutual_claims) {
                 Ok(mutual) => {
@@ -2172,6 +2194,107 @@ mod tests {
             &response.server_signature,
         )
         .expect("server signature should verify");
+        let _ = fs::remove_file(auth_path);
+    }
+
+    #[test]
+    fn peer_share_introduction_carries_charter_device_names() {
+        // 4.106: when the charter holds a friendly name for each
+        // device, the minted introduction carries both; when it
+        // holds none, the claims carry an explicit absent value
+        // (never an invented name).
+        let consumer = DeviceKeypair::generate();
+        let provider = DeviceKeypair::generate();
+        let unnamed = DeviceKeypair::generate();
+        let auth_path = temp_auth_file("peer-intro-names");
+        fs::write(
+            &auth_path,
+            format!(
+                "[[devices]]\ndevice_id = \"pixel-6a\"\npublic_key = \"{}\"\ndevice_name = \"Pixel 6a\"\n\n[[devices]]\ndevice_id = \"pixel-7a\"\npublic_key = \"{}\"\ndevice_name = \"Pixel 7a\"\n\n[[devices]]\ndevice_id = \"unnamed\"\npublic_key = \"{}\"\n",
+                consumer.public_key_b64, provider.public_key_b64, unnamed.public_key_b64,
+            ),
+        )
+        .expect("charter file should be written");
+        let authorized_keys =
+            AuthorizedKeysStore::load(&auth_path).expect("authorized keys store should load");
+        let ctx = Arc::new(BootstrapContext {
+            server_identity: Arc::new(DeviceKeypair::generate()),
+            tls_cert_der: None,
+            server_public_address: "127.0.0.1:8443".to_owned(),
+            wireguard_keypair: None,
+            wireguard_peers: None,
+            wireguard_public_addr: None,
+            wireguard_peer_lease_secs: 3600,
+            dns_server: std::net::SocketAddr::from(([192, 0, 2, 53], 53)),
+            authorized_keys,
+            dial_back_push: None,
+            network_names: None,
+            diagnostics_dir: std::env::temp_dir().join("bonded-diagnostics-test"),
+            invite_tokens_file: std::env::temp_dir().join("bonded-invites-test.toml"),
+        });
+
+        let mint = |consumer_key: &str, consumer_signer: &DeviceKeypair, provider_key: &str| {
+            let unsigned = serde_json::json!({
+                "consumer_device_public_key": consumer_key,
+                "provider_device_public_key": provider_key,
+                "provider_instance_nonce": "nonce-2",
+                "provider_endpoint": "192.168.1.21:54443",
+                "listener_transport": "quic",
+                "listener_cert_fingerprint": "sha256:listener-fingerprint",
+            });
+            let request = PeerShareIntroductionRequest {
+                consumer_device_public_key: consumer_key.to_owned(),
+                provider_device_public_key: provider_key.to_owned(),
+                provider_instance_nonce: "nonce-2".to_owned(),
+                provider_endpoint: "192.168.1.21:54443".to_owned(),
+                listener_transport: "quic".to_owned(),
+                listener_cert_fingerprint: "sha256:listener-fingerprint".to_owned(),
+                consumer_signature: sign_bytes(
+                    consumer_signer,
+                    &serde_json::to_vec(&unsigned).expect("request payload should serialize"),
+                )
+                .expect("request should sign"),
+                dial_back: false,
+                consumer_endpoints: Vec::new(),
+                consumer_listener_cert_fingerprint: String::new(),
+                consumer_instance_nonce: String::new(),
+            };
+            route_bootstrap_request(
+                "POST",
+                "/v1/bootstrap/peer-share/introduction",
+                &serde_json::to_string(&request).expect("request should serialize"),
+                ctx.as_ref(),
+                None,
+            )
+        };
+
+        let (status, body) = mint(
+            &consumer.public_key_b64,
+            &consumer,
+            &provider.public_key_b64,
+        );
+        assert_eq!(status, StatusCode::OK);
+        let response: SignedPeerShareIntroduction =
+            serde_json::from_str(&body).expect("response should parse");
+        assert_eq!(
+            response.introduction.consumer_device_name.as_deref(),
+            Some("Pixel 6a")
+        );
+        assert_eq!(
+            response.introduction.provider_device_name.as_deref(),
+            Some("Pixel 7a")
+        );
+
+        // The unnamed device mints fine but carries no name.
+        let (status, body) = mint(&unnamed.public_key_b64, &unnamed, &provider.public_key_b64);
+        assert_eq!(status, StatusCode::OK);
+        let response: SignedPeerShareIntroduction =
+            serde_json::from_str(&body).expect("response should parse");
+        assert_eq!(response.introduction.consumer_device_name, None);
+        assert_eq!(
+            response.introduction.provider_device_name.as_deref(),
+            Some("Pixel 7a")
+        );
         let _ = fs::remove_file(auth_path);
     }
 

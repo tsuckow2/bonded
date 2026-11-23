@@ -88,6 +88,11 @@ data class InterceptionWarning(
 data class RelayedPeerStat(
         /** Consumer device key (base64). */
         val peerId: String,
+        /** Friendly device name of the consumer (4.106), from the
+         * server's device charter via the introduction; null when
+         * the server holds no name — the UI falls back to the
+         * short peer id. */
+        val deviceName: String? = null,
         val upBytes: Long,
         val downBytes: Long,
 )
@@ -121,6 +126,11 @@ data class SessionPathStat(
         val networkPtr: String? = null,
         /** Provider device key for peer-relay transports; null for direct transports. */
         val peerId: String? = null,
+        /** Friendly device name of the provider for peer-relay
+         * transports (4.106), from the server-signed introduction;
+         * null for direct transports and when the server's charter
+         * holds no name — the UI falls back to the short peer id. */
+        val deviceName: String? = null,
         /** QUIC PING frames sent on this path's connection (quinn
          * frame_tx.ping, cumulative). Null when the transport cannot
          * observe them (WebSocketTls); a re-dialed path restarts
@@ -179,6 +189,9 @@ internal fun parseSessionPaths(array: JSONArray?): List<SessionPathStat> {
                         peerId =
                                 if (item.isNull("peerId")) null
                                 else item.optString("peerId").takeIf { it.isNotEmpty() },
+                        deviceName =
+                                if (item.isNull("deviceName")) null
+                                else item.optString("deviceName").takeIf { it.isNotEmpty() },
                         quicPingFrames =
                                 if (item.isNull("quicPingFrames")) null
                                 else item.optLong("quicPingFrames", 0),
@@ -210,6 +223,9 @@ internal fun parseRelayedPeers(array: JSONArray?): List<RelayedPeerStat> {
         peers.add(
                 RelayedPeerStat(
                         peerId = peerId,
+                        deviceName =
+                                if (item.isNull("deviceName")) null
+                                else item.optString("deviceName").takeIf { it.isNotEmpty() },
                         upBytes = item.optLong("upBytes", 0),
                         downBytes = item.optLong("downBytes", 0),
                 )
@@ -236,6 +252,7 @@ internal fun sessionPathStatToMap(path: SessionPathStat): Map<String, Any?> =
                 "networkAsnOrg" to path.networkAsnOrg,
                 "networkPtr" to path.networkPtr,
                 "peerId" to path.peerId,
+                "deviceName" to path.deviceName,
                 "quicPingFrames" to path.quicPingFrames,
                 "quicLostPackets" to path.quicLostPackets,
                 "quicLostBytes" to path.quicLostBytes,
@@ -248,6 +265,7 @@ internal fun sessionPathStatToMap(path: SessionPathStat): Map<String, Any?> =
 internal fun relayedPeerStatToMap(peer: RelayedPeerStat): Map<String, Any?> =
         mapOf(
                 "peerId" to peer.peerId,
+                "deviceName" to peer.deviceName,
                 "upBytes" to peer.upBytes,
                 "downBytes" to peer.downBytes,
         )

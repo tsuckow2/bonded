@@ -1247,10 +1247,6 @@ class _RelayedPeerRow extends StatelessWidget {
   final ({double up, double down})? rate;
   const _RelayedPeerRow({required this.peer, this.rate});
 
-  static String _shortId(String peerId) {
-    return peerId.length > 8 ? peerId.substring(0, 8) : peerId;
-  }
-
   @override
   Widget build(BuildContext context) {
     final live = rate != null && (rate!.up > 0 || rate!.down > 0);
@@ -1266,7 +1262,9 @@ class _RelayedPeerRow extends StatelessWidget {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
-                  'Peer ${_shortId(peer.peerId)}',
+                  // 4.106: the friendly device name when the server
+                  // knows one, else the short peer id as before.
+                  peer.displayName,
                   style: const TextStyle(fontWeight: FontWeight.w600),
                 ),
                 Text(
@@ -1307,11 +1305,6 @@ class _PeerRow extends StatelessWidget {
     this.showPtrHostname = false,
   });
 
-  static String _shortId(String? peerId) {
-    if (peerId == null || peerId.isEmpty) return 'Unknown peer';
-    return peerId.length > 8 ? peerId.substring(0, 8) : peerId;
-  }
-
   @override
   Widget build(BuildContext context) {
     return Padding(
@@ -1329,7 +1322,9 @@ class _PeerRow extends StatelessWidget {
               ? null
               : () => showTransportGradeSheet(
                   context,
-                  'Peer ${_shortId(path.peerId)} · leg $leg',
+                  // 4.106: the friendly device name when the server
+                  // knows one, else the short peer id as before.
+                  '${path.displayName} · leg $leg',
                   grade!,
                 ),
           child: Row(
@@ -1346,7 +1341,7 @@ class _PeerRow extends StatelessWidget {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(
-                    'Peer ${_shortId(path.peerId)} · leg $leg',
+                    '${path.displayName} · leg $leg',
                     style: const TextStyle(fontWeight: FontWeight.w600),
                   ),
                   Text(

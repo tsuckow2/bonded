@@ -218,4 +218,68 @@ void main() {
       'Public IP 75.164.76.151',
     ]);
   });
+
+  test('peer rows show the friendly device name, falling back to the short id', () {
+    // 4.106: a peer with a charter name shows the name; one
+    // without shows "Peer <first 8 chars>" as before; an old
+    // snapshot without the key parses with no name.
+    final status = SessionStatus.fromMap(<String, dynamic>{
+      'state': 'connected',
+      'relayedPeers': <Map<String, dynamic>>[
+        <String, dynamic>{
+          'peerId': 'eNaeK60nAAA',
+          'deviceName': 'Pixel 6a',
+          'upBytes': 1900,
+          'downBytes': 1800,
+        },
+        <String, dynamic>{
+          'peerId': 'YeZMPfbcBBB',
+          'upBytes': 0,
+          'downBytes': 0,
+        },
+      ],
+      'paths': <Map<String, dynamic>>[
+        <String, dynamic>{
+          'kind': 'PeerRelay',
+          'active': true,
+          'outboundBytes': 100,
+          'inboundBytes': 90,
+          'lastRttMs': 12,
+          'peerId': 'providerKey12345678',
+          'deviceName': 'Pixel 7a',
+        },
+        <String, dynamic>{
+          'kind': 'PeerRelay',
+          'active': false,
+          'outboundBytes': 0,
+          'inboundBytes': 0,
+          'lastRttMs': 0,
+          'peerId': 'providerKey87654321',
+        },
+      ],
+    });
+    expect(status.relayedPeers[0].deviceName, 'Pixel 6a');
+    expect(status.relayedPeers[0].displayName, 'Pixel 6a');
+    expect(status.relayedPeers[1].deviceName, isNull);
+    expect(status.relayedPeers[1].displayName, 'Peer YeZMPfbc');
+    expect(status.peerTransports[0].deviceName, 'Pixel 7a');
+    expect(status.peerTransports[0].displayName, 'Pixel 7a');
+    expect(status.peerTransports[1].deviceName, isNull);
+    expect(status.peerTransports[1].displayName, 'Peer provider');
+    // A blank name is no name at all, not a blank label.
+    final blank = SessionStatus.fromMap(<String, dynamic>{
+      'state': 'connected',
+      'relayedPeers': <Map<String, dynamic>>[
+        <String, dynamic>{
+          'peerId': 'eNaeK60nAAA',
+          'deviceName': '   ',
+          'upBytes': 0,
+          'downBytes': 0,
+        },
+      ],
+      'paths': <Map<String, dynamic>>[],
+    });
+    expect(blank.relayedPeers[0].deviceName, isNull);
+    expect(blank.relayedPeers[0].displayName, 'Peer eNaeK60n');
+  });
 }

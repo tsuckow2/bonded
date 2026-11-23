@@ -58,6 +58,11 @@ class PathStat {
   /// several paths.
   final String? peerId;
 
+  /// Friendly device name of the provider for peer-relay transports
+  /// (4.106), from the server-signed introduction; null for direct
+  /// transports and when the server's charter holds no name.
+  final String? deviceName;
+
   const PathStat({
     required this.pathIndex,
     required this.kind,
@@ -72,6 +77,7 @@ class PathStat {
     this.networkAsnOrg,
     this.networkPtr,
     this.peerId,
+    this.deviceName,
     this.quicPingFrames,
     this.quicLostPackets,
     this.quicLostBytes,
@@ -107,7 +113,22 @@ class PathStat {
       peerId: (map['peerId'] as String?)?.trim().isNotEmpty == true
           ? map['peerId'] as String
           : null,
+      deviceName:
+          (map['deviceName'] as String?)?.trim().isNotEmpty == true
+          ? map['deviceName'] as String
+          : null,
     );
+  }
+
+  /// What a peer-relay row calls this peer (4.106): the friendly
+  /// device name when the server knows one, else the short peer id
+  /// (`Peer <first 8 chars>` in code) as before. Never a fabricated name.
+  String get displayName {
+    final name = deviceName;
+    if (name != null) return name;
+    final id = peerId;
+    if (id == null || id.isEmpty) return 'Unknown peer';
+    return 'Peer ${id.length > 8 ? id.substring(0, 8) : id}';
   }
 
   bool get isDirect => pathIndex != null;
@@ -229,11 +250,17 @@ class InterceptionInfo {
 class RelayedPeer {
   /// Consumer device key (base64).
   final String peerId;
+
+  /// Friendly device name of the consumer (4.106), from the
+  /// server's device charter via the introduction; null when the
+  /// server holds no name.
+  final String? deviceName;
   final int upBytes;
   final int downBytes;
 
   const RelayedPeer({
     required this.peerId,
+    this.deviceName,
     required this.upBytes,
     required this.downBytes,
   });
@@ -241,9 +268,22 @@ class RelayedPeer {
   factory RelayedPeer.fromMap(Map<dynamic, dynamic> map) {
     return RelayedPeer(
       peerId: map['peerId'] as String? ?? '',
+      deviceName:
+          (map['deviceName'] as String?)?.trim().isNotEmpty == true
+          ? map['deviceName'] as String
+          : null,
       upBytes: (map['upBytes'] as num?)?.toInt() ?? 0,
       downBytes: (map['downBytes'] as num?)?.toInt() ?? 0,
     );
+  }
+
+  /// What a Relayed row calls this peer (4.106): the friendly
+  /// device name when the server knows one, else the short peer id
+  /// (`Peer <first 8 chars>` in code) as before. Never a fabricated name.
+  String get displayName {
+    final name = deviceName;
+    if (name != null) return name;
+    return 'Peer ${peerId.length > 8 ? peerId.substring(0, 8) : peerId}';
   }
 }
 

@@ -94,6 +94,11 @@ pub enum ClientTransport {
         // live per-leg value, see bonded-ffi); until its first
         // named PONG the leg shows no name and the UI falls
         // back to the public IP.
+        /// Friendly device name of the provider (4.106), from the
+        /// server-signed introduction claims. `None` when the
+        /// server's charter holds no name for the device — the UI
+        /// falls back to the short peer id.
+        peer_device_name: Option<String>,
         close_notifier: Option<tokio::sync::mpsc::UnboundedSender<String>>,
         expires_at: u64,
     },
@@ -113,6 +118,7 @@ impl ClientTransport {
     pub fn peer_relay(
         transport: QuicTransport,
         peer_id: String,
+        peer_device_name: Option<String>,
         close_notifier: tokio::sync::mpsc::UnboundedSender<String>,
         expires_at: u64,
     ) -> Self {
@@ -120,6 +126,7 @@ impl ClientTransport {
             transport: Box::new(transport),
             peer_id,
             leg_id: Self::next_peer_leg_id(),
+            peer_device_name,
             close_notifier: Some(close_notifier),
             expires_at,
         }

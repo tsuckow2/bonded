@@ -162,6 +162,8 @@ mod tests {
             provider_network_ptr: None,
             consumer_network_asn_org: None,
             consumer_network_ptr: None,
+            provider_device_name: None,
+            consumer_device_name: None,
         };
         let registration = PeerRelayRegistration {
             introduction: SignedPeerShareIntroduction {
@@ -211,6 +213,8 @@ mod tests {
             provider_network_ptr: None,
             consumer_network_asn_org: None,
             consumer_network_ptr: None,
+            provider_device_name: None,
+            consumer_device_name: None,
         };
         let registration = PeerRelayRegistration {
             introduction: SignedPeerShareIntroduction {
@@ -253,6 +257,8 @@ mod tests {
             provider_network_ptr: None,
             consumer_network_asn_org: None,
             consumer_network_ptr: None,
+            provider_device_name: None,
+            consumer_device_name: None,
         };
         let registration = PeerRelayRegistration {
             introduction: SignedPeerShareIntroduction {

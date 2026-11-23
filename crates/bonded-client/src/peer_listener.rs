@@ -358,7 +358,10 @@ pub struct PeerShareRelayStats {
     /// registers its consumer on start and releases it on end, so
     /// the map holds exactly the active provider legs. The pump
     /// bumps the entry's counters alongside the aggregates above.
-    pub relayed_peers: Mutex<HashMap<String, (Arc<RelayedPeerCounters>, usize)>>,
+    /// The third element is the consumer's friendly device name
+    /// (4.106) from its introduction, `None` when the server's
+    /// charter holds none — the UI falls back to the short id.
+    pub relayed_peers: Mutex<HashMap<String, (Arc<RelayedPeerCounters>, usize, Option<String>)>>,
 }
 
 impl PeerShareRelayStats {
@@ -366,13 +369,23 @@ impl PeerShareRelayStats {
     /// and counting one more live leg for that consumer. Called by
     /// `run_relay_task` on start; all legs that consumer holds share
     /// the one entry, so a consumer with several provider paths gets
-    /// a single row with its combined traffic.
-    pub fn counters_for_consumer(&self, consumer_key: &str) -> Arc<RelayedPeerCounters> {
+    /// a single row with its combined traffic. The entry keeps the
+    /// consumer's friendly device name (4.106) when one is known:
+    /// a later leg carrying a name fills an entry that has none, and
+    /// a name already held is never overwritten by an absent one.
+    pub fn counters_for_consumer(
+        &self,
+        consumer_key: &str,
+        device_name: Option<String>,
+    ) -> Arc<RelayedPeerCounters> {
         let mut peers = self.relayed_peers.lock().expect("relayed peers lock poisoned");
         let entry = peers
             .entry(consumer_key.to_owned())
-            .or_insert_with(|| (Arc::new(RelayedPeerCounters::default()), 0));
+            .or_insert_with(|| (Arc::new(RelayedPeerCounters::default()), 0, None));
         entry.1 += 1;
+        if entry.2.is_none() {
+            entry.2 = device_name;
+        }
         Arc::clone(&entry.0)
     }
 
@@ -382,7 +395,7 @@ impl PeerShareRelayStats {
     /// that consumer ends, so a second leg keeps the peer visible.
     pub fn release_consumer(&self, consumer_key: &str) {
         let mut peers = self.relayed_peers.lock().expect("relayed peers lock poisoned");
-        if let Some((_, legs)) = peers.get_mut(consumer_key) {
+        if let Some((_, legs, _)) = peers.get_mut(consumer_key) {
             *legs = legs.saturating_sub(1);
             if *legs == 0 {
                 peers.remove(consumer_key);
@@ -391,15 +404,18 @@ impl PeerShareRelayStats {
     }
 
     /// Snapshot of the peers this device is currently providing for:
-    /// `(consumer key, up bytes, down bytes)`, sorted by key for a
-    /// stable snapshot order. Read live at snapshot serialization.
-    pub fn relayed_peers_snapshot(&self) -> Vec<(String, u64, u64)> {
+    /// `(consumer key, device name, up bytes, down bytes)`, sorted
+    /// by key for a stable snapshot order. The device name is `None`
+    /// when the charter holds none for that consumer. Read live at
+    /// snapshot serialization.
+    pub fn relayed_peers_snapshot(&self) -> Vec<(String, Option<String>, u64, u64)> {
         let peers = self.relayed_peers.lock().expect("relayed peers lock poisoned");
-        let mut out: Vec<(String, u64, u64)> = peers
+        let mut out: Vec<(String, Option<String>, u64, u64)> = peers
             .iter()
-            .map(|(key, (counters, _))| {
+            .map(|(key, (counters, _, device_name))| {
                 (
                     key.clone(),
+                    device_name.clone(),
                     counters.up_bytes.load(Ordering::Relaxed),
                     counters.down_bytes.load(Ordering::Relaxed),
                 )
@@ -754,6 +770,8 @@ mod tests {
             provider_network_ptr: None,
             consumer_network_asn_org: None,
             consumer_network_ptr: None,
+            provider_device_name: None,
+            consumer_device_name: None,
         };
         let introduction = sign_introduction(&server, claims.clone());
         let listener = PeerListenerIdentity {
@@ -813,6 +831,8 @@ mod tests {
             provider_network_ptr: None,
             consumer_network_asn_org: None,
             consumer_network_ptr: None,
+            provider_device_name: None,
+            consumer_device_name: None,
         };
         let introduction = sign_introduction(&server, claims.clone());
         let listener = PeerListenerIdentity {
@@ -845,6 +865,8 @@ mod tests {
             provider_network_ptr: None,
             consumer_network_asn_org: None,
             consumer_network_ptr: None,
+            provider_device_name: None,
+            consumer_device_name: None,
         };
         let introduction = sign_introduction(&server, claims);
 
@@ -880,6 +902,8 @@ mod tests {
                 provider_network_ptr: None,
                 consumer_network_asn_org: None,
                 consumer_network_ptr: None,
+                provider_device_name: None,
+                consumer_device_name: None,
             },
         )
     }
@@ -965,6 +989,8 @@ mod tests {
                 provider_network_ptr: None,
                 consumer_network_asn_org: None,
                 consumer_network_ptr: None,
+                provider_device_name: None,
+                consumer_device_name: None,
             },
         );
 
@@ -1021,6 +1047,8 @@ mod tests {
                 provider_network_ptr: None,
                 consumer_network_asn_org: None,
                 consumer_network_ptr: None,
+                provider_device_name: None,
+                consumer_device_name: None,
             },
         );
 
@@ -1072,6 +1100,8 @@ mod tests {
             provider_network_ptr: None,
             consumer_network_asn_org: None,
             consumer_network_ptr: None,
+            provider_device_name: None,
+            consumer_device_name: None,
         };
         let introduction = sign_introduction(&server_identity, claims);
 
@@ -1206,6 +1236,8 @@ mod tests {
             provider_network_ptr: None,
             consumer_network_asn_org: None,
             consumer_network_ptr: None,
+            provider_device_name: None,
+            consumer_device_name: None,
         };
         let introduction = sign_introduction(&server_identity, claims);
 
@@ -1303,6 +1335,8 @@ mod tests {
             provider_network_ptr: None,
             consumer_network_asn_org: None,
             consumer_network_ptr: None,
+            provider_device_name: None,
+            consumer_device_name: None,
         };
         let introduction = sign_introduction(&server_identity, claims);
 
@@ -1411,6 +1445,8 @@ mod tests {
             provider_network_ptr: None,
             consumer_network_asn_org: None,
             consumer_network_ptr: None,
+            provider_device_name: None,
+            consumer_device_name: None,
         };
         let introduction = sign_introduction(&server, claims);
         let result = connect_peer_relay_reversed(
@@ -1499,6 +1535,8 @@ mod tests {
                 provider_network_ptr: None,
                 consumer_network_asn_org: None,
                 consumer_network_ptr: None,
+                provider_device_name: None,
+                consumer_device_name: None,
             },
         );
 
@@ -1666,10 +1704,14 @@ mod tests {
         // leg is released. This is the provider-side visibility data
         // for the Paths card: one row per served peer.
         let stats = Arc::new(PeerShareRelayStats::default());
-        let counters_a = stats.counters_for_consumer("consumer-a");
-        let counters_b = stats.counters_for_consumer("consumer-b");
+        // 4.106: consumer-a registers with a charter name, consumer-b
+        // without one — the snapshot carries the name for a and an
+        // explicit absent value for b.
+        let counters_a =
+            stats.counters_for_consumer("consumer-a", Some("Pixel 6a".to_owned()));
+        let counters_b = stats.counters_for_consumer("consumer-b", None);
         // A second leg for the same consumer shares the entry.
-        let counters_a2 = stats.counters_for_consumer("consumer-a");
+        let counters_a2 = stats.counters_for_consumer("consumer-a", None);
         assert!(Arc::ptr_eq(&counters_a, &counters_a2));
 
         let (mut peer, mut peer_control) = MockTransport::new(TransportKind::Quic);
@@ -1733,8 +1775,13 @@ mod tests {
         assert_eq!(
             stats.relayed_peers_snapshot(),
             vec![
-                ("consumer-a".to_owned(), 19, 18),
-                ("consumer-b".to_owned(), 0, 0),
+                (
+                    "consumer-a".to_owned(),
+                    Some("Pixel 6a".to_owned()),
+                    19,
+                    18
+                ),
+                ("consumer-b".to_owned(), None, 0, 0),
             ]
         );
 
@@ -1746,7 +1793,7 @@ mod tests {
         stats.release_consumer("consumer-a");
         assert_eq!(
             stats.relayed_peers_snapshot(),
-            vec![("consumer-b".to_owned(), 0, 0)]
+            vec![("consumer-b".to_owned(), None, 0, 0)]
         );
         stats.release_consumer("consumer-b");
         assert!(stats.relayed_peers_snapshot().is_empty());
@@ -1759,6 +1806,29 @@ mod tests {
             .expect("pump should stop")
             .expect("pump task should join");
         assert!(pump_result.is_err(), "pump should end once channels close");
+    }
+
+    #[test]
+    fn relayed_peer_name_fills_in_late_and_is_never_cleared_by_absent() {
+        // 4.106: a consumer whose first leg carried no name gets
+        // one when a later leg carries it, and a later nameless leg
+        // never clears a name already held.
+        let stats = PeerShareRelayStats::default();
+        stats.counters_for_consumer("consumer-a", None);
+        assert_eq!(
+            stats.relayed_peers_snapshot(),
+            vec![("consumer-a".to_owned(), None, 0, 0)]
+        );
+        stats.counters_for_consumer("consumer-a", Some("Pixel 6a".to_owned()));
+        assert_eq!(
+            stats.relayed_peers_snapshot(),
+            vec![("consumer-a".to_owned(), Some("Pixel 6a".to_owned()), 0, 0)]
+        );
+        stats.counters_for_consumer("consumer-a", None);
+        assert_eq!(
+            stats.relayed_peers_snapshot(),
+            vec![("consumer-a".to_owned(), Some("Pixel 6a".to_owned()), 0, 0)]
+        );
     }
 
     #[test]
@@ -1794,6 +1864,8 @@ mod tests {
                 provider_network_ptr: None,
                 consumer_network_asn_org: None,
                 consumer_network_ptr: None,
+                provider_device_name: None,
+                consumer_device_name: None,
             },
             server_signature: "sig".to_owned(),
         };

@@ -241,6 +241,46 @@ class SessionSnapshotTest {
     }
 
     @Test
+    fun parseRelayedPeers_readsDeviceName_andNullWhenAbsent() {
+        // 4.106: a served peer with a charter name parses it; one
+        // without parses as null, never an invented name.
+        val peers =
+                parseRelayedPeers(
+                        JSONArray(
+                                """[
+                                    {"peerId": "eNaeK60nAAA", "deviceName": "Pixel 6a", "upBytes": 1900, "downBytes": 1800},
+                                    {"peerId": "YeZMPfbcBBB", "upBytes": 0, "downBytes": 0}
+                                ]"""
+                        )
+                )
+        assertEquals(2, peers.size)
+        assertEquals("Pixel 6a", peers[0].deviceName)
+        assertNull(peers[1].deviceName)
+    }
+
+    @Test
+    fun parseSessionPaths_readsPeerDeviceName_andNullWhenAbsent() {
+        // 4.106: a peer-relay path with a provider name parses it;
+        // one without parses as null.
+        val paths =
+                parseSessionPaths(
+                        JSONArray(
+                                """[
+                                    {"kind": "PeerRelay", "active": true,
+                                     "outboundBytes": 100, "inboundBytes": 90, "lastRttMs": 12,
+                                     "peerId": "providerKey12345678", "deviceName": "Pixel 7a"},
+                                    {"kind": "PeerRelay", "active": false,
+                                     "outboundBytes": 0, "inboundBytes": 0, "lastRttMs": 0,
+                                     "peerId": "providerKey87654321"}
+                                ]"""
+                        )
+                )
+        assertEquals(2, paths.size)
+        assertEquals("Pixel 7a", paths[0].deviceName)
+        assertNull(paths[1].deviceName)
+    }
+
+    @Test
     fun relayedPeerStatToMap_forwardsFields() {
         val map =
                 relayedPeerStatToMap(
@@ -249,5 +289,46 @@ class SessionSnapshotTest {
         assertEquals("eNaeK60nAAA", map["peerId"])
         assertEquals(1900L, map["upBytes"])
         assertEquals(1800L, map["downBytes"])
+    }
+
+    @Test
+    fun relayedPeerStatToMap_forwardsDeviceName() {
+        // 4.106: the name survives the forward to Dart, and an
+        // absent name forwards as null.
+        val named =
+                relayedPeerStatToMap(
+                        RelayedPeerStat(
+                                peerId = "eNaeK60nAAA",
+                                deviceName = "Pixel 6a",
+                                upBytes = 1900,
+                                downBytes = 1800,
+                        )
+                )
+        assertEquals("Pixel 6a", named["deviceName"])
+        val unnamed =
+                relayedPeerStatToMap(
+                        RelayedPeerStat(peerId = "YeZMPfbcBBB", upBytes = 0, downBytes = 0)
+                )
+        assertNull(unnamed["deviceName"])
+    }
+
+    @Test
+    fun sessionPathStatToMap_forwardsPeerDeviceName() {
+        // 4.106: the provider name survives the forward to Dart.
+        val map =
+                sessionPathStatToMap(
+                        SessionPathStat(
+                                pathIndex = null,
+                                kind = "PeerRelay",
+                                active = true,
+                                outboundBytes = 100,
+                                inboundBytes = 90,
+                                lastRttMs = 12,
+                                serverSeenAddress = null,
+                                peerId = "providerKey12345678",
+                                deviceName = "Pixel 7a",
+                        )
+                )
+        assertEquals("Pixel 7a", map["deviceName"])
     }
 }

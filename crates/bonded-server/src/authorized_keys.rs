@@ -14,6 +14,19 @@ pub struct AuthorizedDevice {
     pub device_id: String,
     pub public_key: String,
     pub added_at: Option<String>,
+    /// Friendly device name (4.106), e.g. "Pixel 7a": the display
+    /// name the server vouches for in peer-share introductions.
+    /// Optional and `#[serde(default)]` so existing charter files
+    /// without it keep parsing; `None` means the server holds no
+    /// name for the device and the client falls back to the short
+    /// peer id. Set by the operator in the charter — the client
+    /// never reports its model to the server today (its
+    /// `config.client.device_name` is a static "android-client" /
+    /// "linux-cli" string and is never sent), so there is no
+    /// automatic source; see the plan row for the follow-up that
+    /// would report the real model at pairing time.
+    #[serde(default)]
+    pub device_name: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize, Serialize)]
@@ -73,6 +86,19 @@ impl AuthorizedKeysStore {
             .unwrap_or(0)
     }
 
+    /// Friendly device name for `public_key` (4.106), if the
+    /// charter holds one. `None` covers both an unknown key and a
+    /// known device with no name — the caller must not distinguish
+    /// them into an invented name; the client falls back to the
+    /// short peer id.
+    pub fn device_name(&self, public_key: &str) -> Option<String> {
+        self.devices
+            .read()
+            .ok()?
+            .get(public_key)
+            .and_then(|device| device.device_name.clone())
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -94,6 +120,10 @@ pub fn authorize_device_key(path: impl AsRef<Path>, public_key: &str) -> anyhow:
         device_id: format!("device-{}", &public_key.chars().take(8).collect::<String>()),
         public_key: public_key.to_owned(),
         added_at: None,
+        // Auto-authorized devices carry no friendly name: the
+        // server never invents one (4.106). The operator adds
+        // `device_name` to the charter entry when known.
+        device_name: None,
     });
     persist_devices_file(path, &doc)?;
     Ok(true)
@@ -297,6 +327,34 @@ public_key = "pub-b"
         let added_again =
             authorize_device_key(&path, "pub-new").expect("duplicate add should succeed");
         assert!(!added_again);
+
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn store_loads_optional_device_name_and_lookup_is_none_when_absent() {
+        // 4.106: the charter's friendly name round-trips; a device
+        // without one (and an unknown key) look up as None, never
+        // as an invented name.
+        let path = temp_file_path("authorized-names");
+        fs::write(
+            &path,
+            r#"[[devices]]
+device_id = "android-phone"
+public_key = "pub-a"
+device_name = "Pixel 7a"
+
+[[devices]]
+device_id = "linux-cli"
+public_key = "pub-b"
+"#,
+        )
+        .expect("test file should be written");
+
+        let store = AuthorizedKeysStore::load(&path).expect("store should load");
+        assert_eq!(store.device_name("pub-a").as_deref(), Some("Pixel 7a"));
+        assert_eq!(store.device_name("pub-b"), None);
+        assert_eq!(store.device_name("pub-unknown"), None);
 
         let _ = fs::remove_file(path);
     }
