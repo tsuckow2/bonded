@@ -235,6 +235,81 @@ jobs:
       - name: Test bonded-client
         run: cargo test -p bonded-client
 
+  windows-uwp-plugin:
+    name: Windows UWP VPN Plugin Build
+    runs-on: windows-latest
+    # The plugin build is new and unverified (4.104): it runs on
+    # pull requests and manual dispatch only, so an unproven job
+    # cannot turn main red. Promote it to every push once a
+    # dispatched run proves it green.
+    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.88.0
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      # The plugin links the Rust core as a static library
+      # (bonded_ffi.lib); build it for the MSVC target first. The
+      # .vcxproj points its linker at
+      # target\x86_64-pc-windows-msvc\release.
+      - name: Build bonded-ffi staticlib
+        run: cargo build -p bonded-ffi --release --target x86_64-pc-windows-msvc
+
+      - name: Set up MSBuild
+        uses: microsoft/setup-msbuild@v2
+
+      # NuGet restore fetches the C++/WinRT package
+      # (Microsoft.Windows.CppWinRT 2.0.250303.1, pinned in the
+      # .vcxproj); the build then runs cppwinrt over the .idl to
+      # generate the projection headers + .winmd, and links the
+      # plugin DLL against bonded_ffi.lib.
+      - name: Build UWP plugin
+        working-directory: windows/BondedVpnPlugin
+        run: |
+          msbuild BondedVpnPlugin.vcxproj /t:Restore /p:Configuration=Release /p:Platform=x64
+          msbuild BondedVpnPlugin.vcxproj /t:Build /p:Configuration=Release /p:Platform=x64
+
+      - name: Verify plugin outputs
+        working-directory: windows/BondedVpnPlugin
+        run: |
+          if (-not (Test-Path "bin\x64\Release\BondedVpnPlugin.dll")) { throw "BondedVpnPlugin.dll missing" }
+          if (-not (Test-Path "bin\x64\Release\BondedVpnPlugin.winmd")) { throw "BondedVpnPlugin.winmd missing" }
+
+      # Package the component with the manifest (unsigned — a
+      # build check only; sideloading needs a signing cert trusted
+      # on the target, Store submission needs a Partner Center
+      # identity). MakeAppx ships in the Windows SDK; locate it
+      # instead of hardcoding the SDK version.
+      - name: Package unsigned MSIX
+        working-directory: windows/BondedVpnPlugin
+        run: |
+          $makeappx = Get-ChildItem -Path "C:\Program Files (x86)\Windows Kits\10\bin" -Recurse -Filter "makeappx.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $makeappx) { throw "makeappx.exe not found in the Windows SDK" }
+          New-Item -ItemType Directory -Path "staging" -Force | Out-Null
+          Copy-Item "bin\x64\Release\BondedVpnPlugin.dll" "staging\"
+          Copy-Item "bin\x64\Release\BondedVpnPlugin.winmd" "staging\"
+          Copy-Item "Package.appxmanifest" "staging\"
+          Copy-Item "Assets" "staging\Assets" -Recurse
+          & $makeappx.FullName pack /d staging /p bonded-vpn-plugin.msix /o
+          if (-not (Test-Path "bonded-vpn-plugin.msix")) { throw "bonded-vpn-plugin.msix missing" }
+
+      - name: Upload MSIX artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bonded-vpn-plugin-${{ github.sha }}
+          path: windows/BondedVpnPlugin/bonded-vpn-plugin.msix
+          if-no-files-found: error
+          retention-days: 7
+
   macos-core:
     name: macOS Rust Core Build
     runs-on: macos-latest

@@ -1084,11 +1084,19 @@ mod tests {
                 })
                 .await
                 .expect("provider should send reply frame");
+            // Do NOT close here: quinn's Connection::close sends
+            // CONNECTION_CLOSE immediately and discards stream data
+            // the peer has not read yet, so closing right after the
+            // reply loses the reply (the consumer sees "closed by
+            // peer: 0" — the failure this test showed on Linux,
+            // Windows, and macOS CI alike, and on a host with
+            // working UDP). Wait for the test to signal shutdown,
+            // which it sends after reading the reply, then close.
+            let _ = shutdown_rx.await;
             transport
                 .close()
                 .await
                 .expect("provider should gracefully finish relay stream");
-            let _ = shutdown_rx.await;
         });
 
         let PeerRelayDial::Accepted(mut consumer) = connect_peer_relay(
@@ -1302,11 +1310,15 @@ mod tests {
                 })
                 .await
                 .expect("consumer should send reply frame");
+            // Do NOT close here: see the signed-introduction test
+            // above — closing right after the reply discards it
+            // before the provider reads it ("closed by peer: 0").
+            // The test signals shutdown after reading the reply.
+            let _ = shutdown_rx.await;
             transport
                 .close()
                 .await
                 .expect("consumer should gracefully finish relay stream");
-            let _ = shutdown_rx.await;
         });
 
         let PeerRelayDial::Accepted(mut provider_transport) = connect_peer_relay_reversed(
