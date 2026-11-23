@@ -7,7 +7,8 @@
 // app message), the network-path monitor (NetworkPathMonitor —
 // the Wi-Fi/Cellular summaries the snapshot JSON lacks), path
 // controls (pause/reset, sent to the provider as app messages),
-// and pairing (redeem / mint invite through the FFI). The app never starts a session itself — the session lives
+// and pairing (redeem / mint invite through the FFI). The app
+// never starts a session itself — the session lives
 // in the extension process; the app only calls the FFI pairing
 // functions, which read/write the device keypair in the shared
 // storage directory.
