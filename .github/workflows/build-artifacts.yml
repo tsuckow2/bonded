@@ -319,16 +319,43 @@ jobs:
       # NetworkExtension framework (and libpcap, for pnet_datalink's
       # macOS backend). No live tunnel can be tested on a CI runner
       # (it cannot load a NetworkExtension tunnel) — this step is a
-      # compile + link check only.
+      # compile + link check only. Since 4.103 (10e) the staticlib
+      # is universal (arm64 + x86_64, built by the step just above),
+      # so the Xcode build covers Intel Macs too.
+      - name: Build universal FFI staticlib (arm64 + x86_64)
+        if: always()
+        run: |
+          # Fourth slice of the macOS desktop work (plan row 4.103,
+          # item 10e): build the FFI for both Apple-silicon and
+          # Intel and combine the two staticlibs into one universal
+          # archive, so the Xcode project links on Intel Macs too.
+          # The runner is arm64, so the x86_64 slice is a
+          # cross-target build — it needs the x86_64-apple-darwin
+          # target installed (rustup adds it; the macOS SDK on the
+          # runner supplies the linker). The universal archive
+          # overwrites target/debug/libbonded_ffi.a, which is where
+          # the Xcode project looks for it (LIBRARY_SEARCH_PATHS
+          # $(SRCROOT)/../target/debug), so the xcodebuild step
+          # below needs no path change. The x86_64 slice is a
+          # compile + link check only: its tests are not run (the
+          # host-arch test steps above cover the FFI; an x86_64
+          # test binary would need Rosetta on the runner).
+          rustup target add x86_64-apple-darwin
+          cargo build -p bonded-ffi --target aarch64-apple-darwin
+          cargo build -p bonded-ffi --target x86_64-apple-darwin
+          lipo -create \
+            target/aarch64-apple-darwin/debug/libbonded_ffi.a \
+            target/x86_64-apple-darwin/debug/libbonded_ffi.a \
+            -output target/debug/libbonded_ffi.a
+          lipo -info target/debug/libbonded_ffi.a
       - name: Build macOS app + PacketTunnelProvider (unsigned)
         if: always()
         run: |
           test -f target/debug/libbonded_ffi.a
-          # -arch arm64: the runner is arm64 and the Rust FFI above is
-          # built for the host arch only, so a universal (arm64+x86_64)
-          # Xcode build would fail to link the x86_64 slice (no x86_64
-          # FFI symbols). A universal FFI (lipo) is a packaging step
-          # for later, not part of this build check.
+          # No -arch flag: the FFI above is universal (arm64+x86_64),
+          # so the Xcode project builds both slices (4.103, 10e).
+          # The -arch arm64 restriction (4.97, 12e5229) is gone — it
+          # existed only because the FFI was arm64-only then.
           xcodebuild -project macos/Bonded.xcodeproj \
-            -target Bonded -configuration Debug -arch arm64 \
+            -target Bonded -configuration Debug \
             CODE_SIGNING_ALLOWED=NO build

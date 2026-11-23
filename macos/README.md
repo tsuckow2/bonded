@@ -24,7 +24,8 @@ macos/
     TransportGrade.swift         per-transport grade tracker (port of
                                  Android's 4.50 grader)
     TunnelManager.swift          NETunnelProviderManager plumbing,
-                                 snapshot poll, pairing (FFI)
+                                 snapshot poll, network-path monitor,
+                                 path controls, pairing (FFI)
     PairingView.swift            server config + pair/mint invite sheet
     Bonded.entitlements          app sandbox + app group
     Info.plist                   incl. ITSAppUsesNonExemptEncryption
@@ -53,10 +54,16 @@ macos/
   like Android's `_sampleGraphs`.
 - **Paths card**: direct transports with the grade chip (tap for
   the explainable detail: latency / stability / loss / bandwidth
-  sub-scores, sample window, prior flag). Rows are labeled
-  "Path N" plus the transport kind: the C-ABI snapshot has no
-  network summaries, so the Wi-Fi/Cellular label Android shows
-  is not available here (follow-up in the FFI).
+  sub-scores, sample window, prior flag). Rows are labeled with
+  the network ("Wi-Fi", "Cellular", "Ethernet", or "Path N" with
+  no reading), the bind address leading the detail line — the
+  same shape Android shows. The summaries come from the app's
+  `NetworkPathMonitor` (NWPathMonitor on the default route),
+  attached to the polled snapshot before the UI sees it: the
+  Rust snapshot has no network kind, and the kind lives in the
+  platform shell on Android too. Right-click (control-click) a
+  direct path row for Pause/Resume and Reset — the macOS analog
+  of Android's long-press menu; peer-relay rows get no menu.
 - **Peer connections card**: peer-relay legs, listed separately,
   one row per leg (numbered within their peer), with the same
   grade chip. Hidden when there are no peer transports.
@@ -75,11 +82,13 @@ macos/
   stability 30 / loss 20 / bandwidth 20; the 99 exploration
   prior for unmeasured legs; the same sampling rules). A macOS
   grade means the same thing as an Android grade.
-- **Not in v1**: the path debug menu (pause/reset). Those act on
-  the session, which lives in the extension process — the app's
-  copy of the FFI has no session, so the calls would fail with
-  NO_SESSION. Wiring them needs the provider's handleAppMessage
-  to accept pause/reset messages (follow-up).
+- **Path controls**: pause/resume and reset go to the provider as
+  JSON app messages (`{"action":"pausePath","pathIndex":N,
+  "paused":true}` / `{"action":"resetPath","pathIndex":N}`), which
+  the provider applies to its session via `BondedFFI.pausePath` /
+  `resetPath`. The app's FFI copy has no session, so the provider
+  round-trip is the only path — the same reason Android's controls
+  go through its VPN service.
 
 ## How the provider works
 
@@ -105,7 +114,9 @@ macos/
 - **Status**: the app asks for the snapshot with the `sendProviderMessage`
   message `"snapshot"`; the reply is the snapshot JSON (`relayedPeers`
   per-peer counters for the Relayed card, `paths[].peerId` for peer
-  transports). Peer sharing is day one: the provider passes the
+  transports). Path controls use the same channel as JSON messages
+  (`pausePath` / `resetPath`, reply `{"ok":true/false}`). Peer sharing
+  is day one: the provider passes the
   peerShare* keys through the session start.
 - **State**: device keys and session state live under the app group
   (`group.com.bonded.bonded-app`), so the app and the extension see
@@ -116,10 +127,18 @@ macos/
 
 ## Building
 
-The extension links the Rust FFI staticlib, which cargo builds first:
+The extension links the Rust FFI staticlib, which cargo builds first
+— one archive per arch, combined with lipo into the universal
+archive the Xcode project links (4.103, 10e; the `-arch arm64`
+restriction from 4.97 is gone):
 
 ```sh
-cargo build -p bonded-ffi          # produces target/debug/libbonded_ffi.a
+cargo build -p bonded-ffi --target aarch64-apple-darwin
+cargo build -p bonded-ffi --target x86_64-apple-darwin
+lipo -create \
+  target/aarch64-apple-darwin/debug/libbonded_ffi.a \
+  target/x86_64-apple-darwin/debug/libbonded_ffi.a \
+  -output target/debug/libbonded_ffi.a
 xcodebuild -project macos/Bonded.xcodeproj -target Bonded \
   -configuration Debug CODE_SIGNING_ALLOWED=NO build
 ```
@@ -159,11 +178,11 @@ be signed or submitted. What is in place for a real submission:
   ask for export-compliance documentation on submission
   (self-classification for mass-market encryption).
 - App icon (`Bonded/Assets.xcassets`, AppIcon): the adopted
-  fat-trunk Converge mark, rendered at all macOS sizes from the
-  512 px source. The 1024 px slot is a Lanczos upscale of the
-  512 px PNG — replace it with a render of
-  `bonded-logo-concepts/concept1b-converge-fat.svg` at 1024 px
-  before submission for a crisp Retina icon.
+  fat-trunk Converge mark, rendered at all macOS sizes from
+  `bonded-logo-concepts/concept1b-converge-fat.svg` — including
+  the 1024 px slot, which is a native 1024 px render with the
+  established render.py recipe (navy squircle + symbol at 92%
+  width), not an upscale (4.103, 10d).
 - Version: marketing 1.0, build 1 (matching the first release).
 
 What still needs Tom's Developer account:
@@ -174,9 +193,6 @@ What still needs Tom's Developer account:
 - App Store Connect metadata (name, description, screenshots,
   privacy policy URL, support URL) and the export-compliance
   answers; TestFlight for the first external testers.
-- A universal FFI (arm64 + x86_64 via lipo) if the app must run
-  on Intel Macs — CI builds the Xcode project `-arch arm64`
-  only, because the Rust FFI is built for the host arch.
 
 CI builds unsigned (`CODE_SIGNING_ALLOWED=NO`) and never runs the
 tunnel: a CI runner cannot load a NetworkExtension tunnel, so the
@@ -184,9 +200,5 @@ build is a compile + link check only. A live tunnel needs a real Mac.
 
 ## What is NOT here yet
 
-- Path pause/reset from the app (needs a provider message;
-  see ContentView.swift).
-- Wi-Fi/Cellular labels on Paths rows (needs network summaries
-  in the snapshot JSON; see SessionSnapshot.swift).
 - A live tunnel test on a real Mac, and the App Store submission
   itself (both need Tom: a Mac, and the Developer account).
