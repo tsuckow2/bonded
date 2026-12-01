@@ -78,13 +78,20 @@ pub trait PlatformHooks: Send + Sync {
 /// the FFI from the Android `VpnService` on Android, absent on the
 /// Linux CLI — where both are no-ops that return `true`). DNS is
 /// `tokio::net::lookup_host`. The TUN sink is the device attached
-/// with [`CallbackPlatformHooks::with_tun`] by the Linux packet loop.
+/// with [`CallbackPlatformHooks::with_tun`] by the Linux packet loop,
+/// or the writer callback attached with
+/// [`CallbackPlatformHooks::with_tun_writer`] by the FFI (Android:
+/// the JNI-owned TUN fd — there is no `tun` device on Android).
 #[derive(Clone, Default)]
 pub struct CallbackPlatformHooks {
     protect: Option<SocketProtectFn>,
     network_bind: Option<SocketNetworkBindFn>,
     #[cfg(target_os = "linux")]
     tun: Option<Arc<tun::AsyncDevice>>,
+    /// Android TUN writer (4.117 slice 5): the FFI's JNI-owned TUN
+    /// fd, as a plain writer callback. Checked before the Linux
+    /// device (the two are never attached together).
+    tun_writer: Option<Arc<dyn Fn(&[u8]) -> std::io::Result<()> + Send + Sync>>,
 }
 
 impl CallbackPlatformHooks {
@@ -100,6 +107,7 @@ impl CallbackPlatformHooks {
             network_bind,
             #[cfg(target_os = "linux")]
             tun: None,
+            tun_writer: None,
         }
     }
 
@@ -119,6 +127,20 @@ impl CallbackPlatformHooks {
     #[cfg(target_os = "linux")]
     pub fn with_tun(mut self, device: Arc<tun::AsyncDevice>) -> Self {
         self.tun = Some(device);
+        self
+    }
+
+    /// Attach a TUN writer callback (FFI / Android only): the
+    /// JNI-owned TUN fd, as a `&[u8] -> io::Result<()>` writer.
+    /// `write_to_tun` calls it instead of the Linux device. A
+    /// writer error means the packet was not delivered (the caller
+    /// queues it), exactly as a failed direct write did before
+    /// slice 5.
+    pub fn with_tun_writer(
+        mut self,
+        writer: Arc<dyn Fn(&[u8]) -> std::io::Result<()> + Send + Sync>,
+    ) -> Self {
+        self.tun_writer = Some(writer);
         self
     }
 
@@ -168,6 +190,9 @@ impl PlatformHooks for CallbackPlatformHooks {
     }
 
     async fn write_to_tun(&self, bytes: &[u8]) -> std::io::Result<()> {
+        if let Some(writer) = &self.tun_writer {
+            return writer(bytes);
+        }
         #[cfg(target_os = "linux")]
         if let Some(device) = &self.tun {
             device.send(bytes).await?;
@@ -387,6 +412,40 @@ mod tests {
             .await
             .expect_err("no device attached");
         assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[tokio::test]
+    async fn tun_writer_callback_receives_exact_bytes() {
+        // 4.117 slice 5: the FFI's JNI TUN fd attaches as a writer
+        // callback, and write_to_tun routes to it (not the Linux
+        // device, which is absent here).
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_clone = Arc::clone(&seen);
+        let hooks = CallbackPlatformHooks::from_config(&ClientConfig::default())
+            .with_tun_writer(Arc::new(move |bytes: &[u8]| {
+                seen_clone.lock().unwrap().push(bytes.to_vec());
+                Ok(())
+            }));
+        hooks.write_to_tun(b"pkt").await.expect("writer write");
+        assert_eq!(*seen.lock().unwrap(), vec![b"pkt".to_vec()]);
+    }
+
+    #[tokio::test]
+    async fn tun_writer_error_propagates_as_undelivered() {
+        // A failed writer write is an error, so the caller queues
+        // the packet — exactly as a failed direct TUN write did.
+        let hooks = CallbackPlatformHooks::from_config(&ClientConfig::default())
+            .with_tun_writer(Arc::new(|_: &[u8]| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "tun closed",
+                ))
+            }));
+        let err = hooks
+            .write_to_tun(b"pkt")
+            .await
+            .expect_err("writer failure must surface");
+        assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
     }
 
     #[test]

@@ -36,3 +36,8 @@ tun.workspace = true
 # Test-only: build NetworkInterface values for the advertise-list
 # tests. Already in Cargo.lock via pnet_datalink; no new download.
 ipnetwork = "0.20"
+# Test-only: the paused clock (`#[tokio::test(start_paused)]`,
+# `tokio::time::advance`) for the SessionRuntime::run tests.
+# Feature-unified with the workspace tokio dep for test builds
+# only; the library build is unaffected.
+tokio = { version = "1", features = ["test-util"] }

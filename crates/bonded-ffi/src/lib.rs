@@ -1,24 +1,18 @@
-use bonded_client::{
-    establish_transport_paths, establish_transport_paths_with_observer,
-    peer_listener::PeerShareRelayStats, peer_runtime, ClientTransport,
-};
+use bonded_client::{establish_transport_paths, peer_listener::PeerShareRelayStats, ClientTransport};
 use bonded_client::platform::CallbackPlatformHooks;
-use bonded_client::session_runtime::{
-    SessionRuntime, TickInput, HEARTBEAT_ACTIVE_INTERVAL,
-};
+use bonded_client::session_runtime::{SessionLoopSink, SessionRunParams, SessionRuntime};
+/// The worker loop's control channel carries the client's
+/// [`PathControl`] (moved there verbatim in 4.117 slice 5): the
+/// FFI and the desktop C-ABI only translate into it.
+pub(crate) use bonded_client::session_runtime::PathControl;
 #[cfg(test)]
 use bonded_client::establish_naive_tcp_session;
 use bonded_core::config::ClientConfig;
-use bonded_core::heartbeat::is_idle;
 #[cfg(target_os = "android")]
 use bonded_core::config::SocketNetworkBindFn;
 #[cfg(target_os = "android")]
 use bonded_core::config::SocketProtectFn;
-use bonded_core::session::SessionFrame;
-use bonded_core::session::{
-    decode_observed_network, SessionHeader, SessionState, FLAG_MULTIPATH_RECV, FLAG_NETWORK_NAME,
-    FLAG_PATH_RETIRE, FLAG_PING, FLAG_PONG, FLAG_REDUNDANT, FLAG_SESSION_EPOCH,
-};
+use bonded_core::session::{SessionFrame, SessionHeader, FLAG_PING, FLAG_PONG};
 use bytes::Bytes;
 use std::collections::VecDeque;
 #[cfg(unix)]
@@ -37,8 +31,6 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio_util::sync::CancellationToken;
 
 mod desktop;
-mod path_supervisor;
-use path_supervisor::{PathIndexMap, PathsUpdate, RedialOutcome};
 
 // Per-path connect attempts inside establish_transport_paths each carry an 8s
 // timeout.  With two paths and a bind-aware attempt first, path 0 can take close
@@ -696,7 +688,340 @@ struct AndroidSessionHandle {
     grades: Arc<Mutex<SessionGrades>>,
     path_control_tx: tokio::sync::mpsc::UnboundedSender<PathControl>,
     cancel_token: CancellationToken,
+    /// The running session's supervisor shutdown handle, published
+    /// by [`SessionRuntime::run`] once the runtime exists (4.117
+    /// slice 5). `stop_android_session` aborts the supervisor
+    /// through it before joining the worker, so no re-dial from the
+    /// stopped session can run after its replacement starts.
+    /// `None` until the worker publishes it (a stop before then
+    /// only cancels the token — the worker never got far enough
+    /// to spawn a supervisor).
+    shutdown_slot: Arc<Mutex<Option<bonded_client::session_runtime::RuntimeShutdownHandle>>>,
     worker: Option<JoinHandle<()>>,
+}
+
+/// The FFI's [`SessionLoopSink`] (4.117 slice 5): the snapshot side
+/// of the moved worker loop.
+///
+/// [`SessionRuntime::run`] drives the session; every snapshot
+/// mutation the old `start_android_session` worker performed inline
+/// goes through this sink, which applies it to the session's
+/// [`AndroidSessionSnapshot`] / [`SessionGrades`] / inbound queue
+/// with the existing FFI helpers unchanged — the snapshot JSON
+/// serialisation stays in the FFI, and the runtime stays free of
+/// JSON. Each method is a verbatim move of one `update_snapshot` /
+/// helper call from the old loop body, so the snapshot behaves
+/// exactly as before; only the call site moved.
+///
+/// The sink also carries the diagnostics-uploader context (the app
+/// version code) the trait method cannot take: the uploader is
+/// Android-only and disabled elsewhere, so the non-Android
+/// implementation is a no-op.
+struct AndroidSessionSink {
+    snapshot: Arc<Mutex<AndroidSessionSnapshot>>,
+    grades: Arc<Mutex<SessionGrades>>,
+    inbound_queue: Arc<Mutex<VecDeque<Vec<u8>>>>,
+    wakeup_stats: Arc<SessionWakeupStats>,
+    /// The app version code for the diagnostics uploader's client
+    /// string (Android only; the uploader is a no-op elsewhere).
+    #[cfg(target_os = "android")]
+    diagnostics_client_build: String,
+}
+
+impl SessionLoopSink for AndroidSessionSink {
+    fn publish_path_stats(
+        &self,
+        transports: &[ClientTransport],
+        path_index_of: &[Option<usize>],
+        active_index: usize,
+    ) {
+        publish_path_stats(&self.snapshot, transports, path_index_of, active_index);
+    }
+
+    fn sync_transport_snapshot(
+        &self,
+        transports: &[ClientTransport],
+        active_index: usize,
+    ) {
+        sync_transport_snapshot(&self.snapshot, transports, active_index);
+    }
+
+    fn sync_paused_flags(
+        &self,
+        paused_paths: &std::collections::HashSet<usize>,
+        auto_paused_paths: &std::collections::HashSet<usize>,
+    ) {
+        sync_paused_snapshot_flags(&self.snapshot, paused_paths, auto_paused_paths);
+    }
+
+    fn refresh_wire_stats(&self, transports: &[ClientTransport]) {
+        // Overhead diagnostic (see the old heartbeat tick):
+        // refresh per-path socket byte counters from the live
+        // transports. Publish only runs on structural changes, so
+        // without this the snapshot's wire bytes would go stale
+        // between republishes. Rows are in transport-vec order,
+        // matching `transports`.
+        update_snapshot(&self.snapshot, |session_snapshot| {
+            for (index, transport) in transports.iter().enumerate() {
+                if let Some(stat) = session_snapshot.path_stats.get_mut(index) {
+                    let wire = transport.wire_stats();
+                    stat.wire_tx_bytes = wire.map(|stats| stats.tx_bytes);
+                    stat.wire_rx_bytes = wire.map(|stats| stats.rx_bytes);
+                    stat.quic_ping_frames = wire.map(|stats| stats.ping_frames_tx);
+                    stat.quic_lost_packets = wire.and_then(|stats| stats.quic_lost_packets);
+                    stat.quic_lost_bytes = wire.and_then(|stats| stats.quic_lost_bytes);
+                    stat.quic_sent_packets = wire.and_then(|stats| stats.quic_sent_packets);
+                }
+            }
+        });
+    }
+
+    fn record_interception(&self, path_index: Option<usize>, detail: String) {
+        record_interception(&self.snapshot, path_index, detail);
+    }
+
+    fn record_interception_if_absent(&self, path_index: Option<usize>, detail: String) {
+        let already_recorded = self
+            .snapshot
+            .lock()
+            .expect("android session snapshot lock poisoned")
+            .interception
+            .is_some();
+        if !already_recorded {
+            record_interception(&self.snapshot, path_index, detail);
+        }
+    }
+
+    fn set_connected(&self, connected_at_ms: u64) {
+        update_snapshot(&self.snapshot, |session_snapshot| {
+            session_snapshot.state = "connected".to_owned();
+            session_snapshot.connected_at_ms = connected_at_ms;
+            session_snapshot.last_error = None;
+        });
+    }
+
+    fn set_error(&self, message: String) {
+        update_snapshot(&self.snapshot, |session_snapshot| {
+            session_snapshot.state = "error".to_owned();
+            session_snapshot.last_error = Some(message);
+        });
+    }
+
+    fn note_pong(
+        &self,
+        index: usize,
+        observed: Option<std::net::SocketAddr>,
+        asn_org: Option<String>,
+        ptr_hostname: Option<String>,
+        rtt_ms: Option<u64>,
+    ) {
+        // The heartbeat PONG handler, verbatim: a newer server
+        // stamps the pong payload with the source address it sees
+        // for this path's connection, plus (4.107) the network name
+        // for that address (ASN org + PTR hostname).
+        if let Some(observed) = observed {
+            let observed_ip = observed.ip();
+            let observed = observed.to_string();
+            update_snapshot(&self.snapshot, |session_snapshot| {
+                if let Some(stat) = session_snapshot.path_stats.get_mut(index) {
+                    // Network names (4.109): the ASN org and PTR
+                    // hostname on a row must describe the SAME IP.
+                    // A named pong (carrying an ASN and/or a PTR)
+                    // is the live pair for its observed address:
+                    // when the observed IP changed since the names
+                    // were set, the old names belong to the old IP,
+                    // so clear both before applying the pong's
+                    // names. A pong carrying no name at all (plain
+                    // pong, old server) leaves the stored names
+                    // alone (there is no introduction seed since
+                    // 4.113).
+                    if asn_org.is_some() || ptr_hostname.is_some() {
+                        if observed_ip_changed(stat.server_seen_address.as_deref(), observed_ip)
+                        {
+                            stat.network_asn_org = None;
+                            stat.network_ptr_hostname = None;
+                        }
+                    }
+                    if stat.server_seen_address.as_deref() != Some(observed.as_str()) {
+                        stat.server_seen_address = Some(observed);
+                    }
+                    if let Some(asn_org) = &asn_org {
+                        if stat.network_asn_org.as_deref() != Some(asn_org.as_str()) {
+                            stat.network_asn_org = Some(asn_org.clone());
+                        }
+                    }
+                    if let Some(ptr_hostname) = &ptr_hostname {
+                        if stat.network_ptr_hostname.as_deref() != Some(ptr_hostname.as_str())
+                        {
+                            stat.network_ptr_hostname = Some(ptr_hostname.clone());
+                        }
+                    }
+                }
+            });
+        }
+        if let Some(rtt) = rtt_ms {
+            alog_info!("Heartbeat pong received: rtt={}ms", rtt);
+            // Every path is pinged on the same tick, so the
+            // transport this pong arrived on owns this RTT.
+            update_snapshot(&self.snapshot, |session_snapshot| {
+                if let Some(stat) = session_snapshot.path_stats.get_mut(index) {
+                    stat.last_rtt_ms = rtt;
+                }
+            });
+        }
+    }
+
+    fn note_outbound_sent(&self, packet_len: u64, sent_indices: &[usize]) {
+        update_snapshot(&self.snapshot, |session_snapshot| {
+            session_snapshot.outbound_packets =
+                session_snapshot.outbound_packets.saturating_add(1);
+            session_snapshot.outbound_bytes =
+                session_snapshot.outbound_bytes.saturating_add(packet_len);
+            // Session-level counters count the user packet once;
+            // each path that carried a copy is credited its own
+            // bytes, so a redundant packet shows once at the
+            // session level and N times across the paths.
+            for index in sent_indices {
+                if let Some(stat) = session_snapshot.path_stats.get_mut(*index) {
+                    stat.outbound_bytes = stat.outbound_bytes.saturating_add(packet_len);
+                }
+            }
+        });
+    }
+
+    fn note_inbound_received(&self, index: usize, payload_len: u64) {
+        update_snapshot(&self.snapshot, |session_snapshot| {
+            session_snapshot.inbound_packets =
+                session_snapshot.inbound_packets.saturating_add(1);
+            session_snapshot.inbound_bytes =
+                session_snapshot.inbound_bytes.saturating_add(payload_len);
+            if let Some(stat) = session_snapshot.path_stats.get_mut(index) {
+                stat.inbound_bytes = stat.inbound_bytes.saturating_add(payload_len);
+            }
+        });
+    }
+
+    fn server_seen_address(&self, path_index: usize) -> Option<String> {
+        self.snapshot
+            .lock()
+            .expect("android session snapshot lock poisoned")
+            .path_stats
+            .iter()
+            .find(|stat| stat.path_index == Some(path_index))
+            .and_then(|stat| stat.server_seen_address.clone())
+    }
+
+    fn path_signals(&self, count: usize) -> Vec<bonded_core::traffic_mode::PathSignal> {
+        // Grade totals for one packet's pin decision, from the
+        // session's grade store (no locks held into the pin call:
+        // the snapshot guard is dropped before the store is read).
+        let grade_totals = {
+            let stats = self
+                .snapshot
+                .lock()
+                .expect("android session snapshot lock poisoned")
+                .path_stats
+                .clone();
+            self.grades
+                .lock()
+                .map(|store| store.totals_in_order(&stats))
+                .unwrap_or_default()
+        };
+        path_signals(&self.snapshot, &grade_totals, count)
+    }
+
+    fn traffic_mode_engine(&self) -> bonded_core::traffic_mode::TrafficModeEngine {
+        traffic_mode_engine_snapshot()
+    }
+
+    fn queue_inbound(&self, payload: Vec<u8>) {
+        self.inbound_queue
+            .lock()
+            .expect("android inbound queue lock poisoned")
+            .push_back(payload);
+    }
+
+    fn note_heartbeat_ping(&self) {
+        // Wakeup accounting (battery profiler): one heartbeat PING
+        // per pinged path per tick.
+        self.wakeup_stats
+            .heartbeat_pings_sent
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn note_peer_registered(&self) {
+        update_snapshot(&self.snapshot, |session_snapshot| {
+            session_snapshot.accepted_peer_relay_count =
+                session_snapshot.accepted_peer_relay_count.saturating_add(1);
+            session_snapshot.peer_relay_count = session_snapshot
+                .peer_relay_count
+                .max(session_snapshot.accepted_peer_relay_count);
+        });
+    }
+
+    fn note_relay_loop_terminated(&self) {
+        update_snapshot(&self.snapshot, |session_snapshot| {
+            session_snapshot.accepted_peer_relay_count =
+                session_snapshot.accepted_peer_relay_count.saturating_sub(1);
+            session_snapshot.peer_relay_count = session_snapshot
+                .peer_relay_count
+                .max(session_snapshot.accepted_peer_relay_count);
+        });
+    }
+
+    fn note_peer_share_error(&self, message: String) {
+        update_snapshot(&self.snapshot, |session_snapshot| {
+            session_snapshot.peer_share_error = Some(message);
+        });
+    }
+
+    fn set_relay_stats(&self, stats: Arc<PeerShareRelayStats>) {
+        update_snapshot(&self.snapshot, |session_snapshot| {
+            session_snapshot.relay_stats = stats;
+        });
+    }
+
+    fn set_path_paused(&self, path_index: usize, paused: bool) {
+        update_snapshot(&self.snapshot, |session_snapshot| {
+            for stat in session_snapshot.path_stats.iter_mut() {
+                if stat.path_index == Some(path_index) {
+                    stat.paused = paused;
+                }
+            }
+        });
+    }
+
+    fn spawn_diagnostics_uploader(
+        &self,
+        config: &ClientConfig,
+        dozing: Arc<AtomicBool>,
+    ) {
+        // Periodic diagnostics upload (Android only): silent on
+        // success by design; only failures surface as warnings
+        // (and those warnings themselves land in the ring for the
+        // next upload). The task is detached — dropping its
+        // JoinHandle does not cancel it.
+        #[cfg(target_os = "android")]
+        if config.client.diagnostics_upload_enabled {
+            let _ = bonded_client::diagnostics::spawn_diagnostics_uploader(
+                config.clone(),
+                self.diagnostics_client_build.clone(),
+                std::sync::Arc::new(|| log_ring_read()),
+                std::sync::Arc::new(|message: String| {
+                    alog_warn!("{message}");
+                }),
+                Some(dozing),
+            );
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = (config, dozing);
+        }
+    }
+
+    fn supervisor_redial_attempts(&self) -> Arc<std::sync::atomic::AtomicU64> {
+        Arc::clone(&self.wakeup_stats.supervisor_redial_attempts)
+    }
 }
 
 /// Session-level wakeup counters for the battery profiler, in the
@@ -868,26 +1193,8 @@ const BONDED_FFI_OK: i32 = 0;
 const BONDED_FFI_ERR_NULL_POINTER: i32 = 1;
 const BONDED_FFI_ERR_DECODE: i32 = 2;
 
-const ANDROID_STOP_JOIN_TIMEOUT: Duration = Duration::from_millis(250);
 
 const ANDROID_TRANSPORT_CLOSE_TIMEOUT: Duration = Duration::from_millis(100);
-
-async fn close_client_transports(transports: &mut Vec<ClientTransport>) {
-    for transport in transports.iter_mut() {
-        alog_info!("Worker: closing transport for session stop");
-        let close_result =
-            tokio::time::timeout(ANDROID_TRANSPORT_CLOSE_TIMEOUT, transport.close()).await;
-        if let Err(err) = close_result {
-            eprintln!(
-                "[bonded-ffi] Timed out closing transport after {:?}: {}",
-                ANDROID_TRANSPORT_CLOSE_TIMEOUT, err,
-            );
-        } else {
-            alog_info!("Worker: transport close completed");
-        }
-    }
-    transports.clear();
-}
 
 #[repr(C)]
 pub struct BondedFrameMetadata {
@@ -1223,122 +1530,6 @@ fn client_transport_kind(transport: &ClientTransport) -> &'static str {
     }
 }
 
-/// Whether an existing peer-relay leg is superseded by a newly arrived
-/// leg for the same peer (4.110): same peer, and the existing leg's
-/// introduction expires strictly before the new leg's. The provider's
-/// RelayPathClaims lets a newer introduction take over a path, so the
-/// consumer must replace the old leg, not add alongside it. Same-expiry
-/// legs (the forward + reversed pair from one mutual introduction,
-/// which share expires_at server-side) are NOT superseded — the
-/// complementary direction is kept.
-fn peer_relay_superseded(old_peer: &str, old_expires: u64, new_peer: &str, new_expires: u64) -> bool {
-    old_peer == new_peer && old_expires < new_expires
-}
-
-/// Diff a path-set change against the worker's desired-path map
-/// (`path_index -> bind address`). Returns `(removed, added)`:
-/// indexes whose address vanished, and `(index, address)` pairs for
-/// addresses that appeared, assigned the lowest index used by
-/// neither the desired map (after removals) nor any live transport
-/// (so a returning interface reuses its old index when it is free,
-/// keeping pause flags and snapshot rows stable). Addresses already
-/// desired are untouched even if their position in the new list
-/// moved; duplicates in the new list are ignored after the first
-/// occurrence. Unbound paths (no map entry) are never removed by a
-/// diff — they have no address to match on.
-fn diff_path_addresses(
-    current: &std::collections::HashMap<usize, String>,
-    used_indexes: &std::collections::HashSet<usize>,
-    new_list: &[String],
-) -> (Vec<usize>, Vec<(usize, String)>) {
-    let new_set: std::collections::HashSet<&str> =
-        new_list.iter().map(String::as_str).collect();
-    let mut removed: Vec<usize> = current
-        .iter()
-        .filter(|(_, address)| !new_set.contains(address.as_str()))
-        .map(|(index, _)| *index)
-        .collect();
-    removed.sort_unstable();
-    let removed_set: std::collections::HashSet<usize> =
-        removed.iter().copied().collect();
-    let mut used: std::collections::HashSet<usize> = used_indexes
-        .difference(&removed_set)
-        .copied()
-        .collect();
-    let mut seen: std::collections::HashSet<&str> =
-        current.values().map(String::as_str).collect();
-    let mut added = Vec::new();
-    for address in new_list {
-        if seen.insert(address.as_str()) {
-            let mut index = 0;
-            while used.contains(&index) {
-                index += 1;
-            }
-            used.insert(index);
-            added.push((index, address.clone()));
-        }
-    }
-    (removed, added)
-}
-
-/// Debug controls for one direct path, sent from the app (long-press on
-/// a path row) to the worker loop.
-enum PathControl {
-    /// Pause (`paused = true`) or resume a path. A paused path stays
-    /// in the transport set — heartbeats, session binding and inbound
-    /// traffic are untouched — but outbound flow assignment treats it
-    /// as a last resort (see [`demote_paused_paths`]), so it
-    /// carries ~no traffic while a healthy path exists.
-    Pause { path_index: usize, paused: bool },
-    /// Tear a path's transport down and let the path supervisor
-    /// re-dial it in place (multi-path sessions). On a single-path
-    /// session there is no supervisor, so emptying the transport set
-    /// errors the session and the platform layer restarts it.
-    Reset { path_index: usize },
-    /// A fresh pre-resolved server address (4.116): the DNS record
-    /// moved under a dead tunnel and the platform layer re-resolved
-    /// it outside the tunnel. The worker swaps its own config copy
-    /// and forwards the address to the path supervisor (which holds
-    /// a second config clone) so the next re-dial targets the new
-    /// IP. An address identical to the live one, or one that does
-    /// not parse as an "ip:port" socket address, is ignored — a bad
-    /// value here would break every dial, and the platform layer
-    /// already dedupes; the worker check is defense in depth.
-    RefreshServerAddress { address: String },
-    /// A network path-set change (an interface appeared or
-    /// vanished): surgically add/remove direct paths WITHOUT
-    /// restarting the session, so surviving transports (e.g. the
-    /// cellular QUIC connection when Wi-Fi dies) are never
-    /// recreated. Removed paths are closed, retired server-side
-    /// over a surviving frame transport, and forgotten by the
-    /// supervisor; added paths are dialed by the supervisor (which
-    /// is spawned mid-session if the session started single-path).
-    /// Diffing is by bind address (see [`diff_path_addresses`]):
-    /// unbound paths are never removed by a path-set change, and a
-    /// path's paused flag is kept across its removal (pause is a
-    /// per-index debugging intent, and the index is reused when
-    /// the interface returns).
-    PathsChanged {
-        bind_addresses: Vec<String>,
-        cellular_bind_addresses: Vec<String>,
-    },
-    /// Display interactivity (screen on/off) from the platform
-    /// layer (4.58): the worker combines it with the traffic idle
-    /// state into the peer-runtime pacing flag. No path is touched;
-    /// this only paces the peer-share browse/advertise loops.
-    /// `interactive = true` means the screen is on.
-    DisplayInteractive { interactive: bool },
-    /// Device idle mode (Doze) from the platform layer (4.77):
-    /// `PowerManager.isDeviceIdleMode()`. The worker combines it
-    /// with the heartbeat idle gate (Doze forces the idle cadence,
-    /// like the 4.73 screen-off + battery-saver proxy) and shares
-    /// it with the diagnostics uploader (uploads deferred while
-    /// dozing) and the peer runtime (advertising paused, relay
-    /// attempts deferred while dozing). No path is touched.
-    /// `idle = true` means the device is dozing.
-    DeviceIdleMode { idle: bool },
-}
-
 /// Send one control message to the running session worker. Shared by
 /// the JNI wrappers and the desktop C-ABI: both are thin translation
 /// layers over this slot. Returns false when no session is running
@@ -1350,63 +1541,6 @@ fn send_path_control(control: PathControl) -> bool {
         .as_ref()
         .map(|handle| handle.path_control_tx.send(control).is_ok())
         .unwrap_or(false)
-}
-
-/// Validate a refreshed server address (4.116) against the live
-/// session's current one. Returns the address to apply when it is a
-/// well-formed "ip:port" socket address (IPv4 or bracketed IPv6)
-/// that differs from the current dial target; `None` when it is
-/// malformed (a bad value would break every dial — the session keeps
-/// the frozen address instead) or identical to the current one (no
-/// churn: the supervisor's backoff state is evidence about the live
-/// target, not about a target that never changed). Pure, so the
-/// platform layer's equality rule and the worker's defense-in-depth
-/// check share one definition and one test.
-fn validate_refresh_address(address: &str, current: &str) -> Option<String> {
-    let trimmed = address.trim();
-    if trimmed.is_empty() || trimmed == current.trim() {
-        return None;
-    }
-    trimmed.parse::<std::net::SocketAddr>().ok()?;
-    Some(trimmed.to_owned())
-}
-
-/// Demote paused paths to the end of an already mode-ordered
-/// candidate list (4.51), preserving the mode's order within each
-/// group. The traffic-mode engine owns the ordering now (hash
-/// rotation for the default mode, per-mode orders in 4.52–4.54); this
-/// only applies the pause discipline on top. When every candidate is
-/// paused the mode order covers all of them, so pausing everything
-/// degrades to the mode's behavior instead of blackholing the session.
-fn demote_paused_paths(
-    candidates: Vec<usize>,
-    is_paused: impl Fn(usize) -> bool,
-) -> Vec<usize> {
-    let (mut healthy, mut paused): (Vec<usize>, Vec<usize>) =
-        candidates.into_iter().partition(|&index| !is_paused(index));
-    healthy.append(&mut paused);
-    healthy
-}
-
-/// The fan-out set for a redundant flow (4.54): the healthy prefix
-/// of a demoted candidate list. `demote_paused_paths` is a stable
-/// partition — healthy first, paused last — so taking the prefix up
-/// to the first paused entry is exactly "every live transport".
-/// Paused paths (debug pause and battery-saver auto-pause alike)
-/// never receive a duplicate. When every candidate is paused the
-/// set is empty, and the caller falls back to the ordinary try-list
-/// so the packet still goes out once on a paused path instead of
-/// being dropped. With one transport the set is just it, so the
-/// single-transport degenerate case sends exactly one copy.
-fn redundant_fan_out_targets(
-    candidates: &[usize],
-    is_paused: impl Fn(usize) -> bool,
-) -> Vec<usize> {
-    candidates
-        .iter()
-        .copied()
-        .take_while(|&index| !is_paused(index))
-        .collect()
 }
 
 /// Move WireGuard to the front of the transport preference list for
@@ -1421,44 +1555,6 @@ fn prefer_wireguard_first(protocols: &mut Vec<String>) {
         let wireguard = protocols.remove(position);
         protocols.insert(0, wireguard);
     }
-}
-
-/// Poll every transport's `recv()` concurrently and return the frames
-/// that complete: the first one awaited, plus whatever else is already
-/// buffered (bounded drain, no waiting). Every transport impl's `recv()`
-/// is cancel-safe (persistent read buffers / datagram atomicity), so
-/// dropping the still-pending futures when the caller's `select!` picks
-/// another branch loses nothing.
-///
-/// Events carry their transport's vec index at poll time. Callers must
-/// process removals carefully (errors in descending index order) because
-/// removing a transport shifts the indices above it.
-async fn recv_batch(
-    transports: &mut [ClientTransport],
-) -> Vec<(usize, anyhow::Result<SessionFrame>)> {
-    use futures_util::future::FutureExt;
-    use futures_util::stream::{FuturesUnordered, StreamExt};
-
-    if transports.is_empty() {
-        std::future::pending::<()>().await;
-        unreachable!("recv_batch resumed with no transports");
-    }
-    let mut set: FuturesUnordered<_> = transports
-        .iter_mut()
-        .enumerate()
-        .map(|(index, transport)| async move { (index, transport.recv().await) })
-        .collect();
-    let mut events = Vec::new();
-    if let Some(first) = set.next().await {
-        events.push(first);
-    }
-    while events.len() < 64 {
-        match set.next().now_or_never() {
-            Some(Some(event)) => events.push(event),
-            _ => break,
-        }
-    }
-    events
 }
 
 fn sync_transport_snapshot(
@@ -1495,14 +1591,6 @@ fn sync_transport_snapshot(
     });
 }
 
-/// Whether an error text represents a server-identity verification
-/// failure: the error chain carries the `server-identity-mismatch`
-/// marker, or the text is the canonical user-surfaced identity error.
-fn is_identity_failure_text(text: &str) -> bool {
-    text.contains("server-identity-mismatch")
-        || text.contains("Server identity verification failed")
-}
-
 /// Record a server-identity failure (possible interception) in the
 /// session snapshot for the app to surface, attributed to the path
 /// whose connection presented the bad credentials (`None` for the
@@ -1528,12 +1616,6 @@ fn record_interception(
             at_ms,
         });
     });
-}
-
-/// Per-vec-index path-index slots from the worker's path map, in the
-/// shape [`publish_path_stats`] expects.
-fn path_index_slots(map: &PathIndexMap, len: usize) -> Vec<Option<usize>> {
-    (0..len).map(|index| map.path_of(index)).collect()
 }
 
 /// Refresh the snapshot's paused flags from the debug-pause set and
@@ -1757,7 +1839,19 @@ fn publish_path_stats(
 fn ensure_crypto_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
-
+/// Stop the running Android session (4.117 slice 5): a call into
+/// the runtime's shutdown.
+///
+/// The snapshot reads "stopped" first, then the cancel token is
+/// cancelled (the worker selects on it in establishment, discovery
+/// and the main loop, so it exits promptly from every phase) and an
+/// empty outbound packet wakes the loop if it is parked on the
+/// outbound channel. The supervisor is aborted through the shutdown
+/// handle the worker published, and the worker thread is then
+/// JOINED — no timeout, no abandon. The old 250 ms abandon-and-leak
+/// let a stop/start during connect run two workers concurrently
+/// (whole-codebase review finding): the next start calls this
+/// first, so it cannot spawn until the old worker is gone.
 fn stop_android_session() {
     let handle = {
         let mut slot = android_session_slot()
@@ -1773,19 +1867,22 @@ fn stop_android_session() {
         });
         handle.cancel_token.cancel();
         let _ = handle.outbound_tx.send(Vec::new());
-        if let Some(worker) = handle.worker.take() {
-            let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<()>(1);
-            thread::spawn(move || {
-                let _ = worker.join();
-                let _ = done_tx.send(());
-            });
-
-            if done_rx.recv_timeout(ANDROID_STOP_JOIN_TIMEOUT).is_err() {
-                alog_warn!(
-                    "stop_android_session: worker join timed out after {:?}; continuing teardown",
-                    ANDROID_STOP_JOIN_TIMEOUT,
-                );
+        // Abort the supervisor before joining the worker: the
+        // supervisor task outlives the loop's select (a dial
+        // deadline is 30 s), so the token alone cannot stop it,
+        // and a re-dial from the stopped session must never run
+        // after its replacement starts. No supervisor was ever
+        // spawned (stop before the runtime existed) — a no-op.
+        if let Ok(slot) = handle.shutdown_slot.lock() {
+            if let Some(shutdown) = slot.as_ref() {
+                shutdown.shutdown();
             }
+        }
+        if let Some(worker) = handle.worker.take() {
+            // Join with no timeout: the worker exits promptly on
+            // the cancelled token from every phase, and abandoning
+            // it here would resurrect the double-worker hole.
+            let _ = worker.join();
         }
     }
 
@@ -1849,11 +1946,9 @@ fn start_android_session(
     // session's grades can never rank this session's paths. The
     // core trackers are the single producer; nothing is pushed.
     let grades = Arc::new(Mutex::new(SessionGrades::new()));
-    let worker_grades = Arc::clone(&grades);
 
-    let (outbound_tx, mut outbound_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    let (outbound_tx, outbound_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
     let inbound_queue = Arc::new(Mutex::new(VecDeque::new()));
-    let worker_inbound_queue = Arc::clone(&inbound_queue);
     let wakeup_stats = Arc::new(SessionWakeupStats::default());
     let snapshot = Arc::new(Mutex::new(AndroidSessionSnapshot {
         state: "connecting".to_owned(),
@@ -1874,9 +1969,7 @@ fn start_android_session(
         path_stats: Vec::new(),
         interception: None,
     }));
-    let worker_snapshot = Arc::clone(&snapshot);
     let cancel_token = CancellationToken::new();
-    let worker_cancel_token = cancel_token.clone();
     let worker_snapshot_panic = Arc::clone(&snapshot);
     let mut config = android_client_config(
         server_address,
@@ -1924,2146 +2017,122 @@ fn start_android_session(
         })));
     }
 
-    let (path_control_tx, mut path_control_rx) =
+    let (path_control_tx, path_control_rx) =
         tokio::sync::mpsc::unbounded_channel::<PathControl>();
-    // The worker thread moves its own clone: the snapshot holds one
-    // Arc and the worker increments the other; the JSON reads live.
-    let worker_wakeup_stats = Arc::clone(&wakeup_stats);
-    let worker = thread::spawn(move || {
-        let runtime = match tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        {
-            Ok(runtime) => runtime,
-            Err(err) => {
-                alog_error!("Failed to create tokio runtime: {}", err);
-                update_snapshot(&worker_snapshot, |session_snapshot| {
-                    session_snapshot.state = "error".to_owned();
-                    session_snapshot.last_error =
-                        Some(format!("failed to create tokio runtime: {err}"));
-                });
-                return;
-            }
-        };
 
-        let catch_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            runtime.block_on(async move {
-            // Doze flag (4.77), shared with the diagnostics
-            // uploader (uploads deferred while dozing) and the
-            // peer runtime (advertising paused, relay attempts
-            // deferred while dozing). The worker owns it and flips
-            // it from `PathControl::DeviceIdleMode`; created here,
-            // ahead of the uploader spawn, so both consumers can
-            // share it. Created even when diagnostics uploads are
-            // disabled — the peer runtime still needs it.
-            let device_idle_mode_flag = Arc::new(AtomicBool::new(false));
-            // Periodic diagnostics upload: silent on success by design;
-            // only failures surface here as warnings (and those warnings
-            // themselves land in the ring for the next upload).
-            #[cfg(target_os = "android")]
-            if config.client.diagnostics_upload_enabled {
-                // Restored: 4.95 removed this binding as dead, but the
-                // Android-only use below still needs it (E0425 on Android).
-                let diagnostics_client_build = _app_version_code.to_string();
-                let _diagnostics_task = bonded_client::diagnostics::spawn_diagnostics_uploader(
-                    config.clone(),
-                    diagnostics_client_build.clone(),
-                    std::sync::Arc::new(|| log_ring_read()),
-                    std::sync::Arc::new(|message: String| {
-                        alog_warn!("{message}");
-                    }),
-                    Some(device_idle_mode_flag.clone()),
-                );
-            }
-            alog_info!("Worker: establishing transport paths");
-            // Bench instrumentation (quic-probe-diag): the WAN-session
-            // dials observably never invoked the network-bind callback
-            // while LAN-session dials did. Record, per establishment
-            // cycle, whether this worker's config actually carries the
-            // callbacks — distinguishing "config lost them" from
-            // "the dial path skipped them".
-            alog_info!(
-                "Worker: establish config callbacks protect={} network_bind={}",
-                config.socket_protect.is_some(),
-                config.socket_network_bind.is_some()
-            );
-            let requested_paths = path_count.max(1);
-            // Path indexes of the transports establishment returns, in
-            // lockstep with `transports` below: establishment now yields
-            // whatever subset of the requested paths connected (a dead
-            // path no longer vetoes the session), and the supervisor
-            // needs the true indexes to re-dial the missing ones.
-            let session_path_indexes: Vec<usize>;
-            let mut transports = match tokio::time::timeout(
-                ANDROID_PATH_ESTABLISH_TIMEOUT,
-                establish_transport_paths_with_observer(&config, requested_paths, |message| {
-                    alog_info!("Worker: {message}");
-                    // The client emits a machine-readable marker when a
-                    // path's attempt fails server-identity verification;
-                    // record it for the app to surface as an interception
-                    // warning attributed to that path.
-                    if let Some(rest) =
-                        message.strip_prefix("server-identity-mismatch path_index=")
-                    {
-                        if let Some((index, detail)) = rest.split_once(" detail=") {
-                            if let Ok(path_index) = index.parse::<usize>() {
-                                record_interception(
-                                    &worker_snapshot,
-                                    Some(path_index),
-                                    detail.to_owned(),
-                                );
-                            }
-                        }
-                    }
-                }),
-            )
-            .await
-            {
-                Ok(Ok(established)) => {
-                    session_path_indexes =
-                        established.iter().map(|(path_index, _)| *path_index).collect();
-                    alog_info!(
-                        "Transport paths established: count={} path_indexes={:?}",
-                        established.len(),
-                        session_path_indexes
-                    );
-                    let transports: Vec<ClientTransport> =
-                        established.into_iter().map(|(_, transport)| transport).collect();
-                    for (index, transport) in transports.iter().enumerate() {
-                        let kind = client_transport_kind(transport);
-                        alog_info!("  transport[{}] = {}", index, kind);
-                    }
-                    let now_ms = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map(|d| d.as_millis() as u64)
-                        .unwrap_or(0);
-                    sync_transport_snapshot(&worker_snapshot, &transports, 0);
-                    publish_path_stats(
-                        &worker_snapshot,
-                        &transports,
-                        &session_path_indexes
-                            .iter()
-                            .map(|index| Some(*index))
-                            .collect::<Vec<_>>(),
-                        0,
-                    );
-                    update_snapshot(&worker_snapshot, |session_snapshot| {
-                        session_snapshot.state = "connected".to_owned();
-                        session_snapshot.connected_at_ms = now_ms;
-                        session_snapshot.last_error = None;
-                    });
-                    transports
-                }
-                Ok(Err(err)) => {
-                    alog_error!("Failed to establish transport paths: {}", err);
-                    // Establishment returns Err only for a server-identity
-                    // failure. If no per-path marker was recorded (the
-                    // pre-session identity gate failed, before any path
-                    // existed), record it unattributed so the app still
-                    // surfaces the warning.
-                    if is_identity_failure_text(&format!("{err:#}")) {
-                        let already_recorded = worker_snapshot
-                            .lock()
-                            .expect("android session snapshot lock poisoned")
-                            .interception
-                            .is_some();
-                        if !already_recorded {
-                            record_interception(
-                                &worker_snapshot,
-                                None,
-                                format!("{err:#}"),
-                            );
-                        }
-                    }
-                    update_snapshot(&worker_snapshot, |session_snapshot| {
-                        session_snapshot.state = "error".to_owned();
-                        session_snapshot.last_error = Some(err.to_string());
-                    });
-                    return;
-                }
-                Err(_) => {
-                    let message = format!(
-                        "timed out after {}s while establishing transport paths",
-                        ANDROID_PATH_ESTABLISH_TIMEOUT.as_secs()
-                    );
-                    alog_error!("{}", message);
-                    update_snapshot(&worker_snapshot, |session_snapshot| {
-                        session_snapshot.state = "error".to_owned();
-                        session_snapshot.last_error = Some(message.clone());
-                    });
-                    return;
-                }
-            };
-            // Desired direct paths, by durable path index: the bind
-            // address for every path this session wants, whether or
-            // not it established (a path missing at start is still
-            // desired — the supervisor dials it). This map is the
-            // path-set change's source of truth, shared with the
-            // supervisor (which reads it at dial time, since the
-            // session-start config is frozen) and with the peer-share
-            // runtime (which reads it to claim one relay upstream per
-            // live provider path). Paths with no config entry are
-            // unbound (default-network dials) and have no entry here;
-            // they are never removed by a path-set diff. Created here,
-            // ahead of the peer runtime start, so the runtime can
-            // share it.
-            let path_addresses: Arc<
-                std::sync::RwLock<std::collections::HashMap<usize, String>>,
-            > = Arc::new(std::sync::RwLock::new(
-                (0..requested_paths)
-                    .filter_map(|path_index| {
-                        config
-                            .client
-                            .path_bind_addresses
-                            .get(path_index)
-                            .map(|address| (path_index, address.clone()))
-                    })
-                    .collect(),
-            ));
-            let (peer_transport_tx, mut peer_transport_rx) = tokio::sync::mpsc::unbounded_channel();
-            let _peer_transport_hold = peer_transport_tx.clone();
-            // Peer-share idle pacing (4.58): the browse loop and the
-            // advertise watcher slow down while the session is idle
-            // with the screen off. The worker owns the flag and
-            // refreshes it from the traffic idle state (heartbeat
-            // tick) and the display state the platform layer pushes
-            // (`PathControl::DisplayInteractive`); the peer runtime
-            // only reads it. Created here, ahead of the peer runtime
-            // start, so the runtime can share it.
-            let peer_pacing_idle = Arc::new(AtomicBool::new(false));
-            // Display / Doze state (4.58/4.77) is owned by the
-            // session runtime (constructed below): the platform
-            // layer re-pushes the current state at session start,
-            // and the runtime's mirrors default to screen-on /
-            // not-dozing, as the loop's locals did. The shared
-            // `device_idle_mode_flag` still feeds the diagnostics
-            // uploader and the peer runtime.
-            let _peer_share_runtime = if config.client.peer_share_enabled {
-                let peer_snapshot = Arc::clone(&worker_snapshot);
-                let peer_logger = Arc::new(move |message: String| {
-                    alog_info!("PeerShare: {}", message);
-                    update_snapshot(&peer_snapshot, |session_snapshot| {
-                        if message == "registered upstream relay session" {
-                            session_snapshot.accepted_peer_relay_count =
-                                session_snapshot.accepted_peer_relay_count.saturating_add(1);
-                        } else if message.starts_with("relay loop terminated:") {
-                            session_snapshot.accepted_peer_relay_count =
-                                session_snapshot.accepted_peer_relay_count.saturating_sub(1);
-                        }
-                        session_snapshot.peer_relay_count = session_snapshot
-                            .peer_relay_count
-                            .max(session_snapshot.accepted_peer_relay_count);
-                    });
-                });
-                match peer_runtime::start_peer_share_runtime(
-                    &config,
-                    peer_transport_tx,
-                    Some(peer_logger),
-                    Some(peer_runtime::ProviderPathSource::Live(path_addresses.clone())),
-                    Some(peer_pacing_idle.clone()),
-                    Some(device_idle_mode_flag.clone()),
-                )
-                .await {
-                    Ok(runtime) => {
-                        // Hand the runtime's live relay counters to the
-                        // snapshot so the app can show what others used
-                        // through this phone's paths.
-                        let relay_stats = runtime.relay_stats();
-                        update_snapshot(&worker_snapshot, |session_snapshot| {
-                            session_snapshot.relay_stats = relay_stats;
-                        });
-                        Some(runtime)
-                    }
-                    Err(err) => {
-                        // Peer-share is an enhancement, not the session itself:
-                        // degrade to a direct-paths-only session instead of
-                        // tearing down transports that already connected.
-                        alog_error!(
-                            "Peer-share runtime failed to start; continuing without peer-share: {}",
-                            err
-                        );
-                        update_snapshot(&worker_snapshot, |session_snapshot| {
-                            session_snapshot.peer_share_error = Some(err.to_string());
-                        });
-                        None
-                    }
-                }
+    // Platform hooks (4.117 slice 3): the session's platform
+    // operations — socket protect/bind, TUN writes — go through
+    // these, so the worker loop in the client never touches the
+    // FFI's globals directly. The TUN writer is the JNI-owned fd:
+    // a failed direct write queues the packet, exactly as the old
+    // loop's `write_inbound_packet_to_tun` boolean did. The writer
+    // slot itself is service-lifetime state (see the NOTE in
+    // `stop_android_session`); attaching it here only hands the
+    // current fd to this session's hooks.
+    let mut hooks = CallbackPlatformHooks::from_config(&config);
+    #[cfg(unix)]
+    {
+        hooks = hooks.with_tun_writer(Arc::new(|payload: &[u8]| {
+            if write_inbound_packet_to_tun(payload) {
+                Ok(())
             } else {
-                None
-            };
-            // Dial-back notifications (4.57): the session worker
-            // intercepts FLAG_PEER_DIAL_BACK frames on this
-            // session's transports and forwards them to the peer
-            // runtime's dial-back handler, which dials the
-            // consumer back. None when peer-share is off or the
-            // runtime is consumer-only (no handler exists).
-            let dial_back_tx = _peer_share_runtime
-                .as_ref()
-                .and_then(|runtime| runtime.dial_back_tx());
-            // Complete server-side session binding on every path with an
-            // initial PING/PONG discovery exchange, mirroring the Linux
-            // packet loop. The server binds the session to the first frame
-            // it receives after authentication (resolve_session_binding)
-            // and answers the ping with a PONG carrying the authoritative
-            // session id, which the frame state below adopts. Without this
-            // exchange the session sent nothing until the heartbeat,
-            // and any teardown inside that window (e.g. the pre-129
-            // peer-share failure path) closed the transports before the
-            // server ever saw a frame — the server logged "failed to
-            // receive initial session frame" and no session ever bound.
-            let mut session_id: u32 = 0;
-            // Path index of each transports[i], in lockstep: session
-            // start establishes an arbitrary subset of the requested
-            // paths (their true indexes, from establishment), and every
-            // removal below removes from both vectors.
-            let mut candidate_paths: Vec<usize> = session_path_indexes;
-            if candidate_paths.len() != transports.len() {
-                // Defensive: establishment's contract is one index per
-                // transport; never let a drift here corrupt the map.
-                candidate_paths = (0..transports.len()).collect();
+                Err(std::io::Error::other("TUN write failed"))
             }
-            let mut path_index = 0_usize;
-            // Discovery timing (4.61): elapsed times below let a
-            // client log be correlated with the server log to tell
-            // "ping never sent" (send error) from "ping lost / server
-            // never answered" (client timeout, no server-side bind)
-            // from "pong lost" (server bound the session, client
-            // timed out anyway).
-            let discovery_start = Instant::now();
-            // Worker epoch: one value for this worker's whole life,
-            // carried on every session-start binding PING so the
-            // server can retire transports left by a previous worker
-            // (see FLAG_SESSION_EPOCH). Supervisor re-dials never
-            // carry it (same worker, same epoch).
-            let session_epoch: u64 = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(0);
-            while path_index < transports.len() {
-                let kind = client_transport_kind(&transports[path_index]);
-                let ping = SessionFrame {
-                    header: SessionHeader {
-                        connection_id: 0,
-                        sequence: 0,
-                        flags: FLAG_PING | FLAG_MULTIPATH_RECV | FLAG_SESSION_EPOCH,
-                    },
-                    payload: Bytes::copy_from_slice(&session_epoch.to_be_bytes()),
-                };
-                if let Err(err) = transports[path_index].send(ping).await {
-                    alog_warn!(
-                        "Worker: discovery path {} ({}) PING send failed ({}ms into discovery): {}",
-                        path_index, kind, discovery_start.elapsed().as_millis(), err
-                    );
-                    transports.remove(path_index);
-                    candidate_paths.remove(path_index);
-                    continue;
-                }
-                let ping_sent_at = Instant::now();
-                alog_info!(
-                    "Worker: discovery path {} ({}) sent session PING ({}ms into discovery)",
-                    path_index, kind, discovery_start.elapsed().as_millis()
-                );
-                match tokio::time::timeout(
-                    Duration::from_secs(10),
-                    transports[path_index].recv(),
-                )
-                .await
-                {
-                    Ok(Ok(frame)) if frame.header.flags & FLAG_PONG != 0 => {
-                        session_id = frame.header.connection_id;
-                        alog_info!(
-                            "Worker: path {} ({}) bound to session {} (PONG {}ms after PING)",
-                            path_index, kind, session_id, ping_sent_at.elapsed().as_millis()
-                        );
-                        path_index += 1;
-                    }
-                    Ok(Ok(frame)) => {
-                        // A dial-back notification can arrive while
-                        // binding (the session is registered at auth,
-                        // before the binding PONG): forward it to the
-                        // dial-back handler and re-send the binding
-                        // ping instead of failing session start on a
-                        // non-PONG frame (4.57).
-                        if peer_runtime::forward_dial_back_frame(&frame, &dial_back_tx) {
-                            continue;
-                        }
-                        let message = format!(
-                            "expected session announcement pong on path {path_index} ({}), got a frame with flags={} ({}ms after PING)",
-                            kind, frame.header.flags, ping_sent_at.elapsed().as_millis()
-                        );
-                        alog_error!("Worker: {}", message);
-                        update_snapshot(&worker_snapshot, |session_snapshot| {
-                            session_snapshot.state = "error".to_owned();
-                            session_snapshot.last_error = Some(message);
-                        });
-                        close_client_transports(&mut transports).await;
-                        return;
-                    }
-                    Ok(Err(err)) => {
-                        alog_warn!(
-                            "Worker: discovery path {} ({}) recv failed ({}ms after PING): {}",
-                            path_index, kind, ping_sent_at.elapsed().as_millis(), err
-                        );
-                        transports.remove(path_index);
-                        candidate_paths.remove(path_index);
-                    }
-                    Err(_) => {
-                        alog_warn!(
-                            "Worker: discovery path {} ({}) epoch PING timed out ({}ms after PING); retrying as plain PING",
-                            path_index, kind, ping_sent_at.elapsed().as_millis()
-                        );
-                        // Old servers drop non-empty PINGs without a
-                        // PONG, so an epoch binding times out against
-                        // them. Retry once as a plain PING before
-                        // giving up on the path; a new server answers
-                        // the epoch PING, so this costs nothing there
-                        // (a late epoch PONG also satisfies the retry
-                        // below, since only FLAG_PONG is checked).
-                        let plain_ping = SessionFrame {
-                            header: SessionHeader {
-                                connection_id: 0,
-                                sequence: 0,
-                                flags: FLAG_PING | FLAG_MULTIPATH_RECV,
-                            },
-                            payload: Bytes::new(),
-                        };
-                        let retried = match transports[path_index].send(plain_ping).await {
-                            Ok(()) => {
-                                let retry_sent_at = Instant::now();
-                                match tokio::time::timeout(
-                                    Duration::from_secs(10),
-                                    transports[path_index].recv(),
-                                )
-                                .await
-                                {
-                                    Ok(Ok(frame))
-                                        if frame.header.flags & FLAG_PONG != 0 =>
-                                    {
-                                        session_id = frame.header.connection_id;
-                                        alog_info!(
-                                            "Worker: path {} ({}) bound to session {} (plain retry, PONG {}ms after retry PING)",
-                                            path_index, kind, session_id, retry_sent_at.elapsed().as_millis()
-                                        );
-                                        path_index += 1;
-                                        true
-                                    }
-                                    _ => false,
-                                }
-                            }
-                            Err(err) => {
-                                alog_warn!(
-                                    "Worker: discovery path {} ({}) plain-retry PING send failed ({}ms since epoch PING): {}",
-                                    path_index, kind, ping_sent_at.elapsed().as_millis(), err
-                                );
-                                false
-                            }
-                        };
-                        if !retried {
-                            alog_warn!(
-                                "Worker: path {} ({}) timed out during session discovery ({}ms since epoch PING)",
-                                path_index, kind, ping_sent_at.elapsed().as_millis()
-                            );
-                            transports.remove(path_index);
-                            candidate_paths.remove(path_index);
-                        }
-                    }
-                }
-            }
-            if transports.is_empty() {
-                let message =
-                    "all transport paths failed session discovery".to_owned();
-                alog_error!("Worker: {}", message);
-                update_snapshot(&worker_snapshot, |session_snapshot| {
-                    session_snapshot.state = "error".to_owned();
-                    session_snapshot.last_error = Some(message);
-                });
-                return;
-            }
-            sync_transport_snapshot(&worker_snapshot, &transports, 0);
-            publish_path_stats(
-                &worker_snapshot,
-                &transports,
-                &candidate_paths
-                    .iter()
-                    .map(|index| Some(*index))
-                    .collect::<Vec<_>>(),
-                0,
-            );
-            // F4: give every direct path a durable identity and an
-            // owner. candidate_paths[i] is the path index of
-            // transports[i]; the map keeps that association across the
-            // worker loop's inserts/removals, and the supervisor
-            // re-dials any path that is missing now or lost later.
-            let mut path_index_map = PathIndexMap::new();
-            for (vec_index, path_index) in candidate_paths.iter().enumerate() {
-                path_index_map.insert(vec_index, *path_index);
-            }
-            // Debug-paused direct paths, by durable path index (not
-            // vec index, which shifts on insert/remove). Paused paths
-            // stay connected; only outbound assignment deprioritizes
-            // them (see demote_paused_paths).
-            let mut paused_paths: std::collections::HashSet<usize> =
-                std::collections::HashSet::new();
-            // Session runtime (4.117 slice 4): one owner for the
-            // supervisor, the heartbeat / idle logic, the
-            // battery-saver (standby ping + cellular parking), and
-            // the adaptive pinning. Constructed fresh per session
-            // start, so no decision state survives a stop /
-            // restart. It owns the supervisor channels (sends
-            // before any supervisor exists buffer harmlessly),
-            // the heartbeat state, the parking sets, and the
-            // adaptive flow table; the loop below calls
-            // `runtime.tick` on every heartbeat tick and routes
-            // supervisor notifications and pinning through it.
-            // The supervisor is spawned for multi-path sessions;
-            // a session that starts single-path grows one in the
-            // PathsChanged arm.
-            let (redial_outcome_tx, mut redial_outcome_rx) =
-                tokio::sync::mpsc::unbounded_channel::<RedialOutcome>();
-            let supervisor_log: Arc<dyn Fn(String) + Send + Sync> =
-                Arc::new(|message: String| {
-                    alog_info!("PathSupervisor: {message}");
-                });
-            let mut runtime = SessionRuntime::new(
-                Arc::new(CallbackPlatformHooks::from_config(&config)),
-                config.clone(),
-                requested_paths,
-                worker_cancel_token.clone(),
-                path_addresses.clone(),
-                redial_outcome_tx.clone(),
-                supervisor_log,
-                Arc::clone(&wakeup_stats.supervisor_redial_attempts),
-                transports.len(),
-                Instant::now(),
-            );
-            if requested_paths >= 2 {
-                runtime.spawn_supervisor(
-                    (0..requested_paths).collect(),
-                    candidate_paths.clone(),
-                    session_id,
-                );
-            }
-            let mut active_index = 0_usize;
-            let mut session = SessionState::new(session_id);
-            let mut ping_sequence = 0u64;
-            let mut last_ping_sent_ms: Option<u64> = None;
-            // Adaptive heartbeat (battery): 10 s while traffic flows,
-            // 60 s on the active path only while idle — see
-            // bonded_core::heartbeat for the policy. While active,
-            // standby paths are pinged at the 60 s standby cadence
-            // (4.74), not every tick. While idle, the heartbeat goes
-            // idle when the screen is off AND battery saver is on,
-            // regardless of background traffic (4.73). The 10 s active
-            // cadence is kept deliberately: the server reaps any
-            // transport it receives nothing on for 90 s, so a 60 s
-            // cadence leaves 30 s of slack and a single
-            // doze/scheduler stall kills every idle standby path
-            // (measured 2026-10-18: median direct-transport lifetime
-            // 276 s in production logs). While idle that risk is
-            // accepted for the active path too, and standby paths are
-            // allowed to be reaped — they are re-pinged (and evicted
-            // if dead, then re-dialed by the supervisor) when traffic
-            // resumes. A fresh interval's first tick fires immediately,
-            // so it is consumed below and on every mode flip.
-            let mut heartbeat = tokio::time::interval(HEARTBEAT_ACTIVE_INTERVAL);
-            heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            let mut last_traffic = Instant::now();
-            let mut last_transport_change = Instant::now();
-            // Consume the immediate first tick so the first ping fires after 10s, not instantly.
-            heartbeat.tick().await;
+        }));
+    }
 
-            loop {
-                tokio::select! {
-                    _ = worker_cancel_token.cancelled() => {
-                        alog_info!("Worker: cancellation requested");
-                        close_client_transports(&mut transports).await;
-                        break;
-                    }
-                    control = path_control_rx.recv() => {
-                        match control {
-                            Some(PathControl::Pause { path_index, paused }) => {
-                                if paused {
-                                    paused_paths.insert(path_index);
-                                } else {
-                                    paused_paths.remove(&path_index);
-                                }
-                                update_snapshot(
-                                    &worker_snapshot,
-                                    |session_snapshot| {
-                                        for stat in session_snapshot
-                                            .path_stats
-                                            .iter_mut()
-                                        {
-                                            if stat.path_index == Some(path_index) {
-                                                stat.paused = paused;
-                                            }
-                                        }
-                                    },
-                                );
-                                alog_info!(
-                                    "Worker: path {} {}",
-                                    path_index,
-                                    if paused { "paused" } else { "resumed" }
-                                );
-                            }
-                            Some(PathControl::DisplayInteractive { interactive }) => {
-                                // Peer-share idle pacing (4.58): the
-                                // flag flips now, not on the next
-                                // heartbeat tick, so a screen-on
-                                // restores full discovery cadence
-                                // immediately. The runtime owns the
-                                // display mirror and computes the
-                                // pacing flag from it.
-                                let pacing_idle = runtime.set_display_interactive(
-                                    interactive,
-                                    Instant::now(),
-                                    last_traffic,
-                                    last_transport_change,
-                                );
-                                peer_pacing_idle.store(pacing_idle, Ordering::Relaxed);
-                                alog_info!(
-                                    "Worker: display interactive={interactive}"
-                                );
-                            }
-                            Some(PathControl::DeviceIdleMode { idle }) => {
-                                // Doze (4.77): the flag flips now, so
-                                // the next heartbeat tick, the next
-                                // diagnostics period, and the next
-                                // peer-runtime poll all see it
-                                // immediately — a wake restores full
-                                // cadence without waiting out a
-                                // period. The heartbeat gate reads
-                                // the runtime's mirror; the uploader and
-                                // the peer runtime read the shared
-                                // flag.
-                                runtime.set_device_idle_mode(idle);
-                                device_idle_mode_flag
-                                    .store(idle, Ordering::Relaxed);
-                                alog_info!("Worker: device idle mode={idle}");
-                            }
-                            Some(PathControl::Reset { path_index }) => {
-                                if let Some(vec_index) =
-                                    path_index_map.vec_index_of(path_index)
-                                {
-                                    paused_paths.remove(&path_index);
-                                    last_transport_change = Instant::now();
-                                    let mut transport =
-                                        transports.remove(vec_index);
-                                    let _ = transport.close().await;
-                                    path_index_map.on_remove(vec_index);
-                                    if vec_index < active_index {
-                                        active_index -= 1;
-                                    } else if vec_index == active_index
-                                        && active_index >= transports.len()
-                                    {
-                                        active_index = 0;
-                                    }
-                                    // Battery saver (4.61): a path was
-                                    // reset — re-evaluate parking
-                                    // immediately on path loss. The
-                                    // runtime owns the parking sets;
-                                    // the snapshot's paused flags are
-                                    // synced only when the live
-                                    // auto-pause set changes, as
-                                    // before.
-                                    if runtime
-                                        .reevaluate_parking(
-                                            is_idle(
-                                                last_traffic,
-                                                last_transport_change,
-                                                Instant::now(),
-                                            ),
-                                            &path_index_map.path_indexes(),
-                                        )
-                                        .auto_paused_changed
-                                    {
-                                        sync_paused_snapshot_flags(
-                                            &worker_snapshot,
-                                            &paused_paths,
-                                            runtime.auto_paused_paths(),
-                                        );
-                                    }
-                                    sync_transport_snapshot(
-                                        &worker_snapshot,
-                                        &transports,
-                                        active_index,
-                                    );
-                                    publish_path_stats(
-                                        &worker_snapshot,
-                                        &transports,
-                                        &path_index_slots(
-                                            &path_index_map,
-                                            transports.len(),
-                                        ),
-                                        active_index,
-                                    );
-                                    alog_info!(
-                                        "Worker: path {} reset by debug control",
-                                        path_index
-                                    );
-                                    if transports.is_empty() {
-                                        // No supervisor on a single-path
-                                        // session: nothing will re-dial,
-                                        // so fail the session and let the
-                                        // platform layer restart it.
-                                        update_snapshot(
-                                            &worker_snapshot,
-                                            |session_snapshot| {
-                                                session_snapshot.state =
-                                                    "error".to_owned();
-                                                session_snapshot.last_error =
-                                                    Some(format!(
-                                                        "path {path_index} reset with no other transport; restarting session"
-                                                    ));
-                                            },
-                                        );
-                                        break;
-                                    }
-                                    let _ = runtime.note_path_lost(path_index);
-                                } else {
-                                    alog_warn!(
-                                        "Worker: reset for unknown path {}",
-                                        path_index
-                                    );
-                                }
-                            }
-                            Some(PathControl::RefreshServerAddress { address }) => {
-                                // DNS refresh (4.116): the platform
-                                // layer re-resolved the server
-                                // hostname outside the dead tunnel.
-                                // Swap this worker's dial target and
-                                // forward the address to the path
-                                // supervisor, which holds a second
-                                // config clone and makes every
-                                // missing path due at once — the next
-                                // re-dial targets the new IP. A
-                                // malformed or unchanged address is
-                                // ignored (see
-                                // validate_refresh_address). With no
-                                // supervisor (single-path session)
-                                // there is nothing to forward to: the
-                                // worker config still updates, and
-                                // the platform layer has already
-                                // persisted the fresh address, so the
-                                // next session (re)start dials it.
-                                match validate_refresh_address(
-                                    &address,
-                                    &config.client.server_resolved_address,
-                                ) {
-                                    Some(fresh) => {
-                                        alog_info!(
-                                            "Worker: server address refreshed {} -> {}",
-                                            config.client.server_resolved_address,
-                                            fresh
-                                        );
-                                        config.client.server_resolved_address =
-                                            fresh.clone();
-                                        runtime.refresh_server_address(fresh);
-                                    }
-                                    None => {
-                                        alog_info!(
-                                            "Worker: ignoring refresh to {:?} (malformed or unchanged; current {})",
-                                            address,
-                                            config.client.server_resolved_address
-                                        );
-                                    }
-                                }
-                            }
-                            Some(PathControl::PathsChanged {
-                                bind_addresses,
-                                cellular_bind_addresses: new_cellular,
-                            }) => {
-                                // The cellular set rides with the path
-                                // set: a roam can move the cellular
-                                // address, and battery saver must keep
-                                // parking the right path.
-                                runtime.set_cellular_bind_addresses(
-                                    new_cellular.into_iter().collect(),
-                                );
-                                // Surgical path-set update: surviving
-                                // transports are never touched (no
-                                // session restart, no re-dial of
-                                // healthy paths). Only remove what
-                                // vanished and queue what appeared.
-                                let live_indexes: std::collections::HashSet<usize> =
-                                    path_index_map.path_indexes().into_iter().collect();
-                                let (removed, added) = {
-                                    let desired = path_addresses
-                                        .read()
-                                        .expect("path address map lock poisoned");
-                                    diff_path_addresses(
-                                        &desired,
-                                        &live_indexes,
-                                        &bind_addresses,
-                                    )
-                                };
-                                if removed.is_empty() && added.is_empty() {
-                                    alog_info!(
-                                        "Worker: path-set change is a no-op"
-                                    );
-                                } else {
-                                    alog_info!(
-                                        "Worker: path-set change removed={:?} added={:?}",
-                                        removed, added
-                                    );
-                                    // Capture each removed path's
-                                    // server-observed address before
-                                    // its transport (and snapshot
-                                    // row) goes away, for the retire
-                                    // frames below.
-                                    let mut retire_observed: Vec<String> = Vec::new();
-                                    for path_index in &removed {
-                                        if let Some(vec_index) =
-                                            path_index_map.vec_index_of(*path_index)
-                                        {
-                                            let mut observed: Option<String> = None;
-                                            update_snapshot(
-                                                &worker_snapshot,
-                                                |session_snapshot| {
-                                                    observed = session_snapshot
-                                                        .path_stats
-                                                        .iter()
-                                                        .find(|stat| {
-                                                            stat.path_index
-                                                                == Some(*path_index)
-                                                        })
-                                                        .and_then(|stat| {
-                                                            stat.server_seen_address.clone()
-                                                        });
-                                                },
-                                            );
-                                            if let Some(observed) = observed {
-                                                retire_observed.push(observed);
-                                            }
-                                            let mut transport =
-                                                transports.remove(vec_index);
-                                            let _ = transport.close().await;
-                                            path_index_map.on_remove(vec_index);
-                                            // A removal is a transport
-                                            // change (see is_idle).
-                                            last_transport_change = Instant::now();
-                                            if vec_index < active_index {
-                                                active_index -= 1;
-                                            } else if vec_index == active_index
-                                                && active_index >= transports.len()
-                                            {
-                                                active_index = 0;
-                                            }
-                                        }
-                                    }
-                                    {
-                                        let mut desired = path_addresses
-                                            .write()
-                                            .expect("path address map lock poisoned");
-                                        for path_index in &removed {
-                                            desired.remove(path_index);
-                                        }
-                                        for (path_index, address) in &added {
-                                            desired.insert(*path_index, address.clone());
-                                        }
-                                    }
-                                    // Battery saver (4.61): paths were
-                                    // removed — re-evaluate parking
-                                    // immediately on path loss, now
-                                    // that the address map reflects
-                                    // the removals.
-                                    if !removed.is_empty()
-                                        && runtime
-                                            .reevaluate_parking(
-                                                is_idle(
-                                                    last_traffic,
-                                                    last_transport_change,
-                                                    Instant::now(),
-                                                ),
-                                                &path_index_map.path_indexes(),
-                                            )
-                                            .auto_paused_changed
-                                    {
-                                        sync_paused_snapshot_flags(
-                                            &worker_snapshot,
-                                            &paused_paths,
-                                            runtime.auto_paused_paths(),
-                                        );
-                                    }
-                                    let added_indexes: Vec<usize> = added
-                                        .iter()
-                                        .map(|(index, _)| *index)
-                                        .collect();
-                                    if runtime.supervisor_present() {
-                                        runtime.apply_paths_update(PathsUpdate {
-                                            added: added_indexes,
-                                            removed: removed.clone(),
-                                            parked: Vec::new(),
-                                            unparked: Vec::new(),
-                                            server_resolved_address: None,
-                                        });
-                                    } else if !added_indexes.is_empty() {
-                                        // The session started
-                                        // single-path and just grew:
-                                        // give it a supervisor so
-                                        // the new paths get dialed.
-                                        // Desired = every direct
-                                        // path now wanted (map keys
-                                        // plus unbound live paths);
-                                        // present = the live ones.
-                                        // The update below makes
-                                        // the added paths due now
-                                        // (instead of the 5 s
-                                        // missing-at-start delay).
-                                        let desired: Vec<usize> = {
-                                            let map = path_addresses
-                                                .read()
-                                                .expect("path address map lock poisoned");
-                                            let mut d: Vec<usize> =
-                                                map.keys().copied().collect();
-                                            for p in path_index_map.path_indexes() {
-                                                if !d.contains(&p) {
-                                                    d.push(p);
-                                                }
-                                            }
-                                            d
-                                        };
-                                        let present =
-                                            path_index_map.path_indexes();
-                                        if desired.len() >= 2
-                                            && runtime.spawn_supervisor(
-                                                desired, present, session_id,
-                                            )
-                                        {
-                                            runtime.apply_paths_update(PathsUpdate {
-                                                added: added_indexes,
-                                                removed: removed.clone(),
-                                                parked: Vec::new(),
-                                                unparked: Vec::new(),
-                                                server_resolved_address: None,
-                                            });
-                                        }
-                                    }
-                                    // Retire the dead paths
-                                    // server-side, batched over the
-                                    // first surviving frame
-                                    // transport (QUIC/WSS — a
-                                    // WireGuard transport carries no
-                                    // session frames, and peer
-                                    // relays have no path index).
-                                    // Best effort with a short cap:
-                                    // if no frame transport survives
-                                    // (or the send stalls), the
-                                    // server-side idle timeout is
-                                    // still the backstop.
-                                    if !retire_observed.is_empty() {
-                                        if let Some((_, survivor)) = transports
-                                            .iter_mut()
-                                            .enumerate()
-                                            .find(|(vec_index, transport)| {
-                                                path_index_map
-                                                    .path_of(*vec_index)
-                                                    .is_some()
-                                                    && client_transport_kind(transport)
-                                                        != "WireGuard"
-                                            })
-                                        {
-                                            for observed in retire_observed {
-                                                let retire = SessionFrame {
-                                                    header: SessionHeader {
-                                                        connection_id: session_id,
-                                                        sequence: 0,
-                                                        flags: FLAG_PATH_RETIRE,
-                                                    },
-                                                    payload: Bytes::from(
-                                                        observed.into_bytes(),
-                                                    ),
-                                                };
-                                                let _ = tokio::time::timeout(
-                                                    Duration::from_millis(500),
-                                                    survivor.send(retire),
-                                                )
-                                                .await;
-                                            }
-                                        }
-                                    }
-                                    sync_transport_snapshot(
-                                        &worker_snapshot,
-                                        &transports,
-                                        active_index,
-                                    );
-                                    publish_path_stats(
-                                        &worker_snapshot,
-                                        &transports,
-                                        &path_index_slots(
-                                            &path_index_map,
-                                            transports.len(),
-                                        ),
-                                        active_index,
-                                    );
-                                    if path_index_map.path_indexes().is_empty() {
-                                        // No direct path left: nothing
-                                        // will re-dial (and an idle
-                                        // session is reaped server-side
-                                        // anyway), so fail the session
-                                        // and let the platform layer
-                                        // restart it when an interface
-                                        // returns.
-                                        update_snapshot(
-                                            &worker_snapshot,
-                                            |session_snapshot| {
-                                                session_snapshot.state =
-                                                    "error".to_owned();
-                                                session_snapshot.last_error =
-                                                    Some("all direct paths removed by path-set change; restarting session".to_owned());
-                                            },
-                                        );
-                                        break;
-                                    }
-                                }
-                            }
-                            None => {}
-                        }
-                    }
-                    peer_transport = peer_transport_rx.recv() => {
-                        if let Some(transport) = peer_transport {
-                            let kind = client_transport_kind(&transport);
-                            // 4.110: a newer leg for the same peer
-                            // supersedes older legs on the same
-                            // provider path — the provider's
-                            // RelayPathClaims lets a newer
-                            // introduction take over a path, so the
-                            // consumer must REPLACE the old leg, not
-                            // add alongside it. Retire any existing
-                            // peer-relay transport for this peer whose
-                            // introduction expires strictly before the
-                            // new leg's. Same-expiry legs (the
-                            // forward + reversed pair from one mutual
-                            // introduction, which share expires_at
-                            // server-side) are kept. The active
-                            // transport is never retired here, same
-                            // rule as the expiry retire check — it is
-                            // picked up once it stops being active.
-                            if let Some((new_peer, new_expires)) =
-                                transport.peer_relay_key().map(|(p, e)| (p.to_owned(), e))
-                            {
-                                let mut idx = transports.len();
-                                let mut retired = 0usize;
-                                while idx > 0 {
-                                    idx -= 1;
-                                    if idx == active_index {
-                                        continue;
-                                    }
-                                    if let Some((old_peer, old_expires)) =
-                                        transports[idx].peer_relay_key()
-                                    {
-                                        if peer_relay_superseded(
-                                            old_peer,
-                                            old_expires,
-                                            &new_peer,
-                                            new_expires,
-                                        ) {
-                                            let mut old = transports.remove(idx);
-                                            if idx < active_index {
-                                                active_index -= 1;
-                                            }
-                                            let _ = tokio::time::timeout(
-                                                ANDROID_TRANSPORT_CLOSE_TIMEOUT,
-                                                old.close(),
-                                            )
-                                            .await;
-                                            retired += 1;
-                                        }
-                                    }
-                                }
-                                if retired > 0 {
-                                    alog_info!(
-                                        "Worker: retired {} superseded peer-relay transport(s) for peer={}",
-                                        retired,
-                                        new_peer
-                                    );
-                                }
-                            }
-                            transports.push(transport);
-                            sync_transport_snapshot(&worker_snapshot, &transports, active_index);
-                            publish_path_stats(
-                                &worker_snapshot,
-                                &transports,
-                                &path_index_slots(&path_index_map, transports.len()),
-                                active_index,
-                            );
-                            alog_info!(
-                                "Worker: added peer-share transport kind={} total={}",
-                                kind,
-                                transports.len()
-                            );
-                        }
-                    }
-                    redial_outcome = redial_outcome_rx.recv() => {
-                        match redial_outcome {
-                            Some(RedialOutcome::Bound { path_index, transport, bind_address }) => {
-                                let current_address = path_addresses
-                                    .read()
-                                    .expect("path address map lock poisoned")
-                                    .get(&path_index)
-                                    .cloned();
-                                if path_index_map.contains_path(path_index) {
-                                    // Raced with another restore of the
-                                    // same path; keep the one already in
-                                    // the vec and drop the duplicate.
-                                    let mut duplicate = transport;
-                                    let _ = duplicate.close().await;
-                                    alog_warn!(
-                                        "Worker: path {} already present; closed duplicate re-dial",
-                                        path_index
-                                    );
-                                } else if current_address.as_deref()
-                                    != bind_address.as_deref()
-                                {
-                                    // Stale re-dial: its path was
-                                    // removed, or re-addressed, by a
-                                    // path-set change while the dial
-                                    // was in flight (an unbound path
-                                    // has None on both sides and
-                                    // passes). Drop it, and tell the
-                                    // supervisor it is lost after
-                                    // all — otherwise the supervisor
-                                    // keeps it marked Present (it
-                                    // noted the Bound) and never
-                                    // re-dials the current address.
-                                    let mut stale = transport;
-                                    let _ = stale.close().await;
-                                    alog_warn!(
-                                        "Worker: path {} re-dial went stale (current {:?}, dialed {:?}); closed",
-                                        path_index, current_address, bind_address
-                                    );
-                                    let _ = runtime.note_path_lost(path_index);
-                                } else {
-                                    transports.push(transport);
-                                    path_index_map
-                                        .insert(transports.len() - 1, path_index);
-                                    sync_transport_snapshot(
-                                        &worker_snapshot,
-                                        &transports,
-                                        active_index,
-                                    );
-                                    publish_path_stats(
-                                        &worker_snapshot,
-                                        &transports,
-                                        &path_index_slots(
-                                            &path_index_map,
-                                            transports.len(),
-                                        ),
-                                        active_index,
-                                    );
-                                    alog_info!(
-                                        "Worker: path {} restored by supervisor total={}",
-                                        path_index,
-                                        transports.len()
-                                    );
-                                }
-                            }
-                            Some(RedialOutcome::SessionDead { reason, path_index }) => {
-                                alog_error!(
-                                    "Worker: path supervisor reports the session is dead: {}",
-                                    reason
-                                );
-                                if is_identity_failure_text(&reason) {
-                                    record_interception(
-                                        &worker_snapshot,
-                                        path_index,
-                                        reason.clone(),
-                                    );
-                                }
-                                update_snapshot(&worker_snapshot, |session_snapshot| {
-                                    session_snapshot.state = "error".to_owned();
-                                    session_snapshot.last_error = Some(reason);
-                                });
-                                close_client_transports(&mut transports).await;
-                                break;
-                            }
-                            None => {}
-                        }
-                    }
-                    maybe_packet = outbound_rx.recv() => {
-                        match maybe_packet {
-                            Some(packet) => {
-                                if packet.is_empty() && worker_cancel_token.is_cancelled() {
-                                    alog_info!("Worker: stop signal received");
-                                    break;
-                                }
-
-                                // Battery saver: a traffic burst resumes
-                                // parked cellular paths immediately so
-                                // the burst can spread; re-parking
-                                // happens on a later tick once the
-                                // session is idle again.
-                                if runtime.clear_auto_paused_on_traffic_burst() {
-                                    sync_paused_snapshot_flags(
-                                        &worker_snapshot,
-                                        &paused_paths,
-                                        runtime.auto_paused_paths(),
-                                    );
-                                    alog_info!(
-                                        "Worker: battery saver resumed cellular paths on traffic burst"
-                                    );
-                                }
-
-                                let packet_len = packet.len() as u64;
-                                // Multipath spreading: pin this packet's
-                                // flow to a transport by hash, so every
-                                // path carries real traffic instead of
-                                // only the active one. Transports are
-                                // treated equally here — direct and
-                                // peer-relay alike — so future load
-                                // balancing and failover changes inherit
-                                // that equality instead of re-adding a
-                                // direct-only filter.
-                                //
-                                // Traffic modes (4.51): the engine
-                                // resolves the mode for this packet's
-                                // destination IP and orders the try-list;
-                                // with the default engine that order is
-                                // exactly the hash rotation above, so a
-                                // session with no rules behaves as
-                                // before. Candidates are the mode-ordered
-                                // transports, then the active transport
-                                // as a last resort. With a single
-                                // transport this reduces to exactly the
-                                // pre-multipath behavior. (Ordered before
-                                // the frame is built: building the frame
-                                // moves the packet.)
-                                //
-                                // Signals (4.52): the live per-path
-                                // signals — heartbeat RTT, QUIC loss,
-                                // and the session's core-computed
-                                // grades (4.117 slice 2: fed from the
-                                // snapshot stream into the session's
-                                // grade store) — so best-transport and
-                                // lowest-latency have something to rank
-                                // on. The default mode ignores them.
-                                //
-                                // Adaptive (4.100): when the resolved
-                                // mode is adaptive, the pin comes from
-                                // the per-flow table instead of the
-                                // engine's stateless order — one call
-                                // covers both, so this pin point and
-                                // the Linux client loop cannot drift.
-                                // The table feeds the flow's cumulative
-                                // bytes (this packet's length joins
-                                // them), the live signals above, and
-                                // the session clock, and applies the
-                                // decision: stay keeps the current leg
-                                // first, a move re-pins, a bulk
-                                // promotion orders the spread legs
-                                // first, and a handover duplicates
-                                // (then `duplicate` is true and the
-                                // fan-out below runs, with the
-                                // redundant flag so the server fans
-                                // the return traffic out the same
-                                // way). A flow pinned by a rule to
-                                // another mode never reaches the
-                                // table — the engine's order stands.
-                                let engine = traffic_mode_engine_snapshot();
-                                // Grade totals for this packet's pin
-                                // decision, from the session's grade
-                                // store (no locks held into the pin
-                                // call: the snapshot guard is dropped
-                                // before the store is read).
-                                let grade_totals = {
-                                    let stats = worker_snapshot
-                                        .lock()
-                                        .expect("android session snapshot lock poisoned")
-                                        .path_stats
-                                        .clone();
-                                    worker_grades
-                                        .lock()
-                                        .map(|store| store.totals_in_order(&stats))
-                                        .unwrap_or_default()
-                                };
-                                let pin = runtime.pin_for_packet(
-                                    &engine,
-                                    &packet,
-                                    transports.len(),
-                                    active_index,
-                                    &path_signals(
-                                        &worker_snapshot,
-                                        &grade_totals,
-                                        transports.len(),
-                                    ),
-                                );
-                                // Redundant (4.54): a flow in this mode
-                                // is NOT pinned — its packet is fanned
-                                // out to every live transport, and the
-                                // frame carries FLAG_REDUNDANT so the
-                                // server fans the return traffic out
-                                // the same way (the server has no rule
-                                // table; the flag is the signaling).
-                                // An adaptive handover duplicates the
-                                // same way, on its two legs.
-                                // Non-redundant flows keep the
-                                // try-list discipline below.
-                                let redundant = pin.duplicate;
-                                let frame_flags = if redundant { FLAG_REDUNDANT } else { 0 };
-                                let ordered = pin.candidates;
-                                let frame = session
-                                    .create_outbound_frame(Bytes::from(packet), frame_flags);
-                                // Paused paths go last in the try-list:
-                                // they stay connected, but a healthy path
-                                // is always tried first. (Relays never
-                                // report paused: pause is per path index
-                                // and relays have none.) Battery-saver
-                                // auto-pause counts exactly like a debug
-                                // pause here. Demotion preserves the
-                                // mode's order within each group.
-                                //
-                                // The pause predicate is scoped to this
-                                // block: the send loops below mutate
-                                // `path_index_map`, so the closure must
-                                // be dropped before they run.
-                                let (candidates, fan_out) = {
-                                    let is_paused = |vec_index: usize| {
-                                        path_index_map
-                                            .path_of(vec_index)
-                                            .map(|path| {
-                                                paused_paths.contains(&path)
-                                                    || runtime
-                                                        .auto_paused_paths()
-                                                        .contains(&path)
-                                            })
-                                            .unwrap_or(false)
-                                    };
-                                    let mut candidates =
-                                        demote_paused_paths(ordered, &is_paused);
-                                    if candidates.is_empty() {
-                                        candidates.push(active_index);
-                                    } else if !candidates.contains(&active_index) {
-                                        candidates.push(active_index);
-                                    }
-                                    // Redundant fan-out set: the healthy
-                                    // prefix of the demoted list — every
-                                    // live transport, no paused path.
-                                    // Empty when every transport is
-                                    // paused: then the fan-out is off
-                                    // and the ordinary try-list runs,
-                                    // so the packet still goes out once
-                                    // on a paused path instead of being
-                                    // dropped.
-                                    let fan_out = if redundant {
-                                        let targets = redundant_fan_out_targets(
-                                            &candidates,
-                                            &is_paused,
-                                        );
-                                        if targets.is_empty() {
-                                            None
-                                        } else {
-                                            Some(targets)
-                                        }
-                                    } else {
-                                        None
-                                    };
-                                    (candidates, fan_out)
-                                };
-                                let mut sent = false;
-                                let mut sent_indices: Vec<usize> = Vec::new();
-                                let mut fatal_error: Option<String> = None;
-                                if let Some(targets) = fan_out {
-                                    // Redundant fan-out: one copy on
-                                    // every live transport. A failed
-                                    // target is removed and the fan-out
-                                    // continues on the rest — unlike
-                                    // the try-list, a success does NOT
-                                    // stop the loop. Targets are
-                                    // ascending (redundant order is
-                                    // index order, demotion is a stable
-                                    // partition), so each removal shifts
-                                    // every later target down by exactly
-                                    // one; `shift` tracks that instead
-                                    // of re-queuing.
-                                    let mut shift = 0usize;
-                                    for orig in targets {
-                                        let index = orig - shift;
-                                        match transports[index].send(frame.clone()).await {
-                                            Ok(()) => {
-                                                sent = true;
-                                                sent_indices.push(index);
-                                            }
-                                            Err(err) => {
-                                                alog_warn!(
-                                                    "Worker: redundant send on transport[{}] failed: {}",
-                                                    index, err
-                                                );
-                                                if transports.len() == 1 {
-                                                    fatal_error = Some(err.to_string());
-                                                    break;
-                                                }
-                                                if let Some(lost_path) =
-                                                    path_index_map.path_of(index)
-                                                {
-                                                    let _ = runtime.note_path_lost(lost_path);
-                                                }
-                                                last_transport_change = Instant::now();
-                                                transports.remove(index);
-                                                path_index_map.on_remove(index);
-                                                if index < active_index {
-                                                    active_index -= 1;
-                                                } else if index == active_index
-                                                    && active_index >= transports.len()
-                                                {
-                                                    active_index = 0;
-                                                }
-                                                shift += 1;
-                                                // Battery saver (4.61):
-                                                // re-evaluate parking
-                                                // immediately on path
-                                                // loss.
-                                                if runtime
-                                                    .reevaluate_parking(
-                                                        is_idle(
-                                                            last_traffic,
-                                                            last_transport_change,
-                                                            Instant::now(),
-                                                        ),
-                                                        &path_index_map.path_indexes(),
-                                                    )
-                                                    .auto_paused_changed
-                                                {
-                                                    sync_paused_snapshot_flags(
-                                                        &worker_snapshot,
-                                                        &paused_paths,
-                                                        runtime.auto_paused_paths(),
-                                                    );
-                                                }
-                                                sync_transport_snapshot(
-                                                    &worker_snapshot,
-                                                    &transports,
-                                                    active_index,
-                                                );
-                                                publish_path_stats(
-                                                    &worker_snapshot,
-                                                    &transports,
-                                                    &path_index_slots(
-                                                        &path_index_map,
-                                                        transports.len(),
-                                                    ),
-                                                    active_index,
-                                                );
-                                            }
-                                        }
-                                    }
-                                } else {
-                                    let mut send_queue: std::collections::VecDeque<usize> =
-                                        candidates.into();
-                                    while let Some(index) = send_queue.pop_front() {
-                                        match transports[index].send(frame.clone()).await {
-                                            Ok(()) => {
-                                                sent = true;
-                                                sent_indices.push(index);
-                                                break;
-                                            }
-                                            Err(err) => {
-                                                alog_warn!(
-                                                    "Worker: send on transport[{}] failed: {}",
-                                                    index, err
-                                                );
-                                                if transports.len() == 1 {
-                                                    fatal_error = Some(err.to_string());
-                                                    break;
-                                                }
-                                                if let Some(lost_path) =
-                                                    path_index_map.path_of(index)
-                                                {
-                                                    let _ = runtime.note_path_lost(lost_path);
-                                                }
-                                                last_transport_change = Instant::now();
-                                                transports.remove(index);
-                                                path_index_map.on_remove(index);
-                                                if index < active_index {
-                                                    active_index -= 1;
-                                                } else if index == active_index
-                                                    && active_index >= transports.len()
-                                                {
-                                                    active_index = 0;
-                                                }
-                                                // Battery saver (4.61):
-                                                // re-evaluate parking
-                                                // immediately on path
-                                                // loss.
-                                                if runtime
-                                                    .reevaluate_parking(
-                                                        is_idle(
-                                                            last_traffic,
-                                                            last_transport_change,
-                                                            Instant::now(),
-                                                        ),
-                                                        &path_index_map.path_indexes(),
-                                                    )
-                                                    .auto_paused_changed
-                                                {
-                                                    sync_paused_snapshot_flags(
-                                                        &worker_snapshot,
-                                                        &paused_paths,
-                                                        runtime.auto_paused_paths(),
-                                                    );
-                                                }
-                                                // The removal shifts every
-                                                // queued candidate above the
-                                                // removed index down by one.
-                                                for queued in send_queue.iter_mut() {
-                                                    if *queued > index {
-                                                        *queued -= 1;
-                                                    }
-                                                }
-                                                sync_transport_snapshot(
-                                                    &worker_snapshot,
-                                                    &transports,
-                                                    active_index,
-                                                );
-                                                publish_path_stats(
-                                                    &worker_snapshot,
-                                                    &transports,
-                                                    &path_index_slots(
-                                                        &path_index_map,
-                                                        transports.len(),
-                                                    ),
-                                                    active_index,
-                                                );
-                                            }
-                                        }
-                                    }
-                                }
-                                if let Some(message) = fatal_error {
-                                    alog_error!(
-                                        "Worker: only one transport available, cannot failover"
-                                    );
-                                    update_snapshot(&worker_snapshot, |session_snapshot| {
-                                        session_snapshot.state = "error".to_owned();
-                                        session_snapshot.last_error = Some(message);
-                                    });
-                                    break;
-                                }
-                                if sent {
-                                    // Outbound user traffic resets the idle clock.
-                                    last_traffic = Instant::now();
-                                    update_snapshot(&worker_snapshot, |session_snapshot| {
-                                        session_snapshot.outbound_packets = session_snapshot.outbound_packets.saturating_add(1);
-                                        session_snapshot.outbound_bytes = session_snapshot.outbound_bytes.saturating_add(packet_len);
-                                        // Session-level counters count the
-                                        // user packet once; each path that
-                                        // carried a copy is credited its
-                                        // own bytes, so a redundant packet
-                                        // shows once at the session level
-                                        // and N times across the paths.
-                                        for index in &sent_indices {
-                                            if let Some(stat) =
-                                                session_snapshot.path_stats.get_mut(*index)
-                                            {
-                                                stat.outbound_bytes =
-                                                    stat.outbound_bytes.saturating_add(packet_len);
-                                            }
-                                        }
-                                    });
-                                } else {
-                                    // Every candidate failed but other
-                                    // transports remain: drop the frame
-                                    // (the inner IP protocols tolerate
-                                    // loss) and let the supervisor restore
-                                    // the direct paths.
-                                    alog_warn!(
-                                        "Worker: dropped outbound frame after all send candidates failed"
-                                    );
-                                }
-                            }
-                            None => {
-                                alog_info!("Worker: outbound channel closed");
-                                break;
-                            }
-                        }
-                    }
-                    recv_events = recv_batch(&mut transports) => {
-                        // Receive on EVERY transport (multipath): downlink
-                        // flows may arrive on any path now that the server
-                        // spreads them per-flow for clients that advertise
-                        // FLAG_MULTIPATH_RECV. Data/pong frames are handled
-                        // first since they change no structure; recv errors
-                        // are handled afterwards in DESCENDING index order
-                        // so each removal leaves the remaining error
-                        // indices valid.
-                        let mut errors: Vec<(usize, anyhow::Error)> = Vec::new();
-                        for (index, result) in recv_events {
-                            match result {
-                                Ok(frame) => {
-                                    // Dial-back notifications (4.57)
-                                    // are control frames for the peer
-                                    // runtime, not TUN data: intercept
-                                    // them BEFORE the PONG check and
-                                    // the TUN write so they never
-                                    // reach the kernel as a non-IP
-                                    // packet (4.56).
-                                    if peer_runtime::forward_dial_back_frame(&frame, &dial_back_tx)
-                                    {
-                                        continue;
-                                    }
-                                    // Handle heartbeat pong — don't feed it to the session reorder buffer.
-                                    if frame.header.flags & FLAG_PONG != 0 {
-                                        // Newer servers stamp the pong
-                                        // payload with the source address
-                                        // they see for this path's
-                                        // connection: record it as the
-                                        // path's public egress address.
-                                        // The extended format (4.107)
-                                        // also carries the network name
-                                        // for that address (ASN org +
-                                        // PTR hostname); the extended
-                                        // decoder accepts plain
-                                        // address-only payloads too, so
-                                        // old servers behave exactly as
-                                        // before. A name the pong
-                                        // carries overwrites the stored
-                                        // one on a peer leg (the pong
-                                        // is the live per-leg value —
-                                        // there is no introduction seed
-                                        // since 4.113); a pong that
-                                        // carries no name leaves the
-                                        // stored one alone.
-                                        let (observed, asn_org, ptr_hostname) =
-                                            decode_observed_network(&frame.payload);
-                                        if let Some(observed) = observed {
-                                            let observed_ip = observed.ip();
-                                            let observed = observed.to_string();
-                                            update_snapshot(
-                                                &worker_snapshot,
-                                                |session_snapshot| {
-                                                    if let Some(stat) = session_snapshot
-                                                        .path_stats
-                                                        .get_mut(index)
-                                                    {
-                                                        // Network names (4.109): the ASN
-                                                        // org and PTR hostname on a row
-                                                        // must describe the SAME IP. A
-                                                        // named pong (carrying an ASN
-                                                        // and/or a PTR) is the live pair
-                                                        // for its observed address: when
-                                                        // the observed IP changed since
-                                                        // the names were set, the old
-                                                        // names belong to the old IP, so
-                                                        // clear both before applying the
-                                                        // pong's names. Without the
-                                                        // clear, a pong carrying only an
-                                                        // ASN (PTR cache miss on the new
-                                                        // IP) leaves a stale PTR from the
-                                                        // old IP next to the new ASN —
-                                                        // the mismatch Tom saw. A pong
-                                                        // carrying no name at all (plain
-                                                        // pong, old server) leaves the
-                                                        // stored names alone (there is
-                                                        // no introduction seed since
-                                                        // 4.113).
-                                                        if asn_org.is_some()
-                                                            || ptr_hostname.is_some()
-                                                        {
-                                                            if observed_ip_changed(
-                                                                stat.server_seen_address
-                                                                    .as_deref(),
-                                                                observed_ip,
-                                                            ) {
-                                                                stat.network_asn_org = None;
-                                                                stat.network_ptr_hostname =
-                                                                    None;
-                                                            }
-                                                        }
-                                                        if stat.server_seen_address.as_deref()
-                                                            != Some(observed.as_str())
-                                                        {
-                                                            stat.server_seen_address =
-                                                                Some(observed);
-                                                        }
-                                                        if let Some(asn_org) = &asn_org {
-                                                            if stat.network_asn_org.as_deref()
-                                                                != Some(asn_org.as_str())
-                                                            {
-                                                                stat.network_asn_org =
-                                                                    Some(asn_org.clone());
-                                                            }
-                                                        }
-                                                        if let Some(ptr_hostname) = &ptr_hostname
-                                                        {
-                                                            if stat.network_ptr_hostname.as_deref()
-                                                                != Some(ptr_hostname.as_str())
-                                                            {
-                                                                stat.network_ptr_hostname =
-                                                                    Some(ptr_hostname.clone());
-                                                            }
-                                                        }
-                                                    }
-                                                },
-                                            );
-                                        }
-                                        let now_ms = SystemTime::now()
-                                            .duration_since(UNIX_EPOCH)
-                                            .map(|d| d.as_millis() as u64)
-                                            .unwrap_or(0);
-                                        let rtt_ms = last_ping_sent_ms
-                                            .map(|sent| now_ms.saturating_sub(sent));
-                                        if let Some(rtt) = rtt_ms {
-                                            alog_info!(
-                                                "Heartbeat pong received: seq={} rtt={}ms",
-                                                frame.header.sequence, rtt
-                                            );
-                                            // Every path is pinged on the
-                                            // same tick, so the transport
-                                            // this pong arrived on owns
-                                            // this RTT.
-                                            update_snapshot(&worker_snapshot, |session_snapshot| {
-                                                if let Some(stat) =
-                                                    session_snapshot.path_stats.get_mut(index)
-                                                {
-                                                    stat.last_rtt_ms = rtt;
-                                                }
-                                            });
-                                        } else {
-                                            alog_info!(
-                                                "Heartbeat pong received: seq={}",
-                                                frame.header.sequence
-                                            );
-                                        }
-                                        continue;
-                                    }
-
-                                    // Deliver the response payload immediately without reordering.
-                                    // At the raw-IP VPN layer the Android kernel handles its own
-                                    // TCP reordering; forcing in-order delivery here causes inbound
-                                    // to stall whenever the server drops a response (e.g. UDP timeout).
-                                    if !frame.payload.is_empty() {
-                                        // Inbound user traffic resets the idle clock.
-                                        last_traffic = Instant::now();
-                                        let payload = frame.payload.to_vec();
-                                        // Adaptive (4.101): count the
-                                        // return-path packet toward
-                                        // its flow's cumulative
-                                        // bytes, so a download's
-                                        // inbound stream drives its
-                                        // bulk classification (its
-                                        // outbound ACKs alone never
-                                        // would). Counted once,
-                                        // whichever delivery route
-                                        // below takes it; only a
-                                        // flow the table already
-                                        // tracks is counted.
-                                        runtime.note_inbound(&payload);
-                                        let payload_len = payload.len() as u64;
-                                        let delivered_to_tun = {
-                                            #[cfg(unix)]
-                                            {
-                                                write_inbound_packet_to_tun(&payload)
-                                            }
-                                            #[cfg(not(unix))]
-                                            {
-                                                false
-                                            }
-                                        };
-                                        if !delivered_to_tun {
-                                            worker_inbound_queue
-                                                .lock()
-                                                .expect("android inbound queue lock poisoned")
-                                                .push_back(payload);
-                                        }
-                                        update_snapshot(&worker_snapshot, |session_snapshot| {
-                                            session_snapshot.inbound_packets = session_snapshot.inbound_packets.saturating_add(1);
-                                            session_snapshot.inbound_bytes = session_snapshot.inbound_bytes.saturating_add(payload_len);
-                                            if let Some(stat) =
-                                                session_snapshot.path_stats.get_mut(index)
-                                            {
-                                                stat.inbound_bytes =
-                                                    stat.inbound_bytes.saturating_add(payload_len);
-                                            }
-                                        });
-                                    }
-                                }
-                                Err(err) => errors.push((index, err)),
-                            }
-                        }
-                        errors.sort_by_key(|(index, _)| std::cmp::Reverse(*index));
-                        let mut session_failed = false;
-                        for (index, err) in errors {
-                            alog_warn!("Worker: recv on transport[{}] failed: {}", index, err);
-                            if transports.len() == 1 {
-                                alog_error!("Worker: only one transport, cannot failover");
-                                update_snapshot(&worker_snapshot, |session_snapshot| {
-                                    session_snapshot.state = "error".to_owned();
-                                    session_snapshot.last_error = Some(err.to_string());
-                                });
-                                session_failed = true;
-                                break;
-                            }
-
-                            if let Some(lost_path) =
-                                path_index_map.path_of(index)
-                            {
-                                let _ = runtime.note_path_lost(lost_path);
-                            }
-                            let was_active = index == active_index;
-                            last_transport_change = Instant::now();
-                            transports.remove(index);
-                            path_index_map.on_remove(index);
-                            if index < active_index {
-                                active_index -= 1;
-                            } else if was_active && active_index >= transports.len() {
-                                active_index = 0;
-                            }
-                            // Battery saver (4.61): a path was lost —
-                            // re-evaluate parking immediately so a
-                            // lost non-cellular path resumes cellular
-                            // now instead of at the next tick.
-                            if runtime
-                                .reevaluate_parking(
-                                    is_idle(
-                                        last_traffic,
-                                        last_transport_change,
-                                        Instant::now(),
-                                    ),
-                                    &path_index_map.path_indexes(),
-                                )
-                                .auto_paused_changed
-                            {
-                                sync_paused_snapshot_flags(
-                                    &worker_snapshot,
-                                    &paused_paths,
-                                    runtime.auto_paused_paths(),
-                                );
-                            }
-                            sync_transport_snapshot(&worker_snapshot, &transports, active_index);
-                            publish_path_stats(
-                                &worker_snapshot,
-                                &transports,
-                                &path_index_slots(&path_index_map, transports.len()),
-                                active_index,
-                            );
-                            if was_active {
-                                alog_warn!("Worker: failover from recv error on transport[{}] to transport[{}]", index, active_index);
-                            }
-                        }
-                        if session_failed {
-                            break;
-                        }
-                    }
-                    _ = heartbeat.tick() => {
-                        // Heartbeat tick (4.117 slice 4): every
-                        // decision on this tick — the heartbeat
-                        // cadence (4.65 traffic hysteresis, 4.73
-                        // screen-off + battery-saver force-idle,
-                        // 4.77 Doze force-idle), the churn-aware
-                        // idle (60 s, traffic + transport change),
-                        // peer-share pacing (4.58), battery-saver
-                        // parking (4.61/4.64), the transport-set
-                        // change, and the standby-ping cadence
-                        // (4.74) — is made by the session runtime in
-                        // exactly this order (see
-                        // SessionRuntime::tick for the contract, and
-                        // its tick-order test). The loop below applies
-                        // the outcome: it recreates its interval when
-                        // the period flips, stores the pacing flag,
-                        // syncs the snapshot's paused flags, and
-                        // sends the pings the outcome asks for. The
-                        // supervisor's own re-dial schedule is NOT
-                        // evaluated here — the supervisor task wakes
-                        // on its own sleep and dials due paths there.
-                        let now = Instant::now();
-                        let outcome = runtime.tick(TickInput {
-                            now,
-                            last_traffic,
-                            last_transport_change,
-                            live_path_indexes: &path_index_map.path_indexes(),
-                            transport_count: transports.len(),
-                        });
-                        // Adaptive cadence: flip the interval when the
-                        // idle state changes, consuming the fresh
-                        // interval's immediate tick so a full period
-                        // passes before the next ping.
-                        if outcome.heartbeat_period_changed {
-                            heartbeat = tokio::time::interval(outcome.heartbeat_period);
-                            heartbeat.set_missed_tick_behavior(
-                                tokio::time::MissedTickBehavior::Delay,
-                            );
-                            heartbeat.tick().await;
-                            alog_info!(
-                                "Worker: heartbeat cadence changed idle={} period_secs={}",
-                                outcome.heartbeat_idle,
-                                outcome.heartbeat_period.as_secs()
-                            );
-                        }
-                        // Peer-share idle pacing (4.58): refreshed on
-                        // every tick so the flag tracks the traffic
-                        // idle state as well as display changes
-                        // (which flip it immediately in the control
-                        // arm above).
-                        peer_pacing_idle.store(outcome.peer_pacing_idle, Ordering::Relaxed);
-                        // Battery saver: the tick re-evaluated
-                        // cellular parking. Sync flags every tick: a
-                        // structural republish between ticks can
-                        // restore a stale flag, and this is one cheap
-                        // pass over a handful of rows.
-                        if config.client.battery_saver {
-                            sync_paused_snapshot_flags(
-                                &worker_snapshot,
-                                &paused_paths,
-                                runtime.auto_paused_paths(),
-                            );
-                        }
-                        // Overhead diagnostic: refresh per-path socket
-                        // byte counters from the live transports.
-                        // Publish only runs on structural changes, so
-                        // without this the snapshot's wire bytes would
-                        // go stale between republishes. Rows are in
-                        // transport-vec order, matching `transports`.
-                        update_snapshot(&worker_snapshot, |session_snapshot| {
-                            for (index, transport) in transports.iter().enumerate() {
-                                if let Some(stat) =
-                                    session_snapshot.path_stats.get_mut(index)
-                                {
-                                    let wire = transport.wire_stats();
-                                    stat.wire_tx_bytes =
-                                        wire.map(|stats| stats.tx_bytes);
-                                    stat.wire_rx_bytes =
-                                        wire.map(|stats| stats.rx_bytes);
-                                    stat.quic_ping_frames =
-                                        wire.map(|stats| stats.ping_frames_tx);
-                                    stat.quic_lost_packets =
-                                        wire.and_then(|stats| stats.quic_lost_packets);
-                                    stat.quic_lost_bytes =
-                                        wire.and_then(|stats| stats.quic_lost_bytes);
-                                    stat.quic_sent_packets =
-                                        wire.and_then(|stats| stats.quic_sent_packets);
-                                }
-                            }
-                        });
-                        let now_ms = SystemTime::now()
-                            .duration_since(UNIX_EPOCH)
-                            .map(|d| d.as_millis() as u64)
-                            .unwrap_or(0);
-                        let ping = SessionFrame {
-                            header: bonded_core::session::SessionHeader {
-                                connection_id: 0,
-                                sequence: ping_sequence,
-                                // FLAG_NETWORK_NAME (4.107): ask the
-                                // server for the extended PONG
-                                // carrying this path's network name
-                                // (ASN org + PTR) alongside the
-                                // observed address. Old servers ignore
-                                // the unknown bit and answer plain.
-                                flags: FLAG_PING
-                                    | FLAG_MULTIPATH_RECV
-                                    | FLAG_NETWORK_NAME,
-                            },
-                            payload: Bytes::new(),
-                        };
-                        alog_info!("Sending heartbeat ping seq={}", ping_sequence);
-                        // While active, ping the active path every tick
-                        // and each standby at the 60 s standby cadence
-                        // (4.74), not every path every tick: the old
-                        // all-paths-every-tick heartbeat multiplied the
-                        // wakeup rate by the transport count (overnight
-                        // 2026-11-11/12: ~6 paths x 360 ticks/h =
-                        // 2,128 pings/h). 60 s stays under the server's
-                        // 90 s reap, so a live standby is never reaped
-                        // for going quiet between standby pings. While
-                        // idle, ping only the active path (see
-                        // bonded_core::heartbeat): standby paths go
-                        // silent and the server reaps them after 90s;
-                        // they are re-pinged — and evicted if dead,
-                        // then re-dialed by the supervisor — when
-                        // traffic resumes and the fast cadence restarts.
-                        // A changed transport set is pinged in full
-                        // on this tick (the runtime reset its standby
-                        // timer to due-now) so a newly added standby
-                        // proves itself promptly instead of waiting
-                        // out a 60 s standby cadence. The loop's own
-                        // churn clock moves here, at the same point
-                        // the old count-change block sat — after the
-                        // wire counters, before the ping sends — so
-                        // the churn-aware idle gate sees the change
-                        // on the next tick, as before.
-                        if outcome.transport_set_changed {
-                            last_transport_change = Instant::now();
-                        }
-                        // Standbys are pinged on this tick only when
-                        // active AND their 60 s cadence is due (the
-                        // runtime owns the timer; idle stretches do
-                        // not shift it).
-                        let ping_standbys = outcome.ping_standbys;
-                        let mut any_sent = false;
-                        for (path_index, transport) in transports.iter_mut().enumerate() {
-                            if path_index != active_index && !ping_standbys {
-                                continue;
-                            }
-                            match transport.send(ping.clone()).await {
-                                Ok(()) => {
-                                    any_sent = true;
-                                    // Wakeup accounting (battery
-                                    // profiler): one heartbeat PING per
-                                    // pinged path per tick.
-                                    worker_wakeup_stats
-                                        .heartbeat_pings_sent
-                                        .fetch_add(1, Ordering::Relaxed);
-                                    runtime.note_ping_result(
-                                        path_index,
-                                        true,
-                                        path_index == active_index,
-                                    );
-                                }
-                                Err(err) => {
-                                    alog_warn!(
-                                        "Heartbeat ping send failed on path {}: {}",
-                                        path_index,
-                                        err
-                                    );
-                                    // Standby transports only: the
-                                    // active path's failures drive
-                                    // failover directly. Relay legs count
-                                    // here exactly like direct standbys
-                                    // (their expiry/closed-connection
-                                    // retirement below still applies).
-                                    // The runtime ignores active-path
-                                    // failures itself; the call is
-                                    // unconditional so the decision
-                                    // lives in one place.
-                                    runtime.note_ping_result(
-                                        path_index,
-                                        false,
-                                        path_index == active_index,
-                                    );
-                                }
-                            }
-                        }
-                        if any_sent {
-                            last_ping_sent_ms = Some(now_ms);
-                            ping_sequence = ping_sequence.wrapping_add(1);
-                        }
-                        // Retire peer-relay transports that are not
-                        // carrying traffic and can no longer recover: the
-                        // relay's introduction has expired (the provider
-                        // can never re-register it), or its QUIC
-                        // connection to the provider has closed. The
-                        // worker only recv()s the active path, so neither
-                        // condition surfaces here on its own — sends keep
-                        // succeeding into a dead connection's buffers
-                        // while the provider's re-registered upstreams
-                        // starve at the server. Closing the transport
-                        // fires the relay's close notifier, which lets
-                        // the peer runtime un-mark the peer and
-                        // re-discover it. (Observed 2026-10-17: an expired
-                        // dead relay lingered ~15 minutes overnight; a
-                        // closed-leg relay churned provider upstreams
-                        // every 30 s until its introduction expired.)
-                        let now_secs = now_ms / 1000;
-                        let mut retired_any = false;
-                        let mut index = transports.len();
-                        while index > 0 {
-                            index -= 1;
-                            if index == active_index {
-                                continue;
-                            }
-                            let expired = transports[index].peer_relay_expired(now_secs);
-                            let connection_closed =
-                                transports[index].peer_relay_connection_closed();
-                            // A standby whose heartbeat ping has
-                            // failed on two consecutive standby pings
-                            // is dead: evict it so the snapshot stops
-                            // counting it and failover never promotes a
-                            // corpse. (Two standby pings span 120 s at
-                            // the 60 s standby cadence (4.74), not 20 s
-                            // as under the old every-tick pinging.)
-                            // (The server reaps silently, so an un-evicted
-                            // zombie otherwise lingers indefinitely; the
-                            // removal below also notifies the F4 path
-                            // supervisor for direct paths, which re-dials
-                            // the path in place, and closes a relay leg
-                            // so the peer runtime re-discovers it.)
-                            let standby_dead = runtime.standby_dead(index);
-                            if !expired && !connection_closed && !standby_dead {
-                                continue;
-                            }
-                            if let Some(lost_path) = path_index_map.path_of(index) {
-                                let _ = runtime.note_path_lost(lost_path);
-                            }
-                            last_transport_change = Instant::now();
-                            let mut expired_transport = transports.remove(index);
-                            path_index_map.on_remove(index);
-                            if index < active_index {
-                                active_index -= 1;
-                            }
-                            if standby_dead && !expired && !connection_closed {
-                                alog_warn!(
-                                    "Worker: retiring dead standby transport (was index {}, consecutive ping failures)",
-                                    index
-                                );
-                            } else {
-                                alog_info!(
-                                    "Worker: retiring peer-relay transport (was index {}, expired={}, connection_closed={})",
-                                    index,
-                                    expired,
-                                    connection_closed
-                                );
-                            }
-                            let _ = tokio::time::timeout(
-                                ANDROID_TRANSPORT_CLOSE_TIMEOUT,
-                                expired_transport.close(),
-                            )
-                            .await;
-                            retired_any = true;
-                        }
-                        if retired_any {
-                            sync_transport_snapshot(&worker_snapshot, &transports, active_index);
-                            publish_path_stats(
-                                &worker_snapshot,
-                                &transports,
-                                &path_index_slots(&path_index_map, transports.len()),
-                                active_index,
-                            );
-                            // Battery saver (4.61): transports were
-                            // retired — re-evaluate parking immediately
-                            // on path loss.
-                            if runtime
-                                .reevaluate_parking(
-                                    is_idle(
-                                        last_traffic,
-                                        last_transport_change,
-                                        Instant::now(),
-                                    ),
-                                    &path_index_map.path_indexes(),
-                                )
-                                .auto_paused_changed
-                            {
-                                sync_paused_snapshot_flags(
-                                    &worker_snapshot,
-                                    &paused_paths,
-                                    runtime.auto_paused_paths(),
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-            // Session runtime (4.117 slice 4): stop the supervisor
-            // task. The cancel token alone cannot stop it mid-dial
-            // (a dial deadline is 30 s), so shutdown() aborts the
-            // task; the worker thread is joined before a new session
-            // starts, so no old supervisor can dial alongside the
-            // new session's. Every loop exit is a `break` to here
-            // (discovery returns are before the loop); the panic
-            // path relies on the tokio runtime drop, as before.
-            runtime.shutdown();
-            alog_info!("Worker thread: exiting main loop");
-        }); // end block_on
-        })); // end catch_unwind
-        if let Err(panic_val) = catch_result {
-            let msg = panic_val
-                .downcast_ref::<String>()
-                .map(String::as_str)
-                .or_else(|| panic_val.downcast_ref::<&str>().copied())
-                .unwrap_or("(non-string panic payload)");
-            alog_error!("Worker panicked: {}", msg);
-            update_snapshot(&worker_snapshot_panic, |session_snapshot| {
-                session_snapshot.state = "error".to_owned();
-                session_snapshot.last_error = Some(format!("worker panicked: {msg}"));
-            });
-        }
+    // Snapshot sink (4.117 slice 5): the loop's snapshot side.
+    // The worker moves this into `SessionRuntime::run`; every
+    // snapshot mutation the old loop performed inline goes through
+    // it, and the JSON serialisation stays here in the FFI.
+    let sink = Arc::new(AndroidSessionSink {
+        snapshot: Arc::clone(&snapshot),
+        grades: Arc::clone(&grades),
+        inbound_queue: Arc::clone(&inbound_queue),
+        wakeup_stats: Arc::clone(&wakeup_stats),
+        #[cfg(target_os = "android")]
+        diagnostics_client_build: _app_version_code.to_string(),
     });
+
+    // Published by `run` once the runtime exists, so `stop` can
+    // abort the supervisor before joining this worker.
+    let shutdown_slot = Arc::new(Mutex::new(None));
+
+    let params = SessionRunParams {
+        hooks: Arc::new(hooks),
+        config,
+        requested_paths: path_count.max(1),
+        cancel_token: cancel_token.clone(),
+        sink: Arc::clone(&sink) as Arc<dyn SessionLoopSink>,
+        outbound_rx,
+        path_control_rx,
+        shutdown_slot: Arc::clone(&shutdown_slot),
+        establish_timeout: ANDROID_PATH_ESTABLISH_TIMEOUT,
+        transport_close_timeout: ANDROID_TRANSPORT_CLOSE_TIMEOUT,
+        pre_established: None,
+    };
+
+    // The worker thread is named so a lifecycle test (and a
+    // debugger) can tell a live session worker from any other
+    // thread: after `stop` returns, no thread by this name may
+    // remain — that is the observable proof the old worker is
+    // gone and the next start cannot run two workers at once.
+    // (13 chars, so Linux's 15-char /proc comm limit keeps it
+    // whole.)
+    let worker = thread::Builder::new()
+        .name("bonded-worker".to_owned())
+        .spawn(move || {
+            let runtime = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime,
+                Err(err) => {
+                    alog_error!("Failed to create tokio runtime: {}", err);
+                    update_snapshot(&worker_snapshot_panic, |session_snapshot| {
+                        session_snapshot.state = "error".to_owned();
+                        session_snapshot.last_error =
+                            Some(format!("failed to create tokio runtime: {err}"));
+                    });
+                    return;
+                }
+            };
+
+            // The session worker loop (4.117 slice 5): the whole
+            // loop — establishment, discovery, the main select,
+            // teardown — lives in `SessionRuntime::run` now. This
+            // thread only owns the tokio runtime and the panic
+            // translation, as before.
+            let catch_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                runtime.block_on(SessionRuntime::run(params));
+            }));
+            if let Err(panic_val) = catch_result {
+                let msg = panic_val
+                    .downcast_ref::<String>()
+                    .map(String::as_str)
+                    .or_else(|| panic_val.downcast_ref::<&str>().copied())
+                    .unwrap_or("(non-string panic payload)");
+                alog_error!("Worker panicked: {}", msg);
+                update_snapshot(&worker_snapshot_panic, |session_snapshot| {
+                    session_snapshot.state = "error".to_owned();
+                    session_snapshot.last_error = Some(format!("worker panicked: {msg}"));
+                });
+            }
+        });
+    let worker = match worker {
+        Ok(worker) => worker,
+        Err(err) => {
+            alog_error!("Failed to spawn session worker thread: {}", err);
+            update_snapshot(&snapshot, |session_snapshot| {
+                session_snapshot.state = "error".to_owned();
+                session_snapshot.last_error =
+                    Some(format!("failed to spawn session worker thread: {err}"));
+            });
+            return Err(anyhow::anyhow!(
+                "failed to spawn session worker thread: {err}"
+            ));
+        }
+    };
 
     let handle = AndroidSessionHandle {
         outbound_tx,
@@ -4072,6 +2141,7 @@ fn start_android_session(
         grades,
         path_control_tx,
         cancel_token,
+        shutdown_slot,
         worker: Some(worker),
     };
 
@@ -4875,78 +2945,7 @@ pub unsafe extern "C" fn bonded_ffi_decode_frame_metadata(
 
 #[cfg(test)]
 mod tests {
-    use super::demote_paused_paths;
-    use super::diff_path_addresses;
     use super::prefer_wireguard_first;
-    use super::redundant_fan_out_targets;
-    use super::peer_relay_superseded;
-    use super::validate_refresh_address;
-
-    #[test]
-    fn refresh_address_accepts_a_different_well_formed_socket_address() {
-        assert_eq!(
-            validate_refresh_address("75.164.64.252:443", "75.164.73.150:443"),
-            Some("75.164.64.252:443".to_owned())
-        );
-        // Bracketed IPv6 with a port is a valid dial target too.
-        assert_eq!(
-            validate_refresh_address("[2001:db8::1]:443", "75.164.73.150:443"),
-            Some("[2001:db8::1]:443".to_owned())
-        );
-        // Surrounding whitespace is trimmed, not rejected: the
-        // platform layer passes the string through as built.
-        assert_eq!(
-            validate_refresh_address("  75.164.64.252:443  ", "75.164.73.150:443"),
-            Some("75.164.64.252:443".to_owned())
-        );
-    }
-
-    #[test]
-    fn refresh_address_rejects_malformed_values() {
-        let current = "75.164.73.150:443";
-        // A hostname is not a dial target: the whole point of the
-        // refresh is a pre-resolved IP, and handing the worker a
-        // hostname would re-introduce the TUN DNS deadlock.
-        assert_eq!(validate_refresh_address("charter.codingwell.net:443", current), None);
-        // No port, no address, empty, and a bare IP without a port
-        // all fail the SocketAddr parse.
-        assert_eq!(validate_refresh_address("75.164.64.252", current), None);
-        assert_eq!(validate_refresh_address(":443", current), None);
-        assert_eq!(validate_refresh_address("", current), None);
-        assert_eq!(validate_refresh_address("   ", current), None);
-        // An out-of-range port and a non-numeric port fail too.
-        assert_eq!(validate_refresh_address("75.164.64.252:99999", current), None);
-        assert_eq!(validate_refresh_address("75.164.64.252:443x", current), None);
-    }
-
-    #[test]
-    fn refresh_address_is_a_no_op_when_unchanged() {
-        // Same address, with or without whitespace, changes
-        // nothing: no churn in the supervisor's backoff state.
-        assert_eq!(
-            validate_refresh_address("75.164.73.150:443", "75.164.73.150:443"),
-            None
-        );
-        assert_eq!(
-            validate_refresh_address("  75.164.73.150:443 ", "75.164.73.150:443"),
-            None
-        );
-    }
-
-    #[test]
-    fn peer_relay_superseded_replaces_older_leg_same_peer_only() {
-        // A newer introduction for the same peer supersedes the
-        // older leg (the provider's claim let the newer generation
-        // take over the path): the consumer replaces, not adds.
-        assert!(peer_relay_superseded("peer-a", 1_000, "peer-a", 1_300));
-        // Same expiry = the forward + reversed pair from one mutual
-        // introduction: complementary, NOT superseded.
-        assert!(!peer_relay_superseded("peer-a", 1_000, "peer-a", 1_000));
-        // A new leg never supersedes a newer old leg.
-        assert!(!peer_relay_superseded("peer-a", 1_300, "peer-a", 1_000));
-        // A different peer's leg is never superseded.
-        assert!(!peer_relay_superseded("peer-a", 1_000, "peer-b", 1_300));
-    }
 
     #[test]
     fn snapshot_json_carries_wakeup_counters() {
@@ -5728,149 +3727,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn path_diff_removes_vanished_and_reuses_freed_indexes() {
-        use std::collections::{HashMap, HashSet};
-        let current: HashMap<usize, String> = [
-            (0, "192.168.1.250".to_owned()),
-            (1, "192.0.0.4".to_owned()),
-        ]
-        .into_iter()
-        .collect();
-        let used: HashSet<usize> = [0, 1].into_iter().collect();
-        // Wi-Fi dies: only cellular remains. Nothing added.
-        let (removed, added) = diff_path_addresses(
-            &current,
-            &used,
-            &["192.0.0.4".to_owned()],
-        );
-        assert_eq!(removed, vec![0]);
-        assert!(added.is_empty());
-        // Wi-Fi returns on the same address: it reuses index 0.
-        let (removed, added) = diff_path_addresses(
-            &current,
-            &used,
-            &["192.168.1.250".to_owned(), "192.0.0.4".to_owned()],
-        );
-        assert!(removed.is_empty());
-        assert!(added.is_empty());
-        // Wi-Fi returns on a NEW address (DHCP change): the old
-        // index is freed by the removal and reused for the new one.
-        let (removed, added) = diff_path_addresses(
-            &current,
-            &used,
-            &["192.168.1.99".to_owned(), "192.0.0.4".to_owned()],
-        );
-        assert_eq!(removed, vec![0]);
-        assert_eq!(added, vec![(0, "192.168.1.99".to_owned())]);
-    }
-
-    #[test]
-    fn path_diff_ignores_order_and_duplicates() {
-        use std::collections::{HashMap, HashSet};
-        let current: HashMap<usize, String> =
-            [(0, "10.0.0.1".to_owned())].into_iter().collect();
-        let used: HashSet<usize> = [0].into_iter().collect();
-        // Reordered list with a duplicate: no change, no second path.
-        let (removed, added) = diff_path_addresses(
-            &current,
-            &used,
-            &["10.0.0.1".to_owned(), "10.0.0.1".to_owned()],
-        );
-        assert!(removed.is_empty());
-        assert!(added.is_empty());
-        // A genuinely new address takes the next free index (1),
-        // since 0 is live.
-        let (removed, added) = diff_path_addresses(
-            &current,
-            &used,
-            &["10.0.0.1".to_owned(), "10.0.0.2".to_owned()],
-        );
-        assert!(removed.is_empty());
-        assert_eq!(added, vec![(1, "10.0.0.2".to_owned())]);
-    }
-
-    /// The default engine's order for `count` transports under `flow`
-    /// (hash rotation), the input `demote_paused_paths` works on.
-    fn default_engine_order(flow: u64, count: usize) -> Vec<usize> {
-        bonded_core::traffic_mode::TrafficModeEngine::default().order_candidates(
-            bonded_core::traffic_mode::TrafficMode::Default,
-            flow,
-            count,
-            0,
-            &[],
-        )
-    }
-
-    #[test]
-    fn paused_paths_go_last_regardless_of_hash_pick() {
-        // Mode order [rotated 0, 1, 2] with 2 paused: no hash pick may
-        // put 2 first, and the healthy pair keeps the mode's order.
-        for flow in 0..64u64 {
-            let ordered = demote_paused_paths(default_engine_order(flow, 3), |i| i == 2);
-            assert_eq!(
-                *ordered.last().unwrap(),
-                2,
-                "paused path must be last for flow {flow}"
-            );
-            let healthy: Vec<usize> = default_engine_order(flow, 3)
-                .into_iter()
-                .filter(|&i| i != 2)
-                .collect();
-            assert_eq!(&ordered[..2], &healthy, "healthy order kept for flow {flow}");
-        }
-    }
-
-    #[test]
-    fn all_paused_keeps_todays_rotation() {
-        for flow in 0..16u64 {
-            let ordered = demote_paused_paths(default_engine_order(flow, 3), |_| true);
-            let mut expected = vec![0, 1, 2];
-            expected.rotate_left(flow as usize % 3);
-            assert_eq!(ordered, expected, "all-paused must rotate like today");
-        }
-    }
-
-    #[test]
-    fn no_paused_is_identity_rotation() {
-        for flow in 0..16u64 {
-            let ordered = demote_paused_paths(default_engine_order(flow, 2), |_| false);
-            let mut expected = vec![0, 1];
-            expected.rotate_left(flow as usize % 2);
-            assert_eq!(ordered, expected);
-        }
-        assert!(demote_paused_paths(vec![], |_| false).is_empty());
-    }
-
-    #[test]
-    fn redundant_fan_out_covers_healthy_prefix_only() {
-        // Three transports, none paused: the fan-out is all of them.
-        assert_eq!(
-            redundant_fan_out_targets(&[0, 1, 2], |_| false),
-            vec![0, 1, 2]
-        );
-        // Transport 1 paused (after demotion it sits last): the
-        // fan-out is the healthy prefix [0, 2], never the paused one.
-        let demoted = demote_paused_paths(vec![0, 1, 2], |i| i == 1);
-        assert_eq!(demoted, vec![0, 2, 1]);
-        assert_eq!(
-            redundant_fan_out_targets(&demoted, |i| i == 1),
-            vec![0, 2]
-        );
-        // A paused transport first in the demoted list cannot happen
-        // (demotion is a stable partition), but the helper only ever
-        // takes the prefix up to the first paused entry, so a
-        // paused-first list fans out to nothing.
-        assert!(redundant_fan_out_targets(&[1, 0, 2], |i| i == 1).is_empty());
-        // All paused: empty — the caller falls back to the try-list
-        // instead of dropping the packet.
-        assert!(redundant_fan_out_targets(&[0, 1, 2], |_| true).is_empty());
-        // Single transport: exactly one copy — the degenerate case.
-        assert_eq!(redundant_fan_out_targets(&[0], |_| false), vec![0]);
-        // Empty list: empty.
-        assert!(redundant_fan_out_targets(&[], |_| false).is_empty());
-    }
-
     use super::{
         android_client_config, bonded_ffi_api_version, complete_pairing_session_binding,
         decode_frame_metadata, establish_naive_tcp_session, get_session_snapshot_json,
@@ -6380,6 +4236,203 @@ mod tests {
         runtime
             .block_on(server_task)
             .expect("server task should join");
+        let _ = fs::remove_dir_all(storage_dir);
+    }
+
+    /// Count threads named `bonded-worker` in this process (Linux
+    /// only, via /proc/self/task/*/comm). The worker thread is
+    /// named at spawn so a lifecycle test can prove it is gone
+    /// after `stop` returns — that is the observable proof the old
+    /// worker was joined, not abandoned.
+    #[cfg(target_os = "linux")]
+    fn session_worker_thread_count() -> usize {
+        let mut count = 0;
+        if let Ok(tasks) = std::fs::read_dir("/proc/self/task") {
+            for task in tasks.flatten() {
+                if let Ok(comm) = std::fs::read_to_string(task.path().join("comm")) {
+                    if comm.trim() == "bonded-worker" {
+                        count += 1;
+                    }
+                }
+            }
+        }
+        count
+    }
+
+    /// 4.117 slice 5: stop before any start is a silent no-op, and
+    /// a double stop after a failed start is safe — both return,
+    /// the slot is cleared, and no worker thread remains.
+    #[test]
+    fn stop_before_start_is_a_no_op_and_double_stop_is_safe() {
+        let _guard = session_test_lock();
+        // No session ever started: stop is a silent no-op and
+        // there is no snapshot to read.
+        stop_android_session();
+        assert!(
+            get_session_snapshot_json().is_none(),
+            "no snapshot without a session"
+        );
+
+        // Start against a closed port: establishment fails fast
+        // and the worker exits on its own with an error state
+        // (the handle stays in the slot, so the snapshot is
+        // still readable until the stop clears it).
+        let storage_dir = temp_dir_path("ffi-lifecycle-failed-start");
+        fs::create_dir_all(&storage_dir).expect("storage dir should be created");
+        start_android_session(
+            "127.0.0.1:9",
+            "",
+            "server-pub",
+            "naive_tcp",
+            1,
+            "[]",
+            false,
+            "",
+            "",
+            4,
+            0,
+            false,
+            900,
+            0,
+            storage_dir.to_string_lossy().as_ref(),
+            false,
+            "[]",
+            "{}",
+        )
+        .expect("session should start");
+        let errored = (0..50).any(|_| {
+            std::thread::sleep(Duration::from_millis(100));
+            get_session_snapshot_json()
+                .map(|snapshot| snapshot.contains("\"state\":\"error\""))
+                .unwrap_or(false)
+        });
+        assert!(errored, "failed session should report error state");
+
+        // Double stop: both return, the second finds no handle,
+        // the slot is cleared, and no worker thread remains.
+        stop_android_session();
+        stop_android_session();
+        assert!(
+            get_session_snapshot_json().is_none(),
+            "slot should be cleared after stop"
+        );
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            session_worker_thread_count(),
+            0,
+            "no worker thread may remain after stop"
+        );
+        let _ = fs::remove_dir_all(storage_dir);
+    }
+
+    /// 4.117 slice 5: stopping DURING connect joins the worker —
+    /// the stop/start-during-connect double-worker hole is closed.
+    /// A silent listener holds the identity gate / discovery PINGs
+    /// unanswered, so the worker sits in connect (gate, then the
+    /// 10 s discovery timeouts) instead of failing fast; the stop
+    /// must return promptly because the worker selects on the
+    /// cancel token in every phase and the stop joins it (no 250 ms
+    /// abandon). The restart then runs exactly one worker thread.
+    #[test]
+    fn stop_during_connect_joins_the_worker_and_restart_spawns_one() {
+        let _guard = session_test_lock();
+        let runtime = tokio::runtime::Runtime::new().expect("runtime should build");
+        let storage_dir = temp_dir_path("ffi-lifecycle-stop-during-connect");
+        fs::create_dir_all(&storage_dir).expect("storage dir should be created");
+
+        // A listener that accepts and holds every connection
+        // silent: the session's identity gate and discovery PINGs
+        // go unanswered, so the worker sits in connect.
+        let listener = runtime
+            .block_on(TcpListener::bind("127.0.0.1:0"))
+            .expect("listener should bind");
+        let addr = listener.local_addr().expect("local addr should resolve");
+        let _server_task = runtime.spawn(async move {
+            let mut held = Vec::new();
+            loop {
+                match listener.accept().await {
+                    Ok((stream, _)) => held.push(stream),
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let start = || {
+            start_android_session(
+                &addr.to_string(),
+                "",
+                "server-pub",
+                "naive_tcp",
+                1,
+                "[]",
+                false,
+                "",
+                "",
+                4,
+                0,
+                false,
+                900,
+                0,
+                storage_dir.to_string_lossy().as_ref(),
+                false,
+                "[]",
+                "{}",
+            )
+            .expect("session should start")
+        };
+
+        // First session: stop while it is still connecting.
+        start();
+        std::thread::sleep(Duration::from_millis(1000));
+        assert!(
+            get_session_snapshot_json().is_some(),
+            "session should exist while connecting"
+        );
+        let stop_started = std::time::Instant::now();
+        stop_android_session();
+        let stop_elapsed = stop_started.elapsed();
+        assert!(
+            stop_elapsed < Duration::from_secs(10),
+            "stop during connect must return promptly, took {stop_elapsed:?}"
+        );
+        assert!(
+            get_session_snapshot_json().is_none(),
+            "slot should be cleared after stop"
+        );
+        #[cfg(target_os = "linux")]
+        {
+            let gone = (0..20).any(|_| {
+                if session_worker_thread_count() == 0 {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+                false
+            });
+            assert!(gone, "worker thread must be gone after stop returns");
+        }
+
+        // Restart: exactly one worker thread while the second
+        // session connects — the first worker is gone, not running
+        // alongside it.
+        start();
+        std::thread::sleep(Duration::from_millis(1000));
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            session_worker_thread_count(),
+            1,
+            "exactly one worker thread may exist during the restarted session"
+        );
+        stop_android_session();
+        assert!(
+            get_session_snapshot_json().is_none(),
+            "slot should be cleared after the second stop"
+        );
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            session_worker_thread_count(),
+            0,
+            "no worker thread may remain after the second stop"
+        );
         let _ = fs::remove_dir_all(storage_dir);
     }
 

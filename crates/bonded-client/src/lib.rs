@@ -2855,10 +2855,16 @@ fn build_tun_config(tun_name: &str) -> Configuration {
 /// buffered (bounded drain, no waiting). Every transport impl's `recv()`
 /// is cancel-safe (persistent read buffers / datagram atomicity), so
 /// dropping the still-pending futures when the caller's `select!` picks
-/// another branch loses nothing. (Mirror of the helper in bonded-ffi's
-/// Android worker.)
-#[cfg(target_os = "linux")]
-async fn recv_batch(
+/// another branch loses nothing.
+///
+/// Events carry their transport's vec index at poll time. Callers must
+/// process removals carefully (errors in descending index order) because
+/// removing a transport shifts the indices above it.
+///
+/// Shared by the Linux packet loop and the session runtime's worker
+/// loop ([`session_runtime::SessionRuntime::run`]); the FFI worker
+/// used its own identical copy before 4.117 slice 5.
+pub(crate) async fn recv_batch(
     transports: &mut [ClientTransport],
 ) -> Vec<(usize, anyhow::Result<SessionFrame>)> {
     use futures_util::future::FutureExt;
