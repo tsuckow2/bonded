@@ -117,6 +117,14 @@ data class SessionPathStat(
         val lastRttMs: Long,
         /** "IP:port" source address the server sees for this path, or null. */
         val serverSeenAddress: String?,
+        /** Desired local bind address for this path (regression 3):
+         * the row's own label key, from the native snapshot. The
+         * Dart side joins the row to its network by this address,
+         * never by vec position — the platform's summary list is
+         * sorted by transport priority, so a late-added path's
+         * summary sits at a different position than its path
+         * index. Null for peer relays and unbound paths. */
+        val bindAddress: String? = null,
         /** ASN org name the server resolved for this path's public
          * egress address (4.107), e.g. "GOOGLE - Google LLC", or
          * null when the server holds no name for the address. */
@@ -180,6 +188,9 @@ internal fun parseSessionPaths(array: JSONArray?): List<SessionPathStat> {
                         serverSeenAddress =
                                 if (item.isNull("serverSeenAddress")) null
                                 else item.optString("serverSeenAddress").takeIf { it.isNotEmpty() },
+                        bindAddress =
+                                if (item.isNull("bindAddress")) null
+                                else item.optString("bindAddress").takeIf { it.isNotEmpty() },
                         networkAsnOrg =
                                 if (item.isNull("networkAsnOrg")) null
                                 else item.optString("networkAsnOrg").takeIf { it.isNotEmpty() },
@@ -249,6 +260,7 @@ internal fun sessionPathStatToMap(path: SessionPathStat): Map<String, Any?> =
                 "wireRxBytes" to path.wireRxBytes,
                 "lastRttMs" to path.lastRttMs,
                 "serverSeenAddress" to path.serverSeenAddress,
+                "bindAddress" to path.bindAddress,
                 "networkAsnOrg" to path.networkAsnOrg,
                 "networkPtr" to path.networkPtr,
                 "peerId" to path.peerId,

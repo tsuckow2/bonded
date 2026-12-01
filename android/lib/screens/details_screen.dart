@@ -208,21 +208,11 @@ class _DetailsScreenState extends State<DetailsScreen> {
   }
 
   String _pathLabel(PathStat path) {
-    final summary = _status.summaryFor(path.pathIndex);
-    if (summary != null) {
-      final split = summary.indexOf(':');
-      if (split > 0) {
-        final kind = summary.substring(0, split);
-        final label = switch (kind.toLowerCase()) {
-          'wifi' => 'Wi-Fi',
-          'cellular' => 'Cellular',
-          'ethernet' => 'Ethernet',
-          _ => kind,
-        };
-        return '$label (${summary.substring(split + 1)})';
-      }
-    }
-    return 'Path ${path.pathIndex}';
+    // Label by the row's own bind address (regression 3) — see
+    // SessionStatus.describePathFor.
+    final (label, address) = _status.describePathFor(path);
+    if (address != null) return '$label ($address)';
+    return label;
   }
 
   String _uptime(bool isConnected) {
