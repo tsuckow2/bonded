@@ -5,8 +5,10 @@
 //! state ([`PathSupervisorState`], shared with the task this module
 //! spawns) and the task's re-dial counter is a plain atomic the
 //! caller supplies, so the client no longer depends on the FFI's
-//! session stats struct. The FFI keeps a re-export of this module
-//! for the transition (removed in slice 7); the boundary tests
+//! session stats struct. The FFI kept a re-export of this module
+//! for the transition; it was removed in slice 5 (its last user
+//! was the worker loop, which moved with it), so there is no
+//! re-export left to remove in slice 7. The boundary tests
 //! below moved verbatim with the module.
 //!
 //! Before this module, a direct transport path (wifi, cellular, …) was

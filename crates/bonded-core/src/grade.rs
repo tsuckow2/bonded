@@ -1,13 +1,15 @@
 //! Per-transport grading (plan 4.50, moved to core in 4.117 slice 1).
 //!
 //! The grade computation used to live only in Dart
-//! (`android/lib/models/grade_scoring.dart` — the shared scoring
-//! primitives — and `android/lib/models/transport_grade.dart` — the
-//! per-transport tracker). Those files are the dual-run reference
-//! source: this module ports their rules exactly, and the FFI
-//! compares the core grade against the Dart grade on every snapshot
-//! (log only, Dart stays authoritative) until the core function is
-//! proven equal on recorded snapshots.
+//! (`android/lib/models/grade_scoring.dart` and the tracker in
+//! `android/lib/models/transport_grade.dart`); this module is an
+//! exact port of their rules. Since slice 2 the core function is
+//! the single producer (grades arrive per path in the snapshot
+//! JSON); the Dart scoring functions and tracker were deleted in
+//! slice 7, and Dart keeps only display formatting for the grades
+//! (`letterForScore`, `rttBandLabel`, `formatSampledFor`). The
+//! slice-1 dual-run comparison harness is gone with the push path —
+//! this module's unit tests are now the pin for the rules.
 //!
 //! Rubric (weights sum to 100):
 //!
