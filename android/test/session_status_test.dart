@@ -386,4 +386,97 @@ void main() {
     expect(grade.bandwidthScore, isNull);
     expect(grade.bandwidthDetail, isNull);
   });
+
+  test('late-added Wi-Fi row is labelled Wi-Fi, not Cellular (regression 3)', () {
+    // v419 session: cellular-only start (path 0), Wi-Fi joined
+    // late (path 1). The platform sorts summaries by transport
+    // priority, so summaries[0] is Wi-Fi while paths[1] is the
+    // Wi-Fi row — the old index join labelled every row wrong.
+    // Each row now carries its own bind address, and the label
+    // joins on the address, not the position.
+    final status = SessionStatus.fromMap(<String, dynamic>{
+      'state': 'connected',
+      'networkPathSummaries': <String>[
+        'wifi:192.168.1.140',
+        'cellular:192.0.0.4',
+      ],
+      'paths': <Map<String, dynamic>>[
+        <String, dynamic>{
+          'pathIndex': 0,
+          'kind': 'QUIC',
+          'active': false,
+          'outboundBytes': 0,
+          'inboundBytes': 0,
+          'lastRttMs': 45,
+          'bindAddress': '192.0.0.4',
+        },
+        <String, dynamic>{
+          'pathIndex': 1,
+          'kind': 'QUIC',
+          'active': true,
+          'outboundBytes': 100,
+          'inboundBytes': 90,
+          'lastRttMs': 12,
+          'bindAddress': '192.168.1.140',
+        },
+      ],
+    });
+    expect(status.paths[0].bindAddress, '192.0.0.4');
+    expect(status.paths[1].bindAddress, '192.168.1.140');
+    expect(status.describePathFor(status.paths[0]), ('Cellular', '192.0.0.4'));
+    expect(status.describePathFor(status.paths[1]), ('Wi-Fi', '192.168.1.140'));
+
+    // A summary carrying a state mark still matches by address,
+    // and the mark is stripped from the displayed address.
+    final marked = SessionStatus.fromMap(<String, dynamic>{
+      'state': 'connected',
+      'networkPathSummaries': <String>[
+        'wifi:192.168.1.140(suspended)',
+        'cellular:192.0.0.4',
+      ],
+      'paths': <Map<String, dynamic>>[
+        <String, dynamic>{
+          'pathIndex': 1,
+          'kind': 'QUIC',
+          'active': true,
+          'outboundBytes': 100,
+          'inboundBytes': 90,
+          'lastRttMs': 12,
+          'bindAddress': '192.168.1.140',
+        },
+      ],
+    });
+    expect(
+      marked.describePathFor(marked.paths[0]),
+      ('Wi-Fi', '192.168.1.140'),
+    );
+
+    // No bind address (peer relay, unbound path, old snapshot):
+    // falls back to the index join, then to "Path N".
+    final fallback = SessionStatus.fromMap(<String, dynamic>{
+      'state': 'connected',
+      'networkPathSummaries': <String>['cellular:192.0.0.4'],
+      'paths': <Map<String, dynamic>>[
+        <String, dynamic>{
+          'pathIndex': 0,
+          'kind': 'QUIC',
+          'active': true,
+          'outboundBytes': 0,
+          'inboundBytes': 0,
+          'lastRttMs': 0,
+        },
+        <String, dynamic>{
+          'pathIndex': 5,
+          'kind': 'QUIC',
+          'active': false,
+          'outboundBytes': 0,
+          'inboundBytes': 0,
+          'lastRttMs': 0,
+        },
+      ],
+    });
+    expect(fallback.paths[0].bindAddress, isNull);
+    expect(fallback.describePathFor(fallback.paths[0]), ('Cellular', '192.0.0.4'));
+    expect(fallback.describePathFor(fallback.paths[1]), ('Path 5', null));
+  });
 }

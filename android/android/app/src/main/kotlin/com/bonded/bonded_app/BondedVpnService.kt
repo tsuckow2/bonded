@@ -97,6 +97,41 @@ data class RelayedPeerStat(
         val downBytes: Long,
 )
 
+/** Per-path grade from the Rust core (4.117 slice 2), as emitted by
+ * `grade_json()` in bonded-ffi: the 0–100 total, the letter, the
+ * optional sub-scores (null when the component has no data yet —
+ * never a fabricated 0), and the measurements behind them, so the
+ * UI's grade detail view stays explainable. Mirrors the producer
+ * field-for-field; [TransportGrade.fromMap] in Dart reads exactly
+ * these keys. Null as a whole when the path has no samples yet. */
+data class SessionPathGrade(
+        /** Rounded 0–100 total over the components that have data,
+         * or 99 when the total is the 4.86 exploration prior. */
+        val total: Int,
+        /** A, B, C, D, or F. */
+        val letter: String,
+        /** Sub-scores 0–100, null when the component has no data yet. */
+        val latencyScore: Double? = null,
+        val stabilityScore: Double? = null,
+        val lossScore: Double? = null,
+        val bandwidthScore: Double? = null,
+        /** True when the total is the 99 exploration prior (4.86),
+         * not a measured grade. */
+        val isPrior: Boolean = false,
+        /** Sampled time the grade covers for this path, in ms, and
+         * how many snapshot intervals contributed. */
+        val sampledMs: Long = 0,
+        val sampleCount: Long = 0,
+        /** Median-RTT histogram bucket, null before any RTT sample. */
+        val rttBucket: Int? = null,
+        /** Measurements behind the sub-scores, for the detail view. */
+        val flapEvents: Long = 0,
+        val lostPackets: Long = 0,
+        val sentPackets: Long = 0,
+        val activeWindows: Long = 0,
+        val saturatedWindows: Long = 0,
+)
+
 /** Per-path stats from the native snapshot (transport-vec order). */
 data class SessionPathStat(
         /** Supervisor path index; null for peer-relay transports. */
@@ -117,6 +152,14 @@ data class SessionPathStat(
         val lastRttMs: Long,
         /** "IP:port" source address the server sees for this path, or null. */
         val serverSeenAddress: String?,
+        /** Desired local bind address for this path (regression 3):
+         * the row's own label key, from the native snapshot. The
+         * Dart side joins the row to its network by this address,
+         * never by vec position — the platform's summary list is
+         * sorted by transport priority, so a late-added path's
+         * summary sits at a different position than its path
+         * index. Null for peer relays and unbound paths. */
+        val bindAddress: String? = null,
         /** ASN org name the server resolved for this path's public
          * egress address (4.107), e.g. "GOOGLE - Google LLC", or
          * null when the server holds no name for the address. */
@@ -147,7 +190,39 @@ data class SessionPathStat(
         val quicLostPackets: Long? = null,
         val quicLostBytes: Long? = null,
         val quicSentPackets: Long? = null,
+        /** The core-computed grade for this path (4.117 slice 2).
+         * Null when the path has no samples yet — the UI shows no
+         * grade chip for an ungraded path. */
+        val grade: SessionPathGrade? = null,
 )
+
+/** Parse one path's grade object (4.117 slice 2). Null when the
+ * object is absent — the path has no samples yet. Null JSON
+ * sub-scores stay null, never a fabricated 0. Top-level alongside
+ * [parseSessionPaths] so the parse is unit-testable. */
+internal fun parseSessionPathGrade(obj: JSONObject?): SessionPathGrade? {
+    if (obj == null) return null
+    return SessionPathGrade(
+            total = obj.optInt("total", 0),
+            letter = obj.optString("letter").takeIf { it.isNotEmpty() } ?: "F",
+            latencyScore =
+                    if (obj.isNull("latencyScore")) null else obj.optDouble("latencyScore"),
+            stabilityScore =
+                    if (obj.isNull("stabilityScore")) null else obj.optDouble("stabilityScore"),
+            lossScore = if (obj.isNull("lossScore")) null else obj.optDouble("lossScore"),
+            bandwidthScore =
+                    if (obj.isNull("bandwidthScore")) null else obj.optDouble("bandwidthScore"),
+            isPrior = obj.optBoolean("isPrior", false),
+            sampledMs = obj.optLong("sampledMs", 0),
+            sampleCount = obj.optLong("sampleCount", 0),
+            rttBucket = if (obj.isNull("rttBucket")) null else obj.optInt("rttBucket"),
+            flapEvents = obj.optLong("flapEvents", 0),
+            lostPackets = obj.optLong("lostPackets", 0),
+            sentPackets = obj.optLong("sentPackets", 0),
+            activeWindows = obj.optLong("activeWindows", 0),
+            saturatedWindows = obj.optLong("saturatedWindows", 0),
+    )
+}
 
 /** Parse the native snapshot's per-path stats (transport-vec order).
  * Top-level (not a [BondedVpnService] member) so the parse is
@@ -180,6 +255,9 @@ internal fun parseSessionPaths(array: JSONArray?): List<SessionPathStat> {
                         serverSeenAddress =
                                 if (item.isNull("serverSeenAddress")) null
                                 else item.optString("serverSeenAddress").takeIf { it.isNotEmpty() },
+                        bindAddress =
+                                if (item.isNull("bindAddress")) null
+                                else item.optString("bindAddress").takeIf { it.isNotEmpty() },
                         networkAsnOrg =
                                 if (item.isNull("networkAsnOrg")) null
                                 else item.optString("networkAsnOrg").takeIf { it.isNotEmpty() },
@@ -204,6 +282,7 @@ internal fun parseSessionPaths(array: JSONArray?): List<SessionPathStat> {
                         quicSentPackets =
                                 if (item.isNull("quicSentPackets")) null
                                 else item.optLong("quicSentPackets", 0),
+                        grade = parseSessionPathGrade(item.optJSONObject("grade")),
                 )
         )
     }
@@ -234,6 +313,30 @@ internal fun parseRelayedPeers(array: JSONArray?): List<RelayedPeerStat> {
     return peers
 }
 
+/** Serialize one path's grade for the Dart side
+ * ([BondedVpnService.getSessionSnapshot]). Emits exactly the keys
+ * [TransportGrade.fromMap] reads, so the grade survives the Kotlin
+ * hop; null when the path is ungraded. Top-level alongside
+ * [sessionPathStatToMap] so the forward is unit-testable. */
+internal fun sessionPathGradeToMap(grade: SessionPathGrade): Map<String, Any?> =
+        mapOf(
+                "total" to grade.total,
+                "letter" to grade.letter,
+                "latencyScore" to grade.latencyScore,
+                "stabilityScore" to grade.stabilityScore,
+                "lossScore" to grade.lossScore,
+                "bandwidthScore" to grade.bandwidthScore,
+                "isPrior" to grade.isPrior,
+                "sampledMs" to grade.sampledMs,
+                "sampleCount" to grade.sampleCount,
+                "rttBucket" to grade.rttBucket,
+                "flapEvents" to grade.flapEvents,
+                "lostPackets" to grade.lostPackets,
+                "sentPackets" to grade.sentPackets,
+                "activeWindows" to grade.activeWindows,
+                "saturatedWindows" to grade.saturatedWindows,
+        )
+
 /** Serialize one per-path stat for the Dart side
  * ([BondedVpnService.getSessionSnapshot]). Top-level alongside
  * [parseSessionPaths] so the forward is unit-testable. */
@@ -249,6 +352,7 @@ internal fun sessionPathStatToMap(path: SessionPathStat): Map<String, Any?> =
                 "wireRxBytes" to path.wireRxBytes,
                 "lastRttMs" to path.lastRttMs,
                 "serverSeenAddress" to path.serverSeenAddress,
+                "bindAddress" to path.bindAddress,
                 "networkAsnOrg" to path.networkAsnOrg,
                 "networkPtr" to path.networkPtr,
                 "peerId" to path.peerId,
@@ -257,6 +361,7 @@ internal fun sessionPathStatToMap(path: SessionPathStat): Map<String, Any?> =
                 "quicLostPackets" to path.quicLostPackets,
                 "quicLostBytes" to path.quicLostBytes,
                 "quicSentPackets" to path.quicSentPackets,
+                "grade" to path.grade?.let(::sessionPathGradeToMap),
         )
 
 /** Serialize one per-served-peer stat for the Dart side (4.91).

@@ -50,6 +50,15 @@ class PathStat {
   /// (older servers never report one).
   final String? serverSeenAddress;
 
+  /// Desired local bind address for this path, from the native
+  /// snapshot (regression 3): the row's own label key. The UI
+  /// joins the row to its network by this address, never by vec
+  /// position. Null for peer relays (no path index) and unbound
+  /// paths (default-network dials), and for snapshots from builds
+  /// that predate the field — the UI falls back to the index join
+  /// there.
+  final String? bindAddress;
+
   /// ASN org name the server resolved for this path's public egress
   /// address (4.107), e.g. "GOOGLE - Google LLC"; null when the
   /// server holds no ASN name for the address, or until the first
@@ -88,6 +97,7 @@ class PathStat {
     this.wireRxBytes,
     required this.lastRttMs,
     required this.serverSeenAddress,
+    this.bindAddress,
     this.networkAsnOrg,
     this.networkPtr,
     this.peerId,
@@ -117,6 +127,10 @@ class PathStat {
       serverSeenAddress:
           (map['serverSeenAddress'] as String?)?.trim().isNotEmpty == true
           ? map['serverSeenAddress'] as String
+          : null,
+      bindAddress:
+          (map['bindAddress'] as String?)?.trim().isNotEmpty == true
+          ? map['bindAddress'] as String
           : null,
       networkAsnOrg:
           (map['networkAsnOrg'] as String?)?.trim().isNotEmpty == true
@@ -450,10 +464,38 @@ class SessionStatus {
     return '${(rate * 100).toStringAsFixed(1)}%';
   }
 
+  /// Human (label, address) for a path's network, keyed by the
+  /// row's own bind address — NOT by path index (regression 3).
+  /// The platform's summary list is sorted by transport
+  /// priority, so `networkPathSummaries[pathIndex]` describes a
+  /// different path whenever session-start bind order differs
+  /// from priority order (cellular-only start, Wi-Fi added late:
+  /// path 1 is Wi-Fi, summaries[0] is Wi-Fi). The bind address
+  /// is unique per path, so joining on it cannot cross the
+  /// labels. Falls back to the index join when the row has no
+  /// bind address (peer relay, unbound path, old snapshot), then
+  /// to "Path N".
+  (String, String?) describePathFor(PathStat path) {
+    final summary =
+        summaryForAddress(path.bindAddress) ?? summaryFor(path.pathIndex);
+    return _describeSummary(summary, path.pathIndex);
+  }
+
   /// Human (label, address) for a path's network from its summary,
   /// e.g. ("Wi-Fi", "192.168.1.140"). Falls back to "Path N".
+  /// Index-keyed: only for callers with no row (interception
+  /// warnings carry a bare path index) — every row-backed caller
+  /// uses [describePathFor] instead.
   (String, String?) describePath(int? pathIndex) {
-    final summary = summaryFor(pathIndex);
+    return _describeSummary(summaryFor(pathIndex), pathIndex);
+  }
+
+  /// (label, address) parsed from one "kind:address"-style
+  /// summary, e.g. ("Wi-Fi", "192.168.1.140"). The address part
+  /// may carry the platform's state marks ("(suspended)",
+  /// "(unvalidated)") — they are stripped from the displayed
+  /// address.
+  (String, String?) _describeSummary(String? summary, int? pathIndex) {
     if (summary != null) {
       final split = summary.indexOf(':');
       if (split > 0) {
@@ -464,17 +506,39 @@ class SessionStatus {
           'ethernet' => 'Ethernet',
           _ => kind,
         };
-        return (label, summary.substring(split + 1));
+        var address = summary.substring(split + 1);
+        final mark = address.indexOf('(');
+        if (mark >= 0) address = address.substring(0, mark);
+        return (label, address.isEmpty ? null : address);
       }
     }
     return ('Path ${pathIndex ?? '?'}', null);
   }
 
   /// The "wifi:192.168.1.140"-style summary for a path index, if known.
+  /// Index-keyed fallback only — see [describePathFor].
   String? summaryFor(int? pathIndex) {
     if (pathIndex == null || pathIndex >= networkPathSummaries.length) {
       return null;
     }
     return networkPathSummaries[pathIndex];
+  }
+
+  /// The "wifi:192.168.1.140"-style summary whose address matches
+  /// [bindAddress], if any. Address-keyed: the join
+  /// [describePathFor] uses, since the summary list's order
+  /// (transport priority) is independent of path-index
+  /// assignment.
+  String? summaryForAddress(String? bindAddress) {
+    if (bindAddress == null || bindAddress.isEmpty) return null;
+    for (final summary in networkPathSummaries) {
+      final split = summary.indexOf(':');
+      if (split <= 0) continue;
+      var address = summary.substring(split + 1);
+      final mark = address.indexOf('(');
+      if (mark >= 0) address = address.substring(0, mark);
+      if (address == bindAddress) return summary;
+    }
+    return null;
   }
 }

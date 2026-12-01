@@ -204,6 +204,75 @@ class SessionSnapshotTest {
     }
 
     @Test
+    fun parseSessionPaths_readsBindAddress() {
+        // Regression 3 (v419): the row's own bind address must
+        // survive the Kotlin hop — Dart joins the row to its
+        // network by this address, and Kotlin dropping it (as it
+        // once dropped the wire bytes) would silently unfix the
+        // label swap.
+        val paths =
+                parseSessionPaths(
+                        JSONArray(
+                                """[
+                                    {"pathIndex": 0, "kind": "QUIC", "active": true,
+                                     "outboundBytes": 100, "inboundBytes": 90,
+                                     "lastRttMs": 12,
+                                     "bindAddress": "192.0.0.4"},
+                                    {"pathIndex": 1, "kind": "QUIC", "active": false,
+                                     "outboundBytes": 0, "inboundBytes": 0,
+                                     "lastRttMs": 0,
+                                     "bindAddress": "192.168.1.140"},
+                                    {"pathIndex": null, "kind": "PeerRelay", "active": true,
+                                     "outboundBytes": 0, "inboundBytes": 0,
+                                     "lastRttMs": 0}
+                                ]"""
+                        )
+                )
+        assertEquals(3, paths.size)
+        assertEquals("192.0.0.4", paths[0].bindAddress)
+        assertEquals("192.168.1.140", paths[1].bindAddress)
+        assertNull(paths[2].bindAddress)
+    }
+
+    @Test
+    fun parseSessionPaths_bindAddress_missingKey_readsNull() {
+        val paths = parseSessionPaths(JSONArray("""[{"kind": "QUIC"}]"""))
+        assertEquals(1, paths.size)
+        assertNull(paths[0].bindAddress)
+    }
+
+    @Test
+    fun sessionPathStatToMap_forwardsBindAddress() {
+        val map =
+                sessionPathStatToMap(
+                        SessionPathStat(
+                                pathIndex = 1,
+                                kind = "QUIC",
+                                active = true,
+                                outboundBytes = 100,
+                                inboundBytes = 90,
+                                lastRttMs = 12,
+                                serverSeenAddress = null,
+                                bindAddress = "192.168.1.140",
+                        )
+                )
+        assertEquals("192.168.1.140", map["bindAddress"])
+        val nullMap =
+                sessionPathStatToMap(
+                        SessionPathStat(
+                                pathIndex = null,
+                                kind = "PeerRelay",
+                                active = false,
+                                outboundBytes = 0,
+                                inboundBytes = 0,
+                                lastRttMs = 0,
+                                serverSeenAddress = null,
+                        )
+                )
+        assertNull(nullMap["bindAddress"])
+    }
+
+    @Test
     fun parseRelayedPeers_readsEntries() {
         val peers =
                 parseRelayedPeers(
@@ -330,5 +399,140 @@ class SessionSnapshotTest {
                         )
                 )
         assertEquals("Pixel 7a", map["deviceName"])
+    }
+
+    @Test
+    fun parseSessionPathsAndForward_roundTripsGrade() {
+        // 4.117 fix: the core-computed grade must survive the
+        // Kotlin hop to Dart — before this fix parseSessionPaths
+        // never read it and sessionPathStatToMap never emitted it,
+        // so Dart always saw map['grade'] == null and no grade
+        // chip ever rendered. The 99/A/isPrior shape is the 4.86
+        // exploration prior; the null sub-scores are components
+        // with no data yet, never a fabricated 0.
+        val paths =
+                parseSessionPaths(
+                        JSONArray(
+                                """[
+                                    {"pathIndex": 0, "kind": "QUIC", "active": true,
+                                     "outboundBytes": 100, "inboundBytes": 90,
+                                     "lastRttMs": 12,
+                                     "grade": {"total": 99, "letter": "A",
+                                               "latencyScore": 80.0, "stabilityScore": null,
+                                               "lossScore": null, "bandwidthScore": null,
+                                               "isPrior": true, "sampledMs": 60000,
+                                               "sampleCount": 10, "rttBucket": 1,
+                                               "flapEvents": 2, "lostPackets": 5,
+                                               "sentPackets": 1000, "activeWindows": 8,
+                                               "saturatedWindows": 1}},
+                                    {"pathIndex": 1, "kind": "WebSocketTls", "active": false,
+                                     "outboundBytes": 0, "inboundBytes": 0,
+                                     "lastRttMs": 0, "grade": null}
+                                ]"""
+                        )
+                )
+        assertEquals(2, paths.size)
+        val grade = paths[0].grade
+        assertEquals(99, grade?.total)
+        assertEquals("A", grade?.letter)
+        assertEquals(80.0, grade?.latencyScore)
+        assertNull(grade?.stabilityScore)
+        assertNull(grade?.lossScore)
+        assertNull(grade?.bandwidthScore)
+        assertTrue(grade?.isPrior == true)
+        assertEquals(60000L, grade?.sampledMs)
+        assertEquals(10L, grade?.sampleCount)
+        assertEquals(1, grade?.rttBucket)
+        assertEquals(2L, grade?.flapEvents)
+        assertEquals(5L, grade?.lostPackets)
+        assertEquals(1000L, grade?.sentPackets)
+        assertEquals(8L, grade?.activeWindows)
+        assertEquals(1L, grade?.saturatedWindows)
+        assertNull(paths[1].grade)
+
+        val map = sessionPathStatToMap(paths[0])
+        @Suppress("UNCHECKED_CAST")
+        val gradeMap = map["grade"] as Map<String, Any?>
+        assertEquals(99, gradeMap["total"])
+        assertEquals("A", gradeMap["letter"])
+        assertEquals(80.0, gradeMap["latencyScore"])
+        assertNull(gradeMap["stabilityScore"])
+        assertNull(gradeMap["lossScore"])
+        assertNull(gradeMap["bandwidthScore"])
+        assertEquals(true, gradeMap["isPrior"])
+        assertEquals(60000L, gradeMap["sampledMs"])
+        assertEquals(10L, gradeMap["sampleCount"])
+        assertEquals(1, gradeMap["rttBucket"])
+        assertEquals(2L, gradeMap["flapEvents"])
+        assertEquals(5L, gradeMap["lostPackets"])
+        assertEquals(1000L, gradeMap["sentPackets"])
+        assertEquals(8L, gradeMap["activeWindows"])
+        assertEquals(1L, gradeMap["saturatedWindows"])
+    }
+
+    @Test
+    fun sessionPathStatToMap_nullGrade_forwardsNull() {
+        // An ungraded path (no samples yet) forwards "grade" as
+        // null, so Dart shows no grade chip — never an invented one.
+        val map =
+                sessionPathStatToMap(
+                        SessionPathStat(
+                                pathIndex = 0,
+                                kind = "QUIC",
+                                active = true,
+                                outboundBytes = 100,
+                                inboundBytes = 90,
+                                lastRttMs = 12,
+                                serverSeenAddress = null,
+                        )
+                )
+        assertNull(map["grade"])
+        val parsed = parseSessionPaths(JSONArray("""[{"kind": "QUIC"}]"""))
+        assertEquals(1, parsed.size)
+        assertNull(parsed[0].grade)
+    }
+
+    @Test
+    fun sessionPathGradeToMap_coversTransportGradeFromMapKeys() {
+        // Contract guard: every key TransportGrade.fromMap reads
+        // (android/lib/models/transport_grade.dart) must be emitted
+        // by sessionPathGradeToMap, so a Dart-side read can never
+        // silently go missing in the Kotlin hop again.
+        val dartKeys =
+                setOf(
+                        "total",
+                        "letter",
+                        "latencyScore",
+                        "stabilityScore",
+                        "lossScore",
+                        "bandwidthScore",
+                        "sampledMs",
+                        "sampleCount",
+                        "rttBucket",
+                        "flapEvents",
+                        "lostPackets",
+                        "sentPackets",
+                        "activeWindows",
+                        "saturatedWindows",
+                        "isPrior",
+                )
+        val emitted =
+                sessionPathGradeToMap(
+                        SessionPathGrade(
+                                total = 99,
+                                letter = "A",
+                                latencyScore = 80.0,
+                                isPrior = true,
+                                sampledMs = 60000,
+                                sampleCount = 10,
+                                rttBucket = 1,
+                                flapEvents = 2,
+                                lostPackets = 5,
+                                sentPackets = 1000,
+                                activeWindows = 8,
+                                saturatedWindows = 1,
+                        )
+                )
+        assertTrue(emitted.keys.containsAll(dartKeys))
     }
 }

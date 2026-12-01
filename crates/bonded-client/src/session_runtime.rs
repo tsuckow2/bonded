@@ -1170,12 +1170,19 @@ pub enum PathControl {
 pub trait SessionLoopSink: Send + Sync {
     /// Refresh the snapshot's per-path structure (which transports
     /// exist, their path indexes and kinds, which is active) after
-    /// a transport-set change. Counters survive the refresh.
+    /// a transport-set change. Counters survive the refresh. The
+    /// desired bind address per path index travels with the
+    /// publish so each snapshot row carries its own bind address
+    /// (the label key): the UI joins the row to its network by
+    /// address, never by vec position, so a late-added path is
+    /// labelled by its own address even when the platform's
+    /// priority-sorted summary list orders it differently.
     fn publish_path_stats(
         &self,
         transports: &[ClientTransport],
         path_index_of: &[Option<usize>],
         active_index: usize,
+        bind_addresses: &HashMap<usize, String>,
     );
     /// Refresh the session-level transport counts / active transport
     /// name.
@@ -1753,6 +1760,32 @@ impl<H: PlatformHooks> SessionRuntime<H> {
             config.socket_network_bind.is_some()
         );
         let requested_paths = requested_paths.max(1);
+        // Desired direct paths, by durable path index: the bind
+        // address for every path this session wants, whether or
+        // not it established (a path missing at start is still
+        // desired — the supervisor dials it). This map is the
+        // path-set change's source of truth, shared with the
+        // supervisor (which reads it at dial time, since the
+        // session-start config is frozen) and with the peer-share
+        // runtime (which reads it to claim one relay upstream per
+        // live provider path). Paths with no config entry are
+        // unbound (default-network dials) and have no entry here;
+        // they are never removed by a path-set diff. Created here,
+        // ahead of establishment, so every `publish_path_stats`
+        // — including the first — can carry each row's own bind
+        // address (the label key; see the trait method's doc).
+        let path_addresses: Arc<RwLock<HashMap<usize, String>>> =
+            Arc::new(RwLock::new(
+                (0..requested_paths)
+                    .filter_map(|path_index| {
+                        config
+                            .client
+                            .path_bind_addresses
+                            .get(path_index)
+                            .map(|address| (path_index, address.clone()))
+                    })
+                    .collect(),
+            ));
         // Path indexes of the transports establishment returns, in
         // lockstep with `transports` below: establishment now yields
         // whatever subset of the requested paths connected (a dead
@@ -1841,6 +1874,7 @@ impl<H: PlatformHooks> SessionRuntime<H> {
                         .map(|index| Some(*index))
                         .collect::<Vec<_>>(),
                     0,
+                    &path_addresses.read().expect("path address map lock poisoned"),
                 );
                 sink.set_connected(now_ms);
                 transports
@@ -1859,31 +1893,6 @@ impl<H: PlatformHooks> SessionRuntime<H> {
                 return;
             }
         };
-        // Desired direct paths, by durable path index: the bind
-        // address for every path this session wants, whether or
-        // not it established (a path missing at start is still
-        // desired — the supervisor dials it). This map is the
-        // path-set change's source of truth, shared with the
-        // supervisor (which reads it at dial time, since the
-        // session-start config is frozen) and with the peer-share
-        // runtime (which reads it to claim one relay upstream per
-        // live provider path). Paths with no config entry are
-        // unbound (default-network dials) and have no entry here;
-        // they are never removed by a path-set diff. Created here,
-        // ahead of the peer runtime start, so the runtime can
-        // share it.
-        let path_addresses: Arc<RwLock<HashMap<usize, String>>> =
-            Arc::new(RwLock::new(
-                (0..requested_paths)
-                    .filter_map(|path_index| {
-                        config
-                            .client
-                            .path_bind_addresses
-                            .get(path_index)
-                            .map(|address| (path_index, address.clone()))
-                    })
-                    .collect(),
-            ));
         let (peer_transport_tx, mut peer_transport_rx) =
             tokio::sync::mpsc::unbounded_channel();
         let _peer_transport_hold = peer_transport_tx.clone();
@@ -1998,6 +2007,7 @@ impl<H: PlatformHooks> SessionRuntime<H> {
                 .map(|index| Some(*index))
                 .collect::<Vec<_>>(),
             0,
+            &path_addresses.read().expect("path address map lock poisoned"),
         );
         // F4: give every direct path a durable identity and an
         // owner. candidate_paths[i] is the path index of
@@ -2215,6 +2225,7 @@ impl<H: PlatformHooks> SessionRuntime<H> {
                                         transports.len(),
                                     ),
                                     active_index,
+                                    &path_addresses.read().expect("path address map lock poisoned"),
                                 );
                                 tracing::info!(
                                     "Worker: path {} reset by debug control",
@@ -2489,6 +2500,7 @@ impl<H: PlatformHooks> SessionRuntime<H> {
                                         transports.len(),
                                     ),
                                     active_index,
+                                    &path_addresses.read().expect("path address map lock poisoned"),
                                 );
                                 if path_index_map.path_indexes().is_empty() {
                                     // No direct path left: nothing
@@ -2574,6 +2586,7 @@ impl<H: PlatformHooks> SessionRuntime<H> {
                             &transports,
                             &path_index_slots(&path_index_map, transports.len()),
                             active_index,
+                            &path_addresses.read().expect("path address map lock poisoned"),
                         );
                         tracing::info!(
                             "Worker: added peer-share transport kind={} total={}",
@@ -2636,6 +2649,7 @@ impl<H: PlatformHooks> SessionRuntime<H> {
                                         transports.len(),
                                     ),
                                     active_index,
+                                    &path_addresses.read().expect("path address map lock poisoned"),
                                 );
                                 tracing::info!(
                                     "Worker: path {} restored by supervisor total={}",
@@ -2900,6 +2914,7 @@ impl<H: PlatformHooks> SessionRuntime<H> {
                                                     transports.len(),
                                                 ),
                                                 active_index,
+                                                &path_addresses.read().expect("path address map lock poisoned"),
                                             );
                                         }
                                     }
@@ -2977,6 +2992,7 @@ impl<H: PlatformHooks> SessionRuntime<H> {
                                                     transports.len(),
                                                 ),
                                                 active_index,
+                                                &path_addresses.read().expect("path address map lock poisoned"),
                                             );
                                         }
                                     }
@@ -3166,6 +3182,7 @@ impl<H: PlatformHooks> SessionRuntime<H> {
                             &transports,
                             &path_index_slots(&path_index_map, transports.len()),
                             active_index,
+                            &path_addresses.read().expect("path address map lock poisoned"),
                         );
                         if was_active {
                             tracing::warn!("Worker: failover from recv error on transport[{}] to transport[{}]", index, active_index);
@@ -3423,6 +3440,7 @@ impl<H: PlatformHooks> SessionRuntime<H> {
                             &transports,
                             &path_index_slots(&path_index_map, transports.len()),
                             active_index,
+                            &path_addresses.read().expect("path address map lock poisoned"),
                         );
                         // Battery saver (4.61): transports were
                         // retired — re-evaluate parking immediately
@@ -4889,6 +4907,47 @@ mod tests {
     }
 
     #[test]
+    fn path_diff_late_wifi_add_gets_next_index_and_keeps_its_address() {
+        use std::collections::{HashMap, HashSet};
+        // Regression 3 (v419): a session that starts cellular-only
+        // and gains Wi-Fi late must label the new row Wi-Fi. The
+        // diff assigns the late path the next free index (1, not
+        // 0), and the desired-address map carries the Wi-Fi
+        // address at that index — so the snapshot row's own bind
+        // address, not its vec position, is the label key. A
+        // priority-sorted summary list puts Wi-Fi first ("wifi:…"
+        // at position 0), which is exactly the join that used to
+        // cross the labels.
+        let current: HashMap<usize, String> =
+            [(0, "192.0.0.4".to_owned())].into_iter().collect();
+        let used: HashSet<usize> = [0].into_iter().collect();
+        let (removed, added) = diff_path_addresses(
+            &current,
+            &used,
+            &["192.0.0.4".to_owned(), "192.168.1.140".to_owned()],
+        );
+        assert!(removed.is_empty());
+        assert_eq!(added, vec![(1, "192.168.1.140".to_owned())]);
+        // The publish-time lookup for the late path's index
+        // resolves to the Wi-Fi address, even though the
+        // priority-sorted summary list orders Wi-Fi first.
+        let desired: HashMap<usize, String> = current
+            .into_iter()
+            .chain(added)
+            .collect();
+        assert_eq!(
+            desired.get(&1).map(String::as_str),
+            Some("192.168.1.140"),
+            "index 1 must resolve to the Wi-Fi bind address"
+        );
+        assert_eq!(
+            desired.get(&0).map(String::as_str),
+            Some("192.0.0.4"),
+            "index 0 must stay the cellular bind address"
+        );
+    }
+
+    #[test]
     fn path_diff_ignores_order_and_duplicates() {
         use std::collections::{HashMap, HashSet};
         let current: HashMap<usize, String> =
@@ -5078,6 +5137,7 @@ mod tests {
             transports: &[ClientTransport],
             _path_index_of: &[Option<usize>],
             active_index: usize,
+            _bind_addresses: &HashMap<usize, String>,
         ) {
             self.record(SinkCall::PublishPathStats {
                 count: transports.len(),
