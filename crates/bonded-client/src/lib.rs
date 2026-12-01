@@ -2120,6 +2120,25 @@ fn local_wildcard_udp_bind_addr_for(remote: SocketAddr) -> SocketAddr {
     }
 }
 
+/// Create the QUIC endpoint socket for a session dial.
+///
+/// Bench experiments 2026-10-27/28 (branch quic-fix, OnePlus One
+/// through the home router's NAT hairpin) tried every permutation of
+/// {local-address bind, wildcard bind} x {bindSocket, no bindSocket}
+/// with protect always applied: ALL of them stall identically when
+/// the app's own VPN TUN is up, while the same production recipe
+/// connects in TUN-transition windows and whenever the reply source
+/// matches the dialed address (on-link, cellular, external). The
+/// socket recipe is therefore NOT the discriminator for the QUIC
+/// field failure — the dialed-vs-actual reply-source mismatch
+/// (hairpin DNAT without SNAT) interacting with the active TUN is.
+/// Full evidence: quic-fix-report-2026-10-27.md in the goal's
+/// hidden_files. The production recipe stays: local-address bind +
+/// bindSocket to the owning network + protect. (Preserved from the
+/// quic-fix branch, 2026-10-28: its `create_quic_session_socket`
+/// refactor is identical to this function — same bind, same
+/// protect/bindSocket choice — so only the finding is carried
+/// forward, not the rename.)
 fn bind_quic_udp_socket(
     bind_addr: SocketAddr,
     socket_protect: Option<&bonded_core::config::SocketProtectFn>,
