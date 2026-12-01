@@ -2,6 +2,7 @@ use anyhow::Context;
 use async_trait::async_trait;
 use bonded_core::auth::{sign_auth_challenge, DeviceKeypair};
 use bonded_core::config::ClientConfig;
+use crate::platform::{CallbackPlatformHooks, PlatformHooks};
 use bonded_core::heartbeat::{
     is_idle, pong_silence_timeout, standby_ping_due, IDLE_INTERVAL, QUIC_KEEPALIVE_INTERVAL,
     QUIC_MAX_IDLE_TIMEOUT, STANDBY_PING_INTERVAL,
@@ -40,7 +41,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{lookup_host, TcpSocket, TcpStream};
+use tokio::net::{TcpSocket, TcpStream};
 #[cfg(target_os = "linux")]
 use tokio::select;
 use tokio::time::{timeout, Duration};
@@ -58,6 +59,7 @@ pub mod mint_invite;
 pub mod peer_discovery;
 pub mod peer_listener;
 pub mod peer_runtime;
+pub mod platform;
 
 #[cfg(test)]
 mod client_integration;
@@ -421,6 +423,7 @@ where
     // is likewise not fatal: a bound path may reach the server when the
     // default route cannot.
     let (gate_host, gate_port) = bootstrap_host_port(config);
+    let hooks = CallbackPlatformHooks::from_config(config);
     if !config.client.server_public_key.is_empty() {
         let dial_override = (!config.client.server_resolved_address.trim().is_empty())
             .then_some(config.client.server_resolved_address.as_str());
@@ -430,7 +433,7 @@ where
                 &gate_host,
                 gate_port,
                 &config.client.server_public_key,
-                config.socket_protect.as_ref(),
+                &hooks,
                 dial_override,
             ),
         )
@@ -980,30 +983,31 @@ pub async fn establish_naive_tcp_session(config: &ClientConfig) -> anyhow::Resul
         anyhow::bail!("server_public_address is required for NaiveTCP connection");
     }
 
+    let hooks = CallbackPlatformHooks::from_config(config);
     let dial_address = if config.client.server_resolved_address.trim().is_empty() {
         config.client.server_public_address.as_str()
     } else {
         config.client.server_resolved_address.as_str()
     };
-    let server_addr = resolve_server_address(dial_address, None).await?;
+    let server_addr = resolve_server_address(dial_address, None, &hooks).await?;
     let socket = match server_addr {
         SocketAddr::V4(_) => TcpSocket::new_v4()?,
         SocketAddr::V6(_) => TcpSocket::new_v6()?,
     };
     socket.bind(local_wildcard_bind_addr_for(server_addr))?;
     #[cfg(unix)]
-    if let Some(protect) = &config.socket_protect {
+    if hooks.has_protect() {
         use std::os::unix::io::AsRawFd;
         let fd = socket.as_raw_fd();
         debug!("protecting NaiveTCP socket fd={}", fd);
-        if !protect.0(fd) {
+        if !hooks.protect_fd(fd) {
             warn!("failed to protect NaiveTCP socket fd={}", fd);
             anyhow::bail!("failed to protect NaiveTCP socket from VPN capture");
         }
         debug!("successfully protected NaiveTCP socket fd={}", fd);
     }
     #[cfg(not(unix))]
-    if config.socket_protect.is_some() {
+    if hooks.has_protect() {
         debug!("socket protect callback configured but platform is not Unix");
     }
     let stream = socket.connect(server_addr).await?;
@@ -1019,12 +1023,13 @@ pub async fn establish_naive_tcp_session_with_bind(
     }
 
     let bind_ip = parse_bind_ip(bind_address)?;
+    let hooks = CallbackPlatformHooks::from_config(config);
     let dial_address = if config.client.server_resolved_address.trim().is_empty() {
         config.client.server_public_address.as_str()
     } else {
         config.client.server_resolved_address.as_str()
     };
-    let server_address = resolve_server_address(dial_address, Some(bind_ip)).await?;
+    let server_address = resolve_server_address(dial_address, Some(bind_ip), &hooks).await?;
     let socket = match bind_ip {
         IpAddr::V4(_) => TcpSocket::new_v4()?,
         IpAddr::V6(_) => TcpSocket::new_v6()?,
@@ -1032,14 +1037,13 @@ pub async fn establish_naive_tcp_session_with_bind(
     socket.bind(SocketAddr::new(bind_ip, 0))?;
     #[cfg(unix)]
     prepare_bound_socket_for_connect(
+        &hooks,
         socket.as_raw_fd(),
         bind_address,
-        config.socket_network_bind.as_ref(),
-        config.socket_protect.as_ref(),
         "NaiveTCP",
     )?;
     #[cfg(not(unix))]
-    if config.socket_protect.is_some() || config.socket_network_bind.is_some() {
+    if hooks.has_protect() || hooks.has_network_bind() {
         debug!("socket protect callback configured but platform is not Unix");
     }
     let stream = socket.connect(server_address).await?;
@@ -1077,6 +1081,7 @@ async fn establish_websocket_session(
         anyhow::bail!("server_public_address is required for websocket connection");
     }
 
+    let hooks = CallbackPlatformHooks::from_config(config);
     let keypair = load_or_create_device_keypair(
         &expand_home_path(&config.client.private_key_path),
         &expand_home_path(&config.client.public_key_path),
@@ -1115,34 +1120,34 @@ async fn establish_websocket_session(
         config.client.server_resolved_address.clone()
     };
 
-    let server_addr = resolve_server_address(&dial_address, None).await?;
+    let server_addr = resolve_server_address(&dial_address, None, &hooks).await?;
     let socket = match server_addr {
         SocketAddr::V4(_) => TcpSocket::new_v4()?,
         SocketAddr::V6(_) => TcpSocket::new_v6()?,
     };
     socket.bind(local_wildcard_bind_addr_for(server_addr))?;
     #[cfg(unix)]
-    if let Some(protect) = &config.socket_protect {
+    if hooks.has_protect() {
         use std::os::unix::io::AsRawFd;
         let fd = socket.as_raw_fd();
         debug!(
             "protecting WebSocket socket fd={} target={}://{}:{}",
             fd, scheme, host, port
         );
-        if !protect.0(fd) {
+        if !hooks.protect_fd(fd) {
             warn!("FAILED to protect WebSocket socket fd={}", fd);
             anyhow::bail!("failed to protect WebSocket socket from VPN capture");
         }
         debug!("successfully protected WebSocket socket fd={}", fd);
     }
     #[cfg(not(unix))]
-    if config.socket_protect.is_some() {
+    if hooks.has_protect() {
         debug!("socket protect callback configured but platform is not Unix");
     }
 
     let dial_override = (!config.client.server_resolved_address.trim().is_empty())
         .then_some(config.client.server_resolved_address.as_str());
-    let connector = resolve_wss_tls_connector(&scheme, &host, port, config, dial_override)
+    let connector = resolve_wss_tls_connector(&scheme, &host, port, config, dial_override, &hooks)
         .await
         .with_context(|| {
             format!("failed to resolve WSS TLS connector for {scheme}://{host}:{port}")
@@ -1162,14 +1167,14 @@ async fn establish_websocket_session(
                 config,
                 dial_override,
                 "WSS",
+                &hooks,
             )
             .await?
             .ok_or_else(|| anyhow::anyhow!("missing refreshed fingerprint for rotated WSS cert"))?;
             let retry_stream = connect_websocket_tcp_socket(
                 server_addr,
                 None,
-                config.socket_protect.as_ref(),
-                config.socket_network_bind.as_ref(),
+                &hooks,
             )
             .await
             .with_context(|| {
@@ -1209,6 +1214,7 @@ async fn establish_websocket_session_with_bind(
     }
 
     let bind_ip = parse_bind_ip(bind_address)?;
+    let hooks = CallbackPlatformHooks::from_config(config);
     let keypair = load_or_create_device_keypair(
         &expand_home_path(&config.client.private_key_path),
         &expand_home_path(&config.client.public_key_path),
@@ -1247,7 +1253,7 @@ async fn establish_websocket_session_with_bind(
         config.client.server_resolved_address.clone()
     };
 
-    let server_addr = resolve_server_address(&dial_address, Some(bind_ip)).await?;
+    let server_addr = resolve_server_address(&dial_address, Some(bind_ip), &hooks).await?;
     let socket = match bind_ip {
         IpAddr::V4(_) => TcpSocket::new_v4()?,
         IpAddr::V6(_) => TcpSocket::new_v6()?,
@@ -1255,20 +1261,19 @@ async fn establish_websocket_session_with_bind(
     socket.bind(SocketAddr::new(bind_ip, 0))?;
     #[cfg(unix)]
     prepare_bound_socket_for_connect(
+        &hooks,
         socket.as_raw_fd(),
         bind_address,
-        config.socket_network_bind.as_ref(),
-        config.socket_protect.as_ref(),
         "WebSocket",
     )?;
     #[cfg(not(unix))]
-    if config.socket_protect.is_some() || config.socket_network_bind.is_some() {
+    if hooks.has_protect() || hooks.has_network_bind() {
         debug!("socket protect callback configured but platform is not Unix");
     }
 
     let dial_override = (!config.client.server_resolved_address.trim().is_empty())
         .then_some(config.client.server_resolved_address.as_str());
-    let connector = resolve_wss_tls_connector(&scheme, &host, port, config, dial_override)
+    let connector = resolve_wss_tls_connector(&scheme, &host, port, config, dial_override, &hooks)
         .await
         .with_context(|| {
             format!("failed to resolve WSS TLS connector for {scheme}://{host}:{port}")
@@ -1287,14 +1292,14 @@ async fn establish_websocket_session_with_bind(
                 config,
                 dial_override,
                 "WSS",
+                &hooks,
             )
             .await?
             .ok_or_else(|| anyhow::anyhow!("missing refreshed fingerprint for rotated WSS cert"))?;
             let retry_stream = connect_websocket_tcp_socket(
                 server_addr,
                 Some(bind_ip),
-                config.socket_protect.as_ref(),
-                config.socket_network_bind.as_ref(),
+                &hooks,
             )
             .await
             .with_context(|| {
@@ -1341,6 +1346,7 @@ async fn establish_websocket_session_with_bind(
 /// cert-proof mechanism as WSS: if `tls_cert_fingerprint` is already stored it
 /// is used directly; otherwise `fetch_and_verify_cert_proof` is called.
 async fn establish_quic_session(config: &ClientConfig) -> anyhow::Result<QuicTransport> {
+    let hooks = CallbackPlatformHooks::from_config(config);
     let address = &config.client.server_public_address;
     let ws_addr = &config.client.server_websocket_address;
     let quic_address = if ws_addr.trim().is_empty() {
@@ -1377,7 +1383,7 @@ async fn establish_quic_session(config: &ClientConfig) -> anyhow::Result<QuicTra
             host,
             port,
             &config.client.server_public_key,
-            config.socket_protect.as_ref(),
+            &hooks,
             dial_override,
         )
         .await
@@ -1395,7 +1401,7 @@ async fn establish_quic_session(config: &ClientConfig) -> anyhow::Result<QuicTra
         port,
         rustls_config.clone(),
         b"bonded-quic",
-        config.socket_protect.as_ref(),
+        &hooks,
         dial_override,
     )
     .await
@@ -1403,7 +1409,7 @@ async fn establish_quic_session(config: &ClientConfig) -> anyhow::Result<QuicTra
         Ok(result) => result,
         Err(err) if should_retry_tls_rotation(config) => {
             let refreshed =
-                refresh_tls_fingerprint_after_rotation(host, port, config, dial_override, "QUIC")
+                refresh_tls_fingerprint_after_rotation(host, port, config, dial_override, "QUIC", &hooks)
                     .await?
                     .ok_or_else(|| {
                         anyhow::anyhow!("missing refreshed fingerprint for rotated QUIC cert")
@@ -1413,7 +1419,7 @@ async fn establish_quic_session(config: &ClientConfig) -> anyhow::Result<QuicTra
                 port,
                 (*cert_proof::make_pinned_tls_config(&refreshed)).clone(),
                 b"bonded-quic",
-                config.socket_protect.as_ref(),
+                &hooks,
                 dial_override,
             )
             .await
@@ -1440,6 +1446,7 @@ async fn establish_quic_session_with_bind(
     bind_address: &str,
 ) -> anyhow::Result<QuicTransport> {
     let bind_ip = parse_bind_ip(bind_address)?;
+    let hooks = CallbackPlatformHooks::from_config(config);
     let address = &config.client.server_public_address;
     let ws_addr = &config.client.server_websocket_address;
     let quic_address = if ws_addr.trim().is_empty() {
@@ -1473,7 +1480,7 @@ async fn establish_quic_session_with_bind(
             host,
             port,
             &config.client.server_public_key,
-            config.socket_protect.as_ref(),
+            &hooks,
             dial_override,
         )
         .await
@@ -1491,8 +1498,7 @@ async fn establish_quic_session_with_bind(
         port,
         rustls_config.clone(),
         b"bonded-quic",
-        config.socket_protect.as_ref(),
-        config.socket_network_bind.as_ref(),
+        &hooks,
         Some(bind_ip),
         dial_override,
     )
@@ -1501,7 +1507,7 @@ async fn establish_quic_session_with_bind(
         Ok(result) => result,
         Err(err) if should_retry_tls_rotation(config) => {
             let refreshed =
-                refresh_tls_fingerprint_after_rotation(host, port, config, dial_override, "QUIC")
+                refresh_tls_fingerprint_after_rotation(host, port, config, dial_override, "QUIC", &hooks)
                     .await?
                     .ok_or_else(|| {
                         anyhow::anyhow!("missing refreshed fingerprint for rotated QUIC cert")
@@ -1511,8 +1517,7 @@ async fn establish_quic_session_with_bind(
                 port,
                 (*cert_proof::make_pinned_tls_config(&refreshed)).clone(),
                 b"bonded-quic",
-                config.socket_protect.as_ref(),
-                config.socket_network_bind.as_ref(),
+                &hooks,
                 Some(bind_ip),
                 dial_override,
             )
@@ -1599,6 +1604,7 @@ async fn perform_quic_auth_handshake(
 async fn establish_wireguard_session(config: &ClientConfig) -> anyhow::Result<WireGuardTransport> {
     use bonded_core::transport::WireGuardKeypair;
 
+    let hooks = CallbackPlatformHooks::from_config(config);
     let private_key_path = expand_home_path(&config.client.private_key_path);
     let public_key_path = expand_home_path(&config.client.public_key_path);
     let device_keypair = load_or_create_device_keypair(&private_key_path, &public_key_path)?;
@@ -1621,6 +1627,13 @@ async fn establish_wireguard_session(config: &ClientConfig) -> anyhow::Result<Wi
                 )
             })?;
 
+    // The WireGuard transport takes its protect callback in the core
+    // shape (core cannot depend on the client trait): bridge the
+    // hooks' protect through it, so the FFI-installed callback still
+    // runs behind the trait. `None` exactly when no callback is
+    // configured, as before.
+    #[cfg(unix)]
+    let wg_protect = hooks.as_socket_protect_fn();
     let transport = WireGuardTransport::new(
         local_keypair,
         peer_public_key,
@@ -1628,7 +1641,7 @@ async fn establish_wireguard_session(config: &ClientConfig) -> anyhow::Result<Wi
         server_addr,
         rand::random::<u32>(),
         #[cfg(unix)]
-        config.socket_protect.as_ref(),
+        wg_protect.as_ref(),
     )
     .await?;
     Ok(transport)
@@ -1641,6 +1654,7 @@ async fn establish_wireguard_session_with_bind(
     use bonded_core::transport::WireGuardKeypair;
 
     let bind_ip = parse_bind_ip(bind_address)?;
+    let hooks = CallbackPlatformHooks::from_config(config);
     let private_key_path = expand_home_path(&config.client.private_key_path);
     let public_key_path = expand_home_path(&config.client.public_key_path);
     let device_keypair = load_or_create_device_keypair(&private_key_path, &public_key_path)?;
@@ -1656,6 +1670,10 @@ async fn establish_wireguard_session_with_bind(
         resolve_wireguard_endpoint(config, &bootstrap.endpoint, Some(bind_ip)).await?;
     let bind_addr = SocketAddr::new(bind_ip, 0).to_string();
 
+    // See establish_wireguard_session: the core-side protect callback
+    // is bridged through the hooks (None when unconfigured, as before).
+    #[cfg(unix)]
+    let wg_protect = hooks.as_socket_protect_fn();
     let transport = WireGuardTransport::new(
         local_keypair,
         peer_public_key,
@@ -1663,7 +1681,7 @@ async fn establish_wireguard_session_with_bind(
         server_addr,
         rand::random::<u32>(),
         #[cfg(unix)]
-        config.socket_protect.as_ref(),
+        wg_protect.as_ref(),
     )
     .await?;
     Ok(transport)
@@ -1821,6 +1839,7 @@ async fn request_bootstrap_json_h3(
 ) -> anyhow::Result<String> {
     let dial_override = (!config.client.server_resolved_address.trim().is_empty())
         .then_some(config.client.server_resolved_address.as_str());
+    let hooks = CallbackPlatformHooks::from_config(config);
     let (rustls_config, require_cert_proof) = if !config.client.tls_cert_fingerprint.is_empty() {
         (
             (*cert_proof::make_pinned_tls_config(&config.client.tls_cert_fingerprint)).clone(),
@@ -1843,7 +1862,7 @@ async fn request_bootstrap_json_h3(
         port,
         rustls_config,
         b"h3",
-        config.socket_protect.as_ref(),
+        &hooks,
         dial_override,
     )
     .await
@@ -1856,6 +1875,7 @@ async fn request_bootstrap_json_h3(
                 config,
                 dial_override,
                 "HTTP/3 bootstrap",
+                &hooks,
             )
             .await?
             .ok_or_else(|| {
@@ -1866,7 +1886,7 @@ async fn request_bootstrap_json_h3(
                 port,
                 (*cert_proof::make_pinned_tls_config(&refreshed)).clone(),
                 b"h3",
-                config.socket_protect.as_ref(),
+                &hooks,
                 dial_override,
             )
             .await
@@ -1931,7 +1951,8 @@ async fn request_bootstrap_json_http(
     path: &str,
     body: Option<&str>,
 ) -> anyhow::Result<String> {
-    let mut stream = connect_bootstrap_tcp(host, port, config.socket_protect.as_ref()).await?;
+    let hooks = CallbackPlatformHooks::from_config(config);
+    let mut stream = connect_bootstrap_tcp(host, port, &hooks).await?;
     let request = build_http_request(method, host, path, body);
     stream.write_all(request.as_bytes()).await?;
     stream.flush().await?;
@@ -1951,6 +1972,7 @@ async fn request_bootstrap_json_https(
 ) -> anyhow::Result<String> {
     let dial_override = (!config.client.server_resolved_address.trim().is_empty())
         .then_some(config.client.server_resolved_address.as_str());
+    let hooks = CallbackPlatformHooks::from_config(config);
     let tls_config = if !config.client.tls_cert_fingerprint.is_empty() {
         cert_proof::make_pinned_tls_config(&config.client.tls_cert_fingerprint)
     } else if !config.client.server_public_key.is_empty() {
@@ -1958,7 +1980,7 @@ async fn request_bootstrap_json_https(
             host,
             port,
             &config.client.server_public_key,
-            config.socket_protect.as_ref(),
+            &hooks,
             dial_override,
         )
         .await?;
@@ -1969,7 +1991,7 @@ async fn request_bootstrap_json_https(
         );
     };
 
-    let tcp = connect_bootstrap_tcp(host, port, config.socket_protect.as_ref()).await?;
+    let tcp = connect_bootstrap_tcp(host, port, &hooks).await?;
     let server_name = if let Ok(ip) = host.parse::<IpAddr>() {
         ServerName::IpAddress(ip.into())
     } else {
@@ -1986,13 +2008,14 @@ async fn request_bootstrap_json_https(
                 config,
                 dial_override,
                 "HTTPS bootstrap",
+                &hooks,
             )
             .await?
             .ok_or_else(|| {
                 anyhow::anyhow!("missing refreshed fingerprint for rotated HTTPS cert")
             })?;
             let retry_tcp =
-                connect_bootstrap_tcp(host, port, config.socket_protect.as_ref()).await?;
+                connect_bootstrap_tcp(host, port, &hooks).await?;
             let retry_connector =
                 TlsConnector::from(cert_proof::make_pinned_tls_config(&refreshed));
             retry_connector
@@ -2015,12 +2038,14 @@ async fn request_bootstrap_json_https(
 async fn connect_bootstrap_tcp(
     host: &str,
     port: u16,
-    socket_protect: Option<&bonded_core::config::SocketProtectFn>,
+    hooks: &dyn PlatformHooks,
 ) -> anyhow::Result<TcpStream> {
     let target = format!("{host}:{port}");
-    let address = lookup_host(&target)
+    let address = hooks
+        .resolve_host(&target)
         .await
         .map_err(|e| anyhow::anyhow!("failed to resolve {target}: {e}"))?
+        .into_iter()
         .next()
         .ok_or_else(|| anyhow::anyhow!("no addresses resolved for {target}"))?;
     let socket = match address {
@@ -2028,10 +2053,10 @@ async fn connect_bootstrap_tcp(
         SocketAddr::V6(_) => TcpSocket::new_v6()?,
     };
     #[cfg(unix)]
-    if let Some(protect) = socket_protect {
+    if hooks.has_protect() {
         use std::os::unix::io::AsRawFd;
         let fd = socket.as_raw_fd();
-        if !protect.0(fd) {
+        if !hooks.protect_fd(fd) {
             anyhow::bail!("failed to protect bootstrap socket from VPN capture (fd={fd})");
         }
     }
@@ -2040,10 +2065,9 @@ async fn connect_bootstrap_tcp(
 
 #[cfg(unix)]
 fn prepare_bound_socket_for_connect(
+    hooks: &dyn PlatformHooks,
     fd: i32,
     bind_address: &str,
-    socket_network_bind: Option<&bonded_core::config::SocketNetworkBindFn>,
-    socket_protect: Option<&bonded_core::config::SocketProtectFn>,
     transport_name: &str,
 ) -> anyhow::Result<()> {
     // Bench instrumentation (quic-probe-diag): log, at INFO so it
@@ -2054,27 +2078,27 @@ fn prepare_bound_socket_for_connect(
         transport_name,
         fd,
         bind_address,
-        socket_network_bind.is_some(),
-        socket_protect.is_some()
+        hooks.has_network_bind(),
+        hooks.has_protect()
     );
-    if let Some(bind_network) = socket_network_bind {
+    if hooks.has_network_bind() {
         debug!(
             "binding {} socket fd={} to Android network for bind_address={}",
             transport_name, fd, bind_address
         );
-        if !bind_network.0(fd, bind_address) {
+        if !hooks.bind_to_network(fd, bind_address) {
             anyhow::bail!(
                 "failed to bind {transport_name} socket to Android network for bind address {bind_address} (fd={fd})"
             );
         }
     }
 
-    if let Some(protect) = socket_protect {
+    if hooks.has_protect() {
         debug!(
             "protecting {} socket fd={} bind_address={}",
             transport_name, fd, bind_address
         );
-        if !protect.0(fd) {
+        if !hooks.protect_fd(fd) {
             anyhow::bail!(
                 "failed to protect {transport_name} socket from VPN capture for bind address {bind_address} (fd={fd})"
             );
@@ -2087,8 +2111,7 @@ fn prepare_bound_socket_for_connect(
 async fn connect_websocket_tcp_socket(
     server_addr: SocketAddr,
     bind_ip: Option<IpAddr>,
-    socket_protect: Option<&bonded_core::config::SocketProtectFn>,
-    socket_network_bind: Option<&bonded_core::config::SocketNetworkBindFn>,
+    hooks: &dyn PlatformHooks,
 ) -> anyhow::Result<TcpStream> {
     let socket = match bind_ip.unwrap_or_else(|| server_addr.ip()) {
         IpAddr::V4(_) => TcpSocket::new_v4()?,
@@ -2101,15 +2124,14 @@ async fn connect_websocket_tcp_socket(
     #[cfg(unix)]
     if let Some(ip) = bind_ip {
         prepare_bound_socket_for_connect(
+            hooks,
             socket.as_raw_fd(),
             &ip.to_string(),
-            socket_network_bind,
-            socket_protect,
             "WebSocket",
         )?;
-    } else if let Some(protect) = socket_protect {
+    } else if hooks.has_protect() {
         let fd = socket.as_raw_fd();
-        if !protect.0(fd) {
+        if !hooks.protect_fd(fd) {
             anyhow::bail!("failed to protect websocket socket from VPN capture (fd={fd})");
         }
     }
@@ -2145,22 +2167,20 @@ fn local_wildcard_udp_bind_addr_for(remote: SocketAddr) -> SocketAddr {
 /// forward, not the rename.)
 fn bind_quic_udp_socket(
     bind_addr: SocketAddr,
-    socket_protect: Option<&bonded_core::config::SocketProtectFn>,
-    socket_network_bind: Option<&bonded_core::config::SocketNetworkBindFn>,
+    hooks: &dyn PlatformHooks,
 ) -> anyhow::Result<StdUdpSocket> {
     let socket = StdUdpSocket::bind(bind_addr)?;
     #[cfg(unix)]
     if !bind_addr.ip().is_unspecified() {
         prepare_bound_socket_for_connect(
+            hooks,
             socket.as_raw_fd(),
             &bind_addr.ip().to_string(),
-            socket_network_bind,
-            socket_protect,
             "QUIC",
         )?;
-    } else if let Some(protect) = socket_protect {
+    } else if hooks.has_protect() {
         let fd = socket.as_raw_fd();
-        if !protect.0(fd) {
+        if !hooks.protect_fd(fd) {
             anyhow::bail!("failed to protect QUIC socket from VPN capture (fd={fd})");
         }
     }
@@ -2173,16 +2193,22 @@ pub(crate) async fn connect_quic_client(
     port: u16,
     rustls_config: RustlsClientConfig,
     alpn: &[u8],
-    socket_protect: Option<&bonded_core::config::SocketProtectFn>,
+    hooks: &dyn PlatformHooks,
     dial_target: Option<&str>,
 ) -> anyhow::Result<(quinn::Endpoint, quinn::Connection)> {
-    connect_quic_client_with_bind(host, port, rustls_config, alpn, socket_protect, None, None, dial_target).await
+    connect_quic_client_with_bind(host, port, rustls_config, alpn, hooks, None, dial_target).await
 }
 
-async fn resolve_quic_host(host: &str, port: u16) -> anyhow::Result<SocketAddr> {
-    tokio::net::lookup_host(format!("{host}:{port}"))
+async fn resolve_quic_host(
+    host: &str,
+    port: u16,
+    hooks: &dyn PlatformHooks,
+) -> anyhow::Result<SocketAddr> {
+    hooks
+        .resolve_host(&format!("{host}:{port}"))
         .await
         .map_err(|e| anyhow::anyhow!("failed to resolve QUIC server {host}:{port}: {e}"))?
+        .into_iter()
         .next()
         .ok_or_else(|| anyhow::anyhow!("no addresses resolved for {host}:{port}"))
 }
@@ -2192,8 +2218,7 @@ pub(crate) async fn connect_quic_client_with_bind(
     port: u16,
     rustls_config: RustlsClientConfig,
     alpn: &[u8],
-    socket_protect: Option<&bonded_core::config::SocketProtectFn>,
-    socket_network_bind: Option<&bonded_core::config::SocketNetworkBindFn>,
+    hooks: &dyn PlatformHooks,
     bind_ip: Option<IpAddr>,
     // Pre-resolved dial target (server_resolved_address, "ip:port" or
     // bare IP) when the caller has one. When present it is used
@@ -2210,10 +2235,10 @@ pub(crate) async fn connect_quic_client_with_bind(
             Ok(addr) => addr,
             Err(_) => match target.parse::<IpAddr>() {
                 Ok(ip) => SocketAddr::new(ip, port),
-                Err(_) => resolve_quic_host(host, port).await?,
+                Err(_) => resolve_quic_host(host, port, hooks).await?,
             },
         },
-        None => resolve_quic_host(host, port).await?,
+        None => resolve_quic_host(host, port, hooks).await?,
     };
 
     // Bench instrumentation (quic-probe-diag): record the exact dial
@@ -2230,8 +2255,7 @@ pub(crate) async fn connect_quic_client_with_bind(
             bind_ip
                 .map(|ip| SocketAddr::new(ip, 0))
                 .unwrap_or_else(|| local_wildcard_udp_bind_addr_for(server_addr)),
-            socket_protect,
-            socket_network_bind,
+            hooks,
         )?,
         Arc::new(quinn::TokioRuntime),
     )
@@ -2257,6 +2281,7 @@ async fn refresh_tls_fingerprint_after_rotation(
     config: &ClientConfig,
     dial_address: Option<&str>,
     transport: &str,
+    hooks: &dyn PlatformHooks,
 ) -> anyhow::Result<Option<String>> {
     if !should_retry_tls_rotation(config) {
         return Ok(None);
@@ -2270,7 +2295,7 @@ async fn refresh_tls_fingerprint_after_rotation(
         host,
         port,
         &config.client.server_public_key,
-        config.socket_protect.as_ref(),
+        hooks,
         dial_address,
     )
     .await
@@ -2318,8 +2343,7 @@ fn build_quic_client_config(
 /// verifier: identity proof is out of scope for a delivery probe and
 /// the on-the-wire flight is identical either way.
 pub async fn probe_quic_handshake(
-    socket_protect: Option<&bonded_core::config::SocketProtectFn>,
-    socket_network_bind: Option<&bonded_core::config::SocketNetworkBindFn>,
+    hooks: &dyn PlatformHooks,
     bind_ip: Option<std::net::IpAddr>,
     host: &str,
     port: u16,
@@ -2333,8 +2357,7 @@ pub async fn probe_quic_handshake(
         port,
         rustls_config,
         b"bonded-quic",
-        socket_protect,
-        socket_network_bind,
+        hooks,
         bind_ip,
         None,
     );
@@ -2517,6 +2540,7 @@ async fn resolve_wss_tls_connector(
     port: u16,
     config: &ClientConfig,
     dial_address: Option<&str>,
+    hooks: &dyn PlatformHooks,
 ) -> anyhow::Result<Option<Connector>> {
     if !scheme.eq_ignore_ascii_case("wss") {
         return Ok(None);
@@ -2543,7 +2567,7 @@ async fn resolve_wss_tls_connector(
             host,
             port,
             &config.client.server_public_key,
-            config.socket_protect.as_ref(),
+            hooks,
             dial_address,
         )
         .await
@@ -2615,8 +2639,9 @@ fn local_wildcard_bind_addr_for(remote: SocketAddr) -> SocketAddr {
 async fn resolve_server_address(
     address: &str,
     bind_ip: Option<IpAddr>,
+    hooks: &dyn PlatformHooks,
 ) -> anyhow::Result<SocketAddr> {
-    let addresses: Vec<SocketAddr> = lookup_host(address).await?.collect();
+    let addresses: Vec<SocketAddr> = hooks.resolve_host(address).await?.into_iter().collect();
     if addresses.is_empty() {
         anyhow::bail!("failed to resolve server address {address}");
     }
@@ -2658,7 +2683,8 @@ async fn resolve_wireguard_endpoint(
         }
         // Unparseable override or endpoint: fall through to DNS below.
     }
-    resolve_server_address(endpoint, bind_ip).await
+    let hooks = CallbackPlatformHooks::from_config(config);
+    resolve_server_address(endpoint, bind_ip, &hooks).await
 }
 
 async fn perform_auth_handshake(
@@ -2890,6 +2916,18 @@ fn cli_path_signals(
         .collect()
 }
 
+/// Deliver one reassembled inbound packet to the TUN device, through
+/// the platform hooks. The Linux packet loop's only TUN write goes
+/// through here, so the sink is a trait call (4.117 slice 3) — the
+/// loop never touches the device for writes directly.
+#[cfg(target_os = "linux")]
+async fn deliver_inbound_to_tun(
+    hooks: &dyn PlatformHooks,
+    payload: &[u8],
+) -> std::io::Result<()> {
+    hooks.write_to_tun(payload).await
+}
+
 #[cfg(target_os = "linux")]
 async fn run_linux_packet_loop(
     tun_name: &str,
@@ -2898,7 +2936,12 @@ async fn run_linux_packet_loop(
     dial_back_tx: Option<tokio::sync::mpsc::UnboundedSender<PeerShareDialBackNotification>>,
 ) -> anyhow::Result<()> {
     let config = build_tun_config(tun_name);
-    let device = tun::create_as_async(&config)?;
+    let device = Arc::new(tun::create_as_async(&config)?);
+    // The TUN sink for the platform hooks is this same device: the
+    // loop keeps its `Arc` for reads, the hooks take a clone for
+    // writes, and every inbound packet below is delivered through
+    // the trait instead of the device directly (4.117 slice 3).
+    let tun_hooks = CallbackPlatformHooks::default().with_tun(device.clone());
     let mut transports = transports;
     let mut active_index = 0_usize;
     // Complete server-side session binding on every path with an initial
@@ -3361,7 +3404,7 @@ async fn run_linux_packet_loop(
                                     &packet.payload,
                                     adaptive_epoch.elapsed().as_millis() as u64,
                                 );
-                                let _ = device.send(&packet.payload).await?;
+                                deliver_inbound_to_tun(&tun_hooks, &packet.payload).await?;
                             }
                         }
                         Err(err) => errors.push((index, err)),
@@ -3390,13 +3433,19 @@ async fn run_linux_packet_loop(
 
 #[cfg(test)]
 mod tests {
-    use super::{enumerate_interfaces, load_or_create_device_keypair};
+    use super::{
+        bind_quic_udp_socket, connect_bootstrap_tcp, connect_websocket_tcp_socket,
+        deliver_inbound_to_tun, enumerate_interfaces, load_or_create_device_keypair,
+        prepare_bound_socket_for_connect, resolve_quic_host, resolve_server_address,
+    };
+    use crate::platform::{FakePlatformHooks, HookCall};
     use bonded_core::auth::verify_auth_challenge;
     use bonded_core::auth::{create_auth_challenge, DeviceKeypair};
     use bonded_core::config::ClientConfig;
     use futures_util::stream::FuturesUnordered;
     use serde_json::json;
     use std::fs;
+    use std::net::{IpAddr, SocketAddr};
     use std::path::PathBuf;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -3673,5 +3722,202 @@ mod tests {
         assert_eq!(signals[0].rtt_ms, None);
         assert_eq!(signals[0].loss_rate, None);
         assert_eq!(signals[0].grade, None);
+    }
+
+    // ── Platform hooks (4.117 slice 3) ─────────────────────────────
+    // Each trait method is covered through a real call site, not a
+    // direct trait call: the socket-prepare helper, the bootstrap
+    // dial, the QUIC / websocket socket builders, the resolvers, and
+    // the TUN delivery helper the packet loop uses.
+
+    #[test]
+    fn prepare_bound_socket_binds_to_network_then_protects() {
+        let hooks = FakePlatformHooks::default();
+        prepare_bound_socket_for_connect(&hooks, 42, "10.0.0.5", "QUIC")
+            .expect("prepare should succeed");
+        assert_eq!(
+            hooks.calls(),
+            vec![
+                HookCall::BindToNetwork(42, "10.0.0.5".to_owned()),
+                HookCall::ProtectFd(42),
+            ]
+        );
+    }
+
+    #[test]
+    fn prepare_bound_socket_fails_before_protect_when_bind_fails() {
+        let hooks = FakePlatformHooks::default();
+        hooks.set_bind_ok(false);
+        let err = prepare_bound_socket_for_connect(&hooks, 42, "10.0.0.5", "QUIC")
+            .expect_err("failed bind must fail prepare");
+        assert!(
+            err.to_string().contains(
+                "failed to bind QUIC socket to Android network for bind address 10.0.0.5 (fd=42)"
+            ),
+            "unexpected error: {err:#}"
+        );
+        // The bind failure aborts before protect runs.
+        assert_eq!(
+            hooks.calls(),
+            vec![HookCall::BindToNetwork(42, "10.0.0.5".to_owned())]
+        );
+    }
+
+    #[test]
+    fn prepare_bound_socket_fails_when_protect_fails() {
+        let hooks = FakePlatformHooks::default();
+        hooks.set_protect_ok(false);
+        let err = prepare_bound_socket_for_connect(&hooks, 42, "10.0.0.5", "QUIC")
+            .expect_err("failed protect must fail prepare");
+        assert!(
+            err.to_string().contains(
+                "failed to protect QUIC socket from VPN capture for bind address 10.0.0.5 (fd=42)"
+            ),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(
+            hooks.calls(),
+            vec![
+                HookCall::BindToNetwork(42, "10.0.0.5".to_owned()),
+                HookCall::ProtectFd(42),
+            ]
+        );
+    }
+
+    #[test]
+    fn prepare_bound_socket_skips_calls_when_unconfigured() {
+        let hooks = FakePlatformHooks::default();
+        hooks.set_has_protect(false);
+        hooks.set_has_network_bind(false);
+        prepare_bound_socket_for_connect(&hooks, 42, "10.0.0.5", "QUIC")
+            .expect("unconfigured hooks must succeed");
+        assert!(hooks.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn bootstrap_tcp_resolves_then_protects_before_dialing() {
+        let hooks = FakePlatformHooks::default();
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener should bind");
+        let addr = listener.local_addr().expect("addr should resolve");
+        let stream = connect_bootstrap_tcp("127.0.0.1", addr.port(), &hooks)
+            .await
+            .expect("bootstrap dial should connect");
+        drop(stream);
+        // The server side sees the dial.
+        let accepted = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .expect("server should see the dial")
+            .expect("accept should succeed");
+        drop(accepted);
+        // Resolve first, then protect — before the connect completed.
+        let calls = hooks.calls();
+        assert_eq!(calls.len(), 2, "unexpected calls: {calls:?}");
+        assert_eq!(calls[0], HookCall::ResolveHost(format!("127.0.0.1:{}", addr.port())));
+        assert!(
+            matches!(&calls[1], HookCall::ProtectFd(fd) if *fd >= 0),
+            "unexpected calls: {calls:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn bootstrap_tcp_refuses_to_dial_when_protect_fails() {
+        let hooks = FakePlatformHooks::default();
+        hooks.set_protect_ok(false);
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener should bind");
+        let addr = listener.local_addr().expect("addr should resolve");
+        let err = connect_bootstrap_tcp("127.0.0.1", addr.port(), &hooks)
+            .await
+            .expect_err("failed protect must fail the dial");
+        assert!(
+            err.to_string().contains("failed to protect bootstrap socket"),
+            "unexpected error: {err:#}"
+        );
+        // No dial was attempted: nothing arrives at the listener.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), listener.accept())
+                .await
+                .is_err(),
+            "a connection arrived despite the failed protect"
+        );
+    }
+
+    #[test]
+    fn quic_udp_socket_binds_to_network_before_protect() {
+        let hooks = FakePlatformHooks::default();
+        let socket = bind_quic_udp_socket(
+            SocketAddr::new(IpAddr::V4([127, 0, 0, 1].into()), 0),
+            &hooks,
+        )
+        .expect("loopback QUIC socket should bind");
+        drop(socket);
+        let calls = hooks.calls();
+        assert_eq!(calls.len(), 2, "unexpected calls: {calls:?}");
+        let (bind_fd, protect_fd) = match (&calls[0], &calls[1]) {
+            (HookCall::BindToNetwork(bfd, key), HookCall::ProtectFd(pfd)) => {
+                assert_eq!(key, "127.0.0.1");
+                (*bfd, *pfd)
+            }
+            _ => panic!("unexpected calls: {calls:?}"),
+        };
+        assert_eq!(bind_fd, protect_fd, "bind and protect must use the same fd");
+        assert!(bind_fd >= 0);
+    }
+
+    #[tokio::test]
+    async fn websocket_tcp_socket_binds_and_protects() {
+        let hooks = FakePlatformHooks::default();
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener should bind");
+        let addr = listener.local_addr().expect("addr should resolve");
+        let stream = connect_websocket_tcp_socket(
+            addr,
+            Some(IpAddr::V4([127, 0, 0, 1].into())),
+            &hooks,
+        )
+        .await
+        .expect("websocket TCP dial should connect");
+        drop(stream);
+        let accepted = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .expect("server should see the dial")
+            .expect("accept should succeed");
+        drop(accepted);
+        let calls = hooks.calls();
+        assert_eq!(calls.len(), 2, "unexpected calls: {calls:?}");
+        let (bind_fd, protect_fd) = match (&calls[0], &calls[1]) {
+            (HookCall::BindToNetwork(bfd, key), HookCall::ProtectFd(pfd)) => {
+                assert_eq!(key, "127.0.0.1");
+                (*bfd, *pfd)
+            }
+            _ => panic!("unexpected calls: {calls:?}"),
+        };
+        assert_eq!(bind_fd, protect_fd, "bind and protect must use the same fd");
+    }
+
+    #[tokio::test]
+    async fn resolve_server_address_goes_through_hooks() {
+        let hooks = FakePlatformHooks::default();
+        let addr = resolve_server_address("127.0.0.1:443", Some(IpAddr::V4([127, 0, 0, 1].into())), &hooks)
+            .await
+            .expect("loopback should resolve");
+        assert_eq!(addr, SocketAddr::from(([127, 0, 0, 1], 443)));
+        assert_eq!(hooks.calls(), vec![HookCall::ResolveHost("127.0.0.1:443".to_owned())]);
+    }
+
+    #[tokio::test]
+    async fn resolve_quic_host_goes_through_hooks() {
+        let hooks = FakePlatformHooks::default();
+        let addr = resolve_quic_host("127.0.0.1", 443, &hooks)
+            .await
+            .expect("loopback should resolve");
+        assert_eq!(addr, SocketAddr::from(([127, 0, 0, 1], 443)));
+        assert_eq!(hooks.calls(), vec![HookCall::ResolveHost("127.0.0.1:443".to_owned())]);
+    }
+
+    #[tokio::test]
+    async fn deliver_inbound_to_tun_writes_exact_bytes() {
+        let hooks = FakePlatformHooks::default();
+        let packet = vec![0x45u8, 0x00, 0x00, 0x14, 0xde, 0xad, 0xbe, 0xef];
+        deliver_inbound_to_tun(&hooks, &packet).await.expect("fake tun write should succeed");
+        assert_eq!(hooks.calls(), vec![HookCall::TunWrite(packet)]);
     }
 }

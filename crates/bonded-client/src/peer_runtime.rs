@@ -6,7 +6,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
 use bonded_core::auth::{create_auth_challenge, sign_bytes, DeviceKeypair};
-use bonded_core::config::{PeerShareMode, SocketProtectFn};
+use bonded_core::config::PeerShareMode;
 use bonded_core::heartbeat::{QUIC_KEEPALIVE_INTERVAL, QUIC_MAX_IDLE_TIMEOUT};
 use bonded_core::peer_share::{
     is_advertisable_ip, PeerShareAdvertisement, PeerShareDialBackNotification,
@@ -23,6 +23,7 @@ use tracing::{info, warn};
 
 use crate::cert_proof;
 use crate::peer_discovery::{PeerShareAdvertiser, PeerShareBrowser, utc_minute};
+use crate::platform::{CallbackPlatformHooks, PlatformHooks};
 use crate::peer_listener::{
     accept_peer_relay_any, connect_peer_relay,
     connect_peer_relay_reversed, register_peer_relay_upstream,
@@ -930,7 +931,7 @@ async fn run_dial_back_handler(
     server_key: String,
     own_device_public_key: String,
     config: ClientConfig,
-    socket_protect: Option<SocketProtectFn>,
+    hooks: CallbackPlatformHooks,
     bind_ip: Option<IpAddr>,
     path_claims: Arc<std::sync::Mutex<RelayPathClaims>>,
     active_relays: Arc<AtomicUsize>,
@@ -1040,7 +1041,7 @@ async fn run_dial_back_handler(
                 &server_key,
                 &own_device_public_key,
                 &plan.introduction,
-                socket_protect.as_ref(),
+                &hooks,
                 bind_ip,
                 &plan.endpoints,
             )
@@ -1795,7 +1796,7 @@ pub async fn start_peer_share_runtime(
             config.client.server_public_key.clone(),
             device_keypair.public_key_b64.clone(),
             config.clone(),
-            config.socket_protect.clone(),
+            CallbackPlatformHooks::from_config(&config),
             peer_relay_bind_ip(config)?,
             path_claims.clone(),
             active_relays.clone(),
@@ -1817,6 +1818,7 @@ pub async fn start_peer_share_runtime(
 
     let browse_task = if is_consumer {
         let browse_config = config.clone();
+        let browse_hooks = CallbackPlatformHooks::from_config(&browse_config);
         let browse_server_key = config.client.server_public_key.clone();
         let browse_device_keypair = device_keypair.clone();
         let browse_self_key = device_keypair.public_key_b64.clone();
@@ -2172,7 +2174,7 @@ pub async fn start_peer_share_runtime(
                     &browse_server_key,
                     &advertisement.device_public_key,
                     &introduction,
-                    browse_config.socket_protect.as_ref(),
+                    &browse_hooks,
                     browse_bind_ip,
                     &dial_endpoints,
                 )
@@ -2633,7 +2635,7 @@ async fn bind_peer_listener_endpoint(
     cert_der: Vec<u8>,
     key_der: Vec<u8>,
     bind_addr: SocketAddr,
-    socket_protect: Option<&SocketProtectFn>,
+    hooks: &dyn PlatformHooks,
 ) -> anyhow::Result<quinn::Endpoint> {
     let socket = retry_bind_on_addr_in_use(
         || std::net::UdpSocket::bind(bind_addr),
@@ -2642,10 +2644,10 @@ async fn bind_peer_listener_endpoint(
     .await
     .map_err(|err| anyhow::anyhow!("failed to bind peer-share listener on {bind_addr}: {err}"))?;
     #[cfg(unix)]
-    if let Some(protect) = socket_protect {
+    if hooks.has_protect() {
         use std::os::unix::io::AsRawFd;
         let fd = socket.as_raw_fd();
-        if !protect.0(fd) {
+        if !hooks.protect_fd(fd) {
             anyhow::bail!(
                 "failed to protect peer-share listener socket from VPN capture (fd={fd})"
             );
@@ -2880,11 +2882,12 @@ async fn build_listener_runtime(
     u16,
 )> {
     let prepared = prepare_listener_identity(config, device_keypair, provider_paths)?;
+    let listener_hooks = CallbackPlatformHooks::from_config(config);
     let endpoint = bind_peer_listener_endpoint(
         prepared.cert_der.clone(),
         prepared.key_der.clone(),
         prepared.listener_bind_addr,
-        config.socket_protect.as_ref(),
+        &listener_hooks,
     )
     .await?;
     let listen_addr = endpoint.local_addr()?;

@@ -1,5 +1,4 @@
 use bonded_core::auth::verify_signature;
-use bonded_core::config::SocketProtectFn;
 use bonded_core::peer_share::{PeerRelayRegistration, SignedPeerShareIntroduction};
 use bonded_core::transport::{QuicTransport, Transport};
 use serde::Deserialize;
@@ -11,6 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::select;
 
 use crate::cert_proof;
+use crate::platform::PlatformHooks;
 use crate::{connect_quic_client_with_bind, extract_quic_peer_certificate};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -177,7 +177,7 @@ pub async fn connect_peer_relay(
     server_public_key: &str,
     expected_provider_device_public_key: &str,
     introduction: &SignedPeerShareIntroduction,
-    socket_protect: Option<&SocketProtectFn>,
+    hooks: &dyn PlatformHooks,
     bind_ip: Option<IpAddr>,
     endpoints: &[SocketAddr],
 ) -> anyhow::Result<PeerRelayDial> {
@@ -194,7 +194,7 @@ pub async fn connect_peer_relay(
         endpoints.to_vec()
     };
 
-    dial_peer_relay(introduction, socket_protect, bind_ip, &candidates).await
+    dial_peer_relay(introduction, hooks, bind_ip, &candidates).await
 }
 
 /// Dial a peer relay back (4.57): the provider dials the consumer's
@@ -206,7 +206,7 @@ pub async fn connect_peer_relay_reversed(
     server_public_key: &str,
     expected_provider_device_public_key: &str,
     introduction: &SignedPeerShareIntroduction,
-    socket_protect: Option<&SocketProtectFn>,
+    hooks: &dyn PlatformHooks,
     bind_ip: Option<IpAddr>,
     endpoints: &[SocketAddr],
 ) -> anyhow::Result<PeerRelayDial> {
@@ -218,7 +218,7 @@ pub async fn connect_peer_relay_reversed(
     if endpoints.is_empty() {
         anyhow::bail!("reversed peer introduction names no consumer endpoint to dial");
     }
-    dial_peer_relay(introduction, socket_protect, bind_ip, endpoints).await
+    dial_peer_relay(introduction, hooks, bind_ip, endpoints).await
 }
 
 /// Shared dial core for both leg directions (4.57): the introduction
@@ -231,7 +231,7 @@ pub async fn connect_peer_relay_reversed(
 /// introduction send, and verdict are final for that leg.
 async fn dial_peer_relay(
     introduction: &SignedPeerShareIntroduction,
-    socket_protect: Option<&SocketProtectFn>,
+    hooks: &dyn PlatformHooks,
     bind_ip: Option<IpAddr>,
     candidates: &[SocketAddr],
 ) -> anyhow::Result<PeerRelayDial> {
@@ -263,8 +263,7 @@ async fn dial_peer_relay(
             endpoint.port(),
             rustls_config.clone(),
             b"bonded-peer",
-            socket_protect,
-            None,
+            hooks,
             bind_ip,
             None,
         )
@@ -751,6 +750,7 @@ mod tests {
     use tokio::time::timeout;
 
     use crate::cert_proof;
+    use crate::platform::CallbackPlatformHooks;
 
     #[test]
     fn provider_verification_accepts_matching_signed_introduction() {
@@ -1161,7 +1161,7 @@ mod tests {
             &server_identity.public_key_b64,
             &provider_key,
             &introduction,
-            None,
+            &CallbackPlatformHooks::default(),
             None,
             &[listen_addr],
         )
@@ -1272,7 +1272,7 @@ mod tests {
             &server_identity.public_key_b64,
             &provider_key,
             &introduction,
-            None,
+            &CallbackPlatformHooks::default(),
             None,
             &endpoints,
         )
@@ -1395,7 +1395,7 @@ mod tests {
             &server_identity.public_key_b64,
             &provider_key,
             &introduction,
-            None,
+            &CallbackPlatformHooks::default(),
             None,
             &[listen_addr],
         )
@@ -1453,7 +1453,7 @@ mod tests {
             &server.public_key_b64,
             &provider.public_key_b64,
             &introduction,
-            None,
+            &CallbackPlatformHooks::default(),
             None,
             &[SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1)],
         )
@@ -1481,7 +1481,7 @@ mod tests {
             &server.public_key_b64,
             &provider.public_key_b64,
             &introduction,
-            None,
+            &CallbackPlatformHooks::default(),
             None,
             &[],
         )
@@ -1576,7 +1576,7 @@ mod tests {
             &server_identity.public_key_b64,
             &provider_key,
             &introduction,
-            None,
+            &CallbackPlatformHooks::default(),
             None,
             &[],
         )

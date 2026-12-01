@@ -5094,6 +5094,10 @@ pub extern "system" fn Java_com_bonded_bonded_1app_NetworkTestReceiver_nativePro
     let socket_network_bind = SocketNetworkBindFn(Arc::new(|fd, bind_address| {
         bind_socket_to_network(fd, bind_address)
     }));
+    let hooks = bonded_client::platform::CallbackPlatformHooks::new(
+        Some(socket_protect),
+        Some(socket_network_bind),
+    );
     let timeout = std::time::Duration::from_millis(timeout_ms.max(0) as u64);
     let port_u16 = port as u16;
     let handle = std::thread::spawn(move || {
@@ -5106,8 +5110,7 @@ pub extern "system" fn Java_com_bonded_bonded_1app_NetworkTestReceiver_nativePro
         };
         runtime.block_on(async move {
             match bonded_client::probe_quic_handshake(
-                Some(&socket_protect),
-                Some(&socket_network_bind),
+                &hooks,
                 bind_ip,
                 &host,
                 port_u16,

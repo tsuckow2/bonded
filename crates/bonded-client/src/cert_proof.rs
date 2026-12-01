@@ -24,7 +24,7 @@
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
-use bonded_core::config::SocketProtectFn;
+use crate::platform::PlatformHooks;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, Error as TlsError, SignatureScheme};
@@ -61,12 +61,13 @@ pub fn is_identity_mismatch_error(err: &anyhow::Error) -> bool {
 /// `server_public_key_b64` must be the standard-base64 ed25519 public key
 /// from the pairing QR — it is used to verify the signature in the response.
 ///
-/// `socket_protect` is an optional Android VPN socket-protect callback.  When
-/// the VPN tunnel is already active the cert-proof TCP socket must be protected
-/// before `connect()` is called, otherwise the packet would be routed through
-/// the tunnel that is still being established (deadlock).  Pass
-/// `config.socket_protect.as_ref()` from the calling context; on non-Android
-/// this will always be `None` and the argument is a no-op.
+/// `hooks` carries the platform operations for this dial: DNS
+/// resolution and the optional Android VPN socket-protect callback.
+/// When the VPN tunnel is already active the cert-proof TCP socket
+/// must be protected before `connect()` is called, otherwise the
+/// packet would be routed through the tunnel that is still being
+/// established (deadlock). On non-Android the hooks carry no
+/// callback and protection is a no-op.
 ///
 /// # Security
 ///
@@ -78,7 +79,7 @@ pub async fn fetch_and_verify_cert_proof(
     host: &str,
     port: u16,
     server_public_key_b64: &str,
-    socket_protect: Option<&SocketProtectFn>,
+    hooks: &dyn PlatformHooks,
     dial_address: Option<&str>,
 ) -> anyhow::Result<String> {
     let captured_cert: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
@@ -93,9 +94,11 @@ pub async fn fetch_and_verify_cert_proof(
     let connect_target = dial_address
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| format!("{host}:{port}"));
-    let addr: SocketAddr = tokio::net::lookup_host(&connect_target)
+    let addr: SocketAddr = hooks
+        .resolve_host(&connect_target)
         .await
         .map_err(|e| anyhow::anyhow!("failed to resolve {connect_target}: {e}"))?
+        .into_iter()
         .next()
         .ok_or_else(|| anyhow::anyhow!("no addresses for {connect_target}"))?;
     let socket = match addr {
@@ -103,10 +106,10 @@ pub async fn fetch_and_verify_cert_proof(
         SocketAddr::V6(_) => TcpSocket::new_v6()?,
     };
     #[cfg(unix)]
-    if let Some(protect) = socket_protect {
+    if hooks.has_protect() {
         use std::os::unix::io::AsRawFd;
         let fd = socket.as_raw_fd();
-        if !protect.0(fd) {
+        if !hooks.protect_fd(fd) {
             anyhow::bail!("failed to protect cert-proof socket from VPN capture (fd={fd})");
         }
     }
