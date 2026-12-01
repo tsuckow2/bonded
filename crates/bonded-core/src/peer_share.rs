@@ -226,9 +226,62 @@ impl PeerShareIntroductionRequest {
     }
 }
 
+/// The claims fields covered by the server signature, in the order
+/// the pre-4.106 server serialized them. A separate struct (not
+/// `serde_json::json!`, whose keys sort alphabetically without the
+/// `preserve_order` feature, and not the full claims struct) so the
+/// signed bytes are exactly the bytes the 4.112 server signs: the
+/// thirteen fields it minted, in struct field order.
+#[derive(Serialize)]
+struct ClaimsSigningPayload<'a> {
+    consumer_device_public_key: &'a str,
+    provider_device_public_key: &'a str,
+    provider_instance_nonce: &'a str,
+    provider_endpoint: &'a str,
+    listener_transport: &'a str,
+    listener_cert_fingerprint: &'a str,
+    expires_at: u64,
+    direction: &'a str,
+    consumer_endpoints: &'a [String],
+    provider_network_asn_org: &'a Option<String>,
+    provider_network_ptr: &'a Option<String>,
+    consumer_network_asn_org: &'a Option<String>,
+    consumer_network_ptr: &'a Option<String>,
+}
+
 impl PeerShareIntroductionClaims {
+    /// The bytes the server signs (and the client verifies). Covers
+    /// ONLY the thirteen fields the 4.112 server minted, deliberately
+    /// NOT the display-only device names (4.106): the old server
+    /// signs over a full-struct serialization with no such fields,
+    /// so a new client re-serializing the whole struct (with
+    /// `"provider_device_name":null` appended) fails verification
+    /// against it — and a new server signing the full struct breaks
+    /// every old client the same way, since an old client drops the
+    /// unknown name fields on parse and re-serializes without them.
+    /// That is the v419 peer-relay regression: both phones, both
+    /// directions, both the dial-back and forward relay-dial paths.
+    /// Same hazard as `PeerShareIntroductionRequest::signed_payload`
+    /// (4.56), same fix: an explicit fixed field list. New
+    /// display-only fields must stay OUT of this list; a new field
+    /// that changes what a leg authorizes belongs IN it — and then
+    /// only with a version step old verifiers understand.
     pub fn signing_payload(&self) -> anyhow::Result<Vec<u8>> {
-        Ok(serde_json::to_vec(self)?)
+        Ok(serde_json::to_vec(&ClaimsSigningPayload {
+            consumer_device_public_key: &self.consumer_device_public_key,
+            provider_device_public_key: &self.provider_device_public_key,
+            provider_instance_nonce: &self.provider_instance_nonce,
+            provider_endpoint: &self.provider_endpoint,
+            listener_transport: &self.listener_transport,
+            listener_cert_fingerprint: &self.listener_cert_fingerprint,
+            expires_at: self.expires_at,
+            direction: &self.direction,
+            consumer_endpoints: &self.consumer_endpoints,
+            provider_network_asn_org: &self.provider_network_asn_org,
+            provider_network_ptr: &self.provider_network_ptr,
+            consumer_network_asn_org: &self.consumer_network_asn_org,
+            consumer_network_ptr: &self.consumer_network_ptr,
+        })?)
     }
 }
 
@@ -424,6 +477,7 @@ mod tests {
         PeerShareDialBackNotification, PeerShareIntroductionClaims,
         PeerShareIntroductionRequest, SignedPeerShareIntroduction,
     };
+    use crate::auth::{sign_bytes, verify_signature, DeviceKeypair};
 
     #[test]
     fn introduction_request_signature_payload_excludes_signature_field() {
@@ -523,6 +577,50 @@ mod tests {
             String::from_utf8(claims.signing_payload().expect("payload should serialize"))
                 .expect("payload should be utf8");
         assert!(payload.contains("expires_at"));
+    }
+
+    #[test]
+    fn introduction_claims_signing_payload_matches_pre_4_106_server_bytes() {
+        // The v419 peer-relay regression, pinned: the deployed 4.112
+        // server signs `serde_json::to_vec` of its thirteen-field
+        // claims struct — no device-name fields (4.106) — so the
+        // bytes it signs are exactly this JSON, in struct field
+        // order. The current client's signing payload must reproduce
+        // those bytes byte-for-byte, or verification against the
+        // deployed server fails. A same-code sign-then-verify
+        // round-trip cannot catch this (both sides move together),
+        // which is why it shipped; this test signs the OLD bytes.
+        let old_json = r#"{"consumer_device_public_key":"consumer","provider_device_public_key":"provider","provider_instance_nonce":"nonce-1","provider_endpoint":"192.168.1.20:54443","listener_transport":"quic","listener_cert_fingerprint":"sha256:abcd","expires_at":12345,"direction":"forward","consumer_endpoints":[],"provider_network_asn_org":null,"provider_network_ptr":null,"consumer_network_asn_org":null,"consumer_network_ptr":null}"#;
+        let claims: PeerShareIntroductionClaims =
+            serde_json::from_str(old_json).expect("old claims should parse");
+        assert_eq!(claims.provider_device_name, None);
+        assert_eq!(claims.consumer_device_name, None);
+        let payload = claims
+            .signing_payload()
+            .expect("payload should serialize");
+        assert_eq!(payload, old_json.as_bytes());
+
+        // The old server's signature over those bytes verifies
+        // against the current client's payload.
+        let server = DeviceKeypair::generate();
+        let server_signature =
+            sign_bytes(&server, old_json.as_bytes()).expect("old bytes should sign");
+        verify_signature(&server.public_key_b64, &payload, &server_signature)
+            .expect("old-server signature should verify against the fixed payload");
+
+        // ...and the device names must not move the signed bytes even
+        // when present: a new server signing named claims must still
+        // verify against an old client that drops the names on parse
+        // and re-serializes without them.
+        let mut named = claims.clone();
+        named.provider_device_name = Some("Pixel 7a".to_owned());
+        named.consumer_device_name = Some("Pixel 6a".to_owned());
+        assert_eq!(
+            named
+                .signing_payload()
+                .expect("payload should serialize"),
+            old_json.as_bytes()
+        );
     }
 
     #[test]
