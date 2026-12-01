@@ -2,6 +2,7 @@ use crate::{
     cert_proof, establish_naive_tcp_session, establish_naive_tcp_session_with_bind,
     establish_naive_tcp_sessions, establish_transport_paths, ClientTransport,
 };
+use anyhow::Context;
 use bonded_core::auth::{create_auth_challenge, sign_bytes, verify_auth_challenge, DeviceKeypair};
 use bonded_core::config::{ClientConfig, ClientSection};
 use bonded_core::session::{SessionFrame, SessionHeader};
@@ -95,23 +96,29 @@ async fn server_handshake(stream: TcpStream, expected_public_key: &str) -> TcpSt
         .expect("stream should reunite")
 }
 
-async fn websocket_server_handshake(
+/// Fallible form of the websocket server handshake: the same
+/// upgrade + hello/challenge/proof exchange, returning `Err`
+/// instead of panicking. A server task uses this when a connecting
+/// socket may be an abandoned speculative dial — a race loser the
+/// client dropped mid-handshake — so it can skip that connection
+/// and accept the next one instead of failing the test.
+async fn try_websocket_server_handshake(
     stream: TcpStream,
     expected_public_key: &str,
-) -> WebSocketTlsTransport {
+) -> anyhow::Result<WebSocketTlsTransport> {
     let mut transport = WebSocketTlsTransport::accept(stream)
         .await
-        .expect("websocket upgrade should succeed");
+        .with_context(|| "websocket upgrade should succeed")?;
 
     let hello_line = transport
         .recv_text()
         .await
-        .expect("websocket hello should be readable");
-    let hello: serde_json::Value =
-        serde_json::from_str(hello_line.trim_end()).expect("websocket hello should parse");
-    assert_eq!(
-        hello["public_key_b64"].as_str().unwrap_or_default(),
-        expected_public_key
+        .with_context(|| "websocket hello should be readable")?;
+    let hello: serde_json::Value = serde_json::from_str(hello_line.trim_end())
+        .with_context(|| "websocket hello should parse")?;
+    anyhow::ensure!(
+        hello["public_key_b64"].as_str().unwrap_or_default() == expected_public_key,
+        "websocket hello public key should match"
     );
 
     let challenge_b64 = create_auth_challenge();
@@ -119,26 +126,35 @@ async fn websocket_server_handshake(
     transport
         .send_text(&challenge.to_string())
         .await
-        .expect("websocket challenge should be written");
+        .with_context(|| "websocket challenge should be written")?;
 
     let proof_line = transport
         .recv_text()
         .await
-        .expect("websocket proof should be readable");
-    let proof: serde_json::Value =
-        serde_json::from_str(proof_line.trim_end()).expect("websocket proof should parse");
+        .with_context(|| "websocket proof should be readable")?;
+    let proof: serde_json::Value = serde_json::from_str(proof_line.trim_end())
+        .with_context(|| "websocket proof should parse")?;
     let signature_b64 = proof["signature_b64"]
         .as_str()
-        .expect("websocket signature should exist");
+        .ok_or_else(|| anyhow::anyhow!("websocket signature should exist"))?;
     verify_auth_challenge(expected_public_key, &challenge_b64, signature_b64)
-        .expect("websocket signature should verify");
+        .with_context(|| "websocket signature should verify")?;
 
     transport
         .send_text("{\"status\":\"ok\"}")
         .await
-        .expect("websocket status should be written");
+        .with_context(|| "websocket status should be written")?;
 
-    transport
+    Ok(transport)
+}
+
+async fn websocket_server_handshake(
+    stream: TcpStream,
+    expected_public_key: &str,
+) -> WebSocketTlsTransport {
+    try_websocket_server_handshake(stream, expected_public_key)
+        .await
+        .expect("websocket server handshake should succeed")
 }
 
 fn build_test_quic_server_config(cert_der: Vec<u8>, key_der: Vec<u8>) -> QuicServerConfig {
@@ -189,26 +205,32 @@ fn build_test_tls_acceptor(cert_der: Vec<u8>, key_der: Vec<u8>) -> TlsAcceptor {
     TlsAcceptor::from(Arc::new(tls_config))
 }
 
-async fn quic_server_handshake(
+/// Fallible form of the QUIC server handshake: the same
+/// stream-accept + hello/challenge/proof exchange, returning `Err`
+/// instead of panicking. A server task uses this when a connecting
+/// socket may be an abandoned speculative dial — a race loser the
+/// client dropped mid-handshake — so it can skip that connection
+/// and accept the next one instead of failing the test.
+async fn try_quic_server_handshake(
     connection: quinn::Connection,
     expected_public_key: &str,
-) -> QuicTransport {
+) -> anyhow::Result<QuicTransport> {
     let mut transport = QuicTransport::from_server_connection(connection)
         .await
-        .expect("QUIC transport should accept");
+        .with_context(|| "QUIC transport should accept")?;
 
     let hello_line = transport
         .recv_text()
         .await
-        .expect("QUIC hello should be readable");
+        .with_context(|| "QUIC hello should be readable")?;
     let hello: serde_json::Value =
-        serde_json::from_str(hello_line.trim_end()).expect("QUIC hello should parse");
+        serde_json::from_str(hello_line.trim_end()).with_context(|| "QUIC hello should parse")?;
     // Assert the REAL server's schema (auth_handshake::ClientHello requires
     // public_key_b64). This mock previously asserted "public_key", which
     // codified the client's divergent hello and let it ship broken.
-    assert_eq!(
-        hello["public_key_b64"].as_str().unwrap_or_default(),
-        expected_public_key
+    anyhow::ensure!(
+        hello["public_key_b64"].as_str().unwrap_or_default() == expected_public_key,
+        "QUIC hello public key should match"
     );
 
     let challenge_b64 = create_auth_challenge();
@@ -216,26 +238,26 @@ async fn quic_server_handshake(
     transport
         .send_text(&challenge.to_string())
         .await
-        .expect("QUIC challenge should be written");
+        .with_context(|| "QUIC challenge should be written")?;
 
     let proof_line = transport
         .recv_text()
         .await
-        .expect("QUIC proof should be readable");
+        .with_context(|| "QUIC proof should be readable")?;
     let proof: serde_json::Value =
-        serde_json::from_str(proof_line.trim_end()).expect("QUIC proof should parse");
+        serde_json::from_str(proof_line.trim_end()).with_context(|| "QUIC proof should parse")?;
     let signature_b64 = proof["signature_b64"]
         .as_str()
-        .expect("QUIC signature should exist");
+        .ok_or_else(|| anyhow::anyhow!("QUIC signature should exist"))?;
     verify_auth_challenge(expected_public_key, &challenge_b64, signature_b64)
-        .expect("QUIC signature should verify");
+        .with_context(|| "QUIC signature should verify")?;
 
     transport
         .send_text("{\"status\":\"ok\"}")
         .await
-        .expect("QUIC status should be written");
+        .with_context(|| "QUIC status should be written")?;
 
-    transport
+    Ok(transport)
 }
 
 #[tokio::test]
@@ -895,11 +917,25 @@ async fn multipath_can_mix_websocket_and_naive_tcp() {
         let naive_stream = server_handshake(naive_stream, &expected_public_key).await;
         let mut naive_transport = NaiveTcpTransport::from_stream(naive_stream);
 
-        let (ws_stream, _) = ws_listener
-            .accept()
-            .await
-            .expect("websocket accept should succeed");
-        let mut ws_transport = websocket_server_handshake(ws_stream, &ws_public_key).await;
+        // Accept websocket connections in a loop: path 0 races naive
+        // against wss, and when naive wins the client drops its
+        // speculative wss dial — but that dial is already queued on
+        // this listener, so the first accept here is the abandoned
+        // dial and its handshake fails. Skip it and accept the next
+        // connection (path 1's winning dial) instead of failing the
+        // test on a race loser.
+        let mut ws_transport = loop {
+            let (ws_stream, _) = ws_listener
+                .accept()
+                .await
+                .expect("websocket accept should succeed");
+            match try_websocket_server_handshake(ws_stream, &ws_public_key).await {
+                Ok(transport) => break transport,
+                Err(err) => {
+                    eprintln!("multipath test: skipping abandoned websocket dial: {err:#}");
+                }
+            }
+        };
 
         let naive_frame = naive_transport
             .recv()
@@ -920,6 +956,15 @@ async fn multipath_can_mix_websocket_and_naive_tcp() {
     let mut cfg = test_client_config(naive_addr.to_string(), &keypair);
     cfg.client.server_websocket_address = format!("ws://{ws_addr}");
     cfg.client.preferred_protocols = vec!["naive_tcp".to_owned(), "wss".to_owned()];
+    // naive_tcp is an insecure debug transport: sanitize drops it
+    // unless the client opts in (allow_insecure_debug_transports).
+    // Without the opt-in the client never dials the naive listener,
+    // so the server task blocks forever on its naive accept, never
+    // accepts a websocket, and both wss attempts burn the full
+    // establish timeout — the "deadline has elapsed" failure this
+    // test showed on Linux, Windows, and macOS CI alike. The opt-in
+    // restores the test's intent (one naive path + one wss path).
+    cfg.client.allow_insecure_debug_transports = true;
 
     let mut paths = establish_transport_paths(&cfg, 2)
         .await
@@ -1175,13 +1220,42 @@ async fn mixed_websocket_quic_failover_continues_exchange() {
 
     let quic_public_key = expected_public_key.clone();
     let quic_task = tokio::spawn(async move {
-        let incoming = quic_accept_endpoint
-            .accept()
-            .await
-            .expect("QUIC accept should yield a connection");
-        let connection = incoming.await.expect("QUIC handshake should succeed");
-        let mut transport = quic_server_handshake(connection, &quic_public_key).await;
-        let frame = transport.recv().await.expect("QUIC frame should arrive");
+        // Accept QUIC connections in a loop: path 0 races wss
+        // against h3, and when wss wins the client drops its
+        // speculative h3 dial — but that dial may already have
+        // completed its handshake here, so the first accept can be
+        // the abandoned dial and its first recv fails ("closed by
+        // peer: 0"). Skip it and accept the next connection (path
+        // 1's winning dial) instead of failing the test on a race
+        // loser. Only a connection that delivers a frame is served.
+        let (mut transport, frame) = loop {
+            let incoming = quic_accept_endpoint
+                .accept()
+                .await
+                .expect("QUIC accept should yield a connection");
+            let connection = match incoming.await {
+                Ok(connection) => connection,
+                Err(err) => {
+                    eprintln!("failover test: skipping failed QUIC handshake: {err}");
+                    continue;
+                }
+            };
+            let candidate = match try_quic_server_handshake(connection, &quic_public_key).await {
+                Ok(transport) => transport,
+                Err(err) => {
+                    eprintln!("failover test: skipping abandoned QUIC dial: {err:#}");
+                    continue;
+                }
+            };
+            let mut candidate = candidate;
+            match candidate.recv().await {
+                Ok(frame) => break (candidate, frame),
+                Err(err) => {
+                    eprintln!("failover test: skipping abandoned QUIC dial (no frame): {err:#}");
+                    continue;
+                }
+            }
+        };
         transport.send(frame).await.expect("QUIC echo should send");
         let _ = quic_done_rx.await;
     });
