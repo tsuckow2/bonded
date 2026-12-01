@@ -14,8 +14,8 @@ use bonded_core::config::SocketNetworkBindFn;
 use bonded_core::config::SocketProtectFn;
 use bonded_core::session::SessionFrame;
 use bonded_core::session::{
-    decode_observed_address, SessionHeader, SessionState, FLAG_MULTIPATH_RECV, FLAG_PATH_RETIRE,
-    FLAG_PING, FLAG_PONG, FLAG_REDUNDANT, FLAG_SESSION_EPOCH,
+    decode_observed_network, SessionHeader, SessionState, FLAG_MULTIPATH_RECV, FLAG_NETWORK_NAME,
+    FLAG_PATH_RETIRE, FLAG_PING, FLAG_PONG, FLAG_REDUNDANT, FLAG_SESSION_EPOCH,
 };
 use bytes::Bytes;
 use std::collections::VecDeque;
@@ -701,11 +701,36 @@ struct AndroidPathStat {
     /// the path's public egress address. `None` until a stamped pong
     /// arrives — servers older than the pong stamp never send one.
     server_seen_address: Option<String>,
+    /// Network name the server resolved for this path's public
+    /// egress address (4.107): the ASN org name, e.g. `"GOOGLE -
+    /// Google LLC"`. `None` until a stamped extended pong arrives,
+    /// or when the server holds no ASN name for the address.
+    /// Peer-relay legs are NOT seeded from the introduction
+    /// (4.113): the introduction's provider name is not a
+    /// per-leg value (and is the acceptor's own name on a mutual
+    /// leg), so a peer leg's name comes only from a pong on
+    /// that leg; until then it is `None` and the UI falls back
+    /// to the public IP.
+    network_asn_org: Option<String>,
+    /// PTR hostname the server resolved for this path's public
+    /// egress address (4.107), same source and same absent rule as
+    /// `network_asn_org`. Shown as the secondary detail when it
+    /// differs from the ASN org.
+    network_ptr_hostname: Option<String>,
     /// Provider device key for peer-relay transports; `None` for
     /// direct transports. The peer-connections list groups legs by
     /// this id (several legs share one peer id when the provider has
     /// several paths).
     peer_id: Option<String>,
+    /// Stable per-leg identity for a peer relay (4.114), from
+    /// `ClientTransport::peer_leg_id`; `None` for direct transports.
+    /// Internal to Rust only — NOT included in the Dart snapshot
+    /// JSON. `publish_path_stats` matches the NAME prior (network
+    /// names + server_seen_address) by this id, so a renewed leg
+    /// (new id) starts nameless instead of inheriting the other
+    /// leg's PONG-derived name from the vec position it happens
+    /// to land on.
+    leg_id: Option<u64>,
 }
 
 static ANDROID_SESSION: OnceLock<Mutex<Option<AndroidSessionHandle>>> = OnceLock::new();
@@ -858,6 +883,16 @@ fn snapshot_json(snapshot: &AndroidSessionSnapshot) -> String {
                 .as_ref()
                 .map(|addr| format!("\"{}\"", escape_json(addr)))
                 .unwrap_or_else(|| "null".to_owned());
+            let network_asn_org = stat
+                .network_asn_org
+                .as_ref()
+                .map(|name| format!("\"{}\"", escape_json(name)))
+                .unwrap_or_else(|| "null".to_owned());
+            let network_ptr = stat
+                .network_ptr_hostname
+                .as_ref()
+                .map(|name| format!("\"{}\"", escape_json(name)))
+                .unwrap_or_else(|| "null".to_owned());
             let peer_id = stat
                 .peer_id
                 .as_ref()
@@ -888,7 +923,7 @@ fn snapshot_json(snapshot: &AndroidSessionSnapshot) -> String {
                 .map(|packets| packets.to_string())
                 .unwrap_or_else(|| "null".to_owned());
             format!(
-                "{{\"pathIndex\":{},\"kind\":\"{}\",\"active\":{},\"paused\":{},\"outboundBytes\":{},\"inboundBytes\":{},\"wireTxBytes\":{},\"wireRxBytes\":{},\"quicPingFrames\":{},\"quicLostPackets\":{},\"quicLostBytes\":{},\"quicSentPackets\":{},\"lastRttMs\":{},\"serverSeenAddress\":{},\"peerId\":{}}}",
+                "{{\"pathIndex\":{},\"kind\":\"{}\",\"active\":{},\"paused\":{},\"outboundBytes\":{},\"inboundBytes\":{},\"wireTxBytes\":{},\"wireRxBytes\":{},\"quicPingFrames\":{},\"quicLostPackets\":{},\"quicLostBytes\":{},\"quicSentPackets\":{},\"lastRttMs\":{},\"serverSeenAddress\":{},\"networkAsnOrg\":{},\"networkPtr\":{},\"peerId\":{}}}",
                 path_index,
                 escape_json(&stat.kind),
                 stat.active,
@@ -903,6 +938,8 @@ fn snapshot_json(snapshot: &AndroidSessionSnapshot) -> String {
                 quic_sent_packets,
                 stat.last_rtt_ms,
                 server_seen,
+                network_asn_org,
+                network_ptr,
                 peer_id,
             )
         })
@@ -993,6 +1030,18 @@ fn client_transport_kind(transport: &ClientTransport) -> &'static str {
     }
 }
 
+/// Whether an existing peer-relay leg is superseded by a newly arrived
+/// leg for the same peer (4.110): same peer, and the existing leg's
+/// introduction expires strictly before the new leg's. The provider's
+/// RelayPathClaims lets a newer introduction take over a path, so the
+/// consumer must replace the old leg, not add alongside it. Same-expiry
+/// legs (the forward + reversed pair from one mutual introduction,
+/// which share expires_at server-side) are NOT superseded — the
+/// complementary direction is kept.
+fn peer_relay_superseded(old_peer: &str, old_expires: u64, new_peer: &str, new_expires: u64) -> bool {
+    old_peer == new_peer && old_expires < new_expires
+}
+
 /// Diff a path-set change against the worker's desired-path map
 /// (`path_index -> bind address`). Returns `(removed, added)`:
 /// indexes whose address vanished, and `(index, address)` pairs for
@@ -1053,6 +1102,16 @@ enum PathControl {
     /// session there is no supervisor, so emptying the transport set
     /// errors the session and the platform layer restarts it.
     Reset { path_index: usize },
+    /// A fresh pre-resolved server address (4.116): the DNS record
+    /// moved under a dead tunnel and the platform layer re-resolved
+    /// it outside the tunnel. The worker swaps its own config copy
+    /// and forwards the address to the path supervisor (which holds
+    /// a second config clone) so the next re-dial targets the new
+    /// IP. An address identical to the live one, or one that does
+    /// not parse as an "ip:port" socket address, is ignored — a bad
+    /// value here would break every dial, and the platform layer
+    /// already dedupes; the worker check is defense in depth.
+    RefreshServerAddress { address: String },
     /// A network path-set change (an interface appeared or
     /// vanished): surgically add/remove direct paths WITHOUT
     /// restarting the session, so surviving transports (e.g. the
@@ -1098,6 +1157,25 @@ fn send_path_control(control: PathControl) -> bool {
         .as_ref()
         .map(|handle| handle.path_control_tx.send(control).is_ok())
         .unwrap_or(false)
+}
+
+/// Validate a refreshed server address (4.116) against the live
+/// session's current one. Returns the address to apply when it is a
+/// well-formed "ip:port" socket address (IPv4 or bracketed IPv6)
+/// that differs from the current dial target; `None` when it is
+/// malformed (a bad value would break every dial — the session keeps
+/// the frozen address instead) or identical to the current one (no
+/// churn: the supervisor's backoff state is evidence about the live
+/// target, not about a target that never changed). Pure, so the
+/// platform layer's equality rule and the worker's defense-in-depth
+/// check share one definition and one test.
+fn validate_refresh_address(address: &str, current: &str) -> Option<String> {
+    let trimmed = address.trim();
+    if trimmed.is_empty() || trimmed == current.trim() {
+        return None;
+    }
+    trimmed.parse::<std::net::SocketAddr>().ok()?;
+    Some(trimmed.to_owned())
 }
 
 /// Demote paused paths to the end of an already mode-ordered
@@ -1464,7 +1542,68 @@ fn reevaluate_auto_paused(
             removed: Vec::new(),
             parked,
             unparked,
+            server_resolved_address: None,
         });
+    }
+}
+
+/// Pick the network-name pair for a republished path (4.109):
+/// the prior pair and the introduction claim are each a pair
+/// resolved for one IP, so they are taken as a unit — never mix
+/// the prior's ASN with the claim's PTR (or vice versa), which
+/// would show two names for different addresses on one row.
+fn pick_network_names(
+    prior_asn_org: Option<String>,
+    prior_ptr: Option<String>,
+    claim_asn_org: Option<String>,
+    claim_ptr: Option<String>,
+) -> (Option<String>, Option<String>) {
+    if prior_asn_org.is_some() || prior_ptr.is_some() {
+        (prior_asn_org, prior_ptr)
+    } else {
+        (claim_asn_org, claim_ptr)
+    }
+}
+
+/// Whether a named pong's observed IP differs from the IP the
+/// stored network names were resolved for (4.109): the stored
+/// names belong to the stored observed address, so when the
+/// pong's observed IP differs, the stored pair is stale and must
+/// be cleared before the pong's names are applied. No stored
+/// address (first pong) or an unparseable one counts as changed.
+/// A plain pong (no names) never reaches this — it leaves the
+/// stored pong-derived names alone (there is no introduction
+/// seed since 4.113).
+fn observed_ip_changed(
+    stored_seen_address: Option<&str>,
+    observed_ip: std::net::IpAddr,
+) -> bool {
+    stored_seen_address
+        .and_then(|s| s.parse::<std::net::SocketAddr>().ok())
+        .map(|old| old.ip() != observed_ip)
+        .unwrap_or(true)
+}
+
+/// Select the prior stat a leg's network names (and
+/// `server_seen_address`) are carried from (4.114). Peer legs are
+/// matched by their stable `leg_id` — never by vec position, which
+/// is what handed a renewed Wi-Fi leg the old cellular leg's
+/// T-Mobile name on the v371 bench run. Direct legs are matched by
+/// path index (stable). The `(None, None)` fallback is only for a
+/// stat shape that carries neither, which no current transport
+/// produces.
+fn name_prior<'a>(
+    previous: &'a [AndroidPathStat],
+    path_index: Option<usize>,
+    leg_id: Option<u64>,
+    index: usize,
+) -> Option<&'a AndroidPathStat> {
+    match (path_index, leg_id) {
+        (_, Some(leg_id)) => previous.iter().find(|stat| stat.leg_id == Some(leg_id)),
+        (Some(path_index), None) => previous
+            .iter()
+            .find(|stat| stat.path_index == Some(path_index)),
+        (None, None) => previous.get(index),
     }
 }
 
@@ -1488,13 +1627,70 @@ fn publish_path_stats(
             .enumerate()
             .map(|(index, transport)| {
                 let path_index = path_index_of.get(index).copied().flatten();
+                let leg_id = transport.peer_leg_id();
+                // Counters keep the existing matching (direct legs
+                // by path index, peer relays by vec position): a
+                // re-dialed path keeps its totals.
                 let prior = match path_index {
                     Some(path_index) => previous
                         .iter()
                         .find(|stat| stat.path_index == Some(path_index)),
                     None => previous.get(index),
                 };
+                // Network names (4.114): the NAME prior is matched
+                // by leg identity, NOT by vec position. A peer leg
+                // matched by vec position inherits the prior stat
+                // of whatever leg previously held that position —
+                // on a renewal the new Wi-Fi leg can land on the
+                // old cellular leg's position and inherit its
+                // PONG-derived T-Mobile name (and its
+                // server_seen_address), and the name then sticks:
+                // the Wi-Fi leg's PONGs carry no name, and the
+                // PONG handler's 4.109 clear only fires on a NAMED
+                // pong, so a nameless pong leaves the inherited
+                // name alone. Matching by leg_id, a renewed leg
+                // (new id) has no prior and starts nameless, and
+                // the same leg republished keeps its PONG-derived
+                // name. Direct legs have no leg_id and keep the
+                // path-index match (stable). The server_seen_address
+                // travels with the name — it is the address the
+                // name was resolved for.
+                let name_prior = name_prior(&previous, path_index, leg_id, index);
                 let wire = transport.wire_stats();
+                // Network names (4.107): a pong-derived name
+                // survives republishes — the pong is the live
+                // per-leg value. A peer leg has NO introduction
+                // seed (4.113): the introduction carries ONE
+                // provider name for both legs, resolved from the
+                // provider's last-seen IP, and on a mutual
+                // (reversed) leg that name is the acceptor's OWN
+                // name (roles swap, 4.93) — so the seed is not a
+                // per-leg value and must never be displayed (it
+                // put T-Mobile, the acceptor's own cellular, on
+                // both of the 7a's peer legs, and the provider's
+                // cellular carrier on a Wi-Fi peer leg whose
+                // PONGs carry no name to correct it). A leg with
+                // no pong-derived name yet shows none; the UI
+                // falls back to the public IP. Direct paths
+                // carry only pong-derived names.
+                let prior_network_asn_org =
+                    name_prior.and_then(|stat| stat.network_asn_org.clone());
+                let prior_network_ptr =
+                    name_prior.and_then(|stat| stat.network_ptr_hostname.clone());
+                // Network names (4.109): the pair is taken as a
+                // unit — a prior pair (both fields from the same
+                // pong) is never filled out with the other half
+                // from the introduction, which was resolved for
+                // the mint IP and may describe a different
+                // address than the live leg. The claim is always
+                // None now (4.113: no introduction seed).
+                let (network_asn_org, network_ptr_hostname) =
+                    pick_network_names(
+                        prior_network_asn_org,
+                        prior_network_ptr,
+                        None,
+                        None,
+                    );
                 AndroidPathStat {
                     path_index,
                     kind: client_transport_kind(transport).to_owned(),
@@ -1516,14 +1712,17 @@ fn publish_path_stats(
                     quic_lost_bytes: wire.and_then(|stats| stats.quic_lost_bytes),
                     quic_sent_packets: wire.and_then(|stats| stats.quic_sent_packets),
                     last_rtt_ms: prior.map(|stat| stat.last_rtt_ms).unwrap_or(0),
-                    server_seen_address: prior
+                    server_seen_address: name_prior
                         .and_then(|stat| stat.server_seen_address.clone()),
+                    network_asn_org,
+                    network_ptr_hostname,
                     peer_id: match transport {
                         ClientTransport::PeerRelay { peer_id, .. } => {
                             Some(peer_id.clone())
                         }
                         _ => None,
                     },
+                    leg_id,
                 }
             })
             .collect();
@@ -2244,6 +2443,16 @@ fn start_android_session(
                 None
             };
             let mut active_index = 0_usize;
+            // Adaptive traffic mode (4.100): one AdaptiveFlow per
+            // flow, keyed by the direction-independent flow key (so
+            // a reply matches the entry its outbound packets
+            // created), in the table the pin point below consults
+            // for every packet. The epoch is the session's
+            // monotonic clock for decide's now_ms; the table itself
+            // is created per session, so a flow never carries
+            // adaptive state across a restart.
+            let mut adaptive_flows = bonded_core::adaptive::AdaptiveFlowTable::new();
+            let adaptive_epoch = Instant::now();
             let mut session = SessionState::new(session_id);
             let mut ping_sequence = 0u64;
             let mut last_ping_sent_ms: Option<u64> = None;
@@ -2442,6 +2651,56 @@ fn start_android_session(
                                     );
                                 }
                             }
+                            Some(PathControl::RefreshServerAddress { address }) => {
+                                // DNS refresh (4.116): the platform
+                                // layer re-resolved the server
+                                // hostname outside the dead tunnel.
+                                // Swap this worker's dial target and
+                                // forward the address to the path
+                                // supervisor, which holds a second
+                                // config clone and makes every
+                                // missing path due at once — the next
+                                // re-dial targets the new IP. A
+                                // malformed or unchanged address is
+                                // ignored (see
+                                // validate_refresh_address). With no
+                                // supervisor (single-path session)
+                                // there is nothing to forward to: the
+                                // worker config still updates, and
+                                // the platform layer has already
+                                // persisted the fresh address, so the
+                                // next session (re)start dials it.
+                                match validate_refresh_address(
+                                    &address,
+                                    &config.client.server_resolved_address,
+                                ) {
+                                    Some(fresh) => {
+                                        alog_info!(
+                                            "Worker: server address refreshed {} -> {}",
+                                            config.client.server_resolved_address,
+                                            fresh
+                                        );
+                                        config.client.server_resolved_address =
+                                            fresh.clone();
+                                        let _ = supervisor_paths_tx.send(
+                                            PathsUpdate {
+                                                added: Vec::new(),
+                                                removed: Vec::new(),
+                                                parked: Vec::new(),
+                                                unparked: Vec::new(),
+                                                server_resolved_address: Some(fresh),
+                                            },
+                                        );
+                                    }
+                                    None => {
+                                        alog_info!(
+                                            "Worker: ignoring refresh to {:?} (malformed or unchanged; current {})",
+                                            address,
+                                            config.client.server_resolved_address
+                                        );
+                                    }
+                                }
+                            }
                             Some(PathControl::PathsChanged {
                                 bind_addresses,
                                 cellular_bind_addresses: new_cellular,
@@ -2567,6 +2826,7 @@ fn start_android_session(
                                             removed: removed.clone(),
                                             parked: Vec::new(),
                                             unparked: Vec::new(),
+                                            server_resolved_address: None,
                                         });
                                     } else if !added_indexes.is_empty() {
                                         // The session started
@@ -2623,6 +2883,7 @@ fn start_android_session(
                                                         removed: removed.clone(),
                                                         parked: Vec::new(),
                                                         unparked: Vec::new(),
+                                                        server_resolved_address: None,
                                                     },
                                                 );
                                             }
@@ -2712,6 +2973,62 @@ fn start_android_session(
                     peer_transport = peer_transport_rx.recv() => {
                         if let Some(transport) = peer_transport {
                             let kind = client_transport_kind(&transport);
+                            // 4.110: a newer leg for the same peer
+                            // supersedes older legs on the same
+                            // provider path — the provider's
+                            // RelayPathClaims lets a newer
+                            // introduction take over a path, so the
+                            // consumer must REPLACE the old leg, not
+                            // add alongside it. Retire any existing
+                            // peer-relay transport for this peer whose
+                            // introduction expires strictly before the
+                            // new leg's. Same-expiry legs (the
+                            // forward + reversed pair from one mutual
+                            // introduction, which share expires_at
+                            // server-side) are kept. The active
+                            // transport is never retired here, same
+                            // rule as the expiry retire check — it is
+                            // picked up once it stops being active.
+                            if let Some((new_peer, new_expires)) =
+                                transport.peer_relay_key().map(|(p, e)| (p.to_owned(), e))
+                            {
+                                let mut idx = transports.len();
+                                let mut retired = 0usize;
+                                while idx > 0 {
+                                    idx -= 1;
+                                    if idx == active_index {
+                                        continue;
+                                    }
+                                    if let Some((old_peer, old_expires)) =
+                                        transports[idx].peer_relay_key()
+                                    {
+                                        if peer_relay_superseded(
+                                            old_peer,
+                                            old_expires,
+                                            &new_peer,
+                                            new_expires,
+                                        ) {
+                                            let mut old = transports.remove(idx);
+                                            if idx < active_index {
+                                                active_index -= 1;
+                                            }
+                                            let _ = tokio::time::timeout(
+                                                ANDROID_TRANSPORT_CLOSE_TIMEOUT,
+                                                old.close(),
+                                            )
+                                            .await;
+                                            retired += 1;
+                                        }
+                                    }
+                                }
+                                if retired > 0 {
+                                    alog_info!(
+                                        "Worker: retired {} superseded peer-relay transport(s) for peer={}",
+                                        retired,
+                                        new_peer
+                                    );
+                                }
+                            }
                             transports.push(transport);
                             sync_transport_snapshot(&worker_snapshot, &transports, active_index);
                             publish_path_stats(
@@ -2869,7 +3186,37 @@ fn start_android_session(
                                 // 1 s poll tick — so best-transport and
                                 // lowest-latency have something to rank
                                 // on. The default mode ignores them.
+                                //
+                                // Adaptive (4.100): when the resolved
+                                // mode is adaptive, the pin comes from
+                                // the per-flow table instead of the
+                                // engine's stateless order — one call
+                                // covers both, so this pin point and
+                                // the Linux client loop cannot drift.
+                                // The table feeds the flow's cumulative
+                                // bytes (this packet's length joins
+                                // them), the live signals above, and
+                                // the session clock, and applies the
+                                // decision: stay keeps the current leg
+                                // first, a move re-pins, a bulk
+                                // promotion orders the spread legs
+                                // first, and a handover duplicates
+                                // (then `duplicate` is true and the
+                                // fan-out below runs, with the
+                                // redundant flag so the server fans
+                                // the return traffic out the same
+                                // way). A flow pinned by a rule to
+                                // another mode never reaches the
+                                // table — the engine's order stands.
                                 let engine = traffic_mode_engine_snapshot();
+                                let pin = adaptive_flows.pin_for_packet(
+                                    &engine,
+                                    &packet,
+                                    transports.len(),
+                                    active_index,
+                                    &path_signals(&worker_snapshot, transports.len()),
+                                    adaptive_epoch.elapsed().as_millis() as u64,
+                                );
                                 // Redundant (4.54): a flow in this mode
                                 // is NOT pinned — its packet is fanned
                                 // out to every live transport, and the
@@ -2877,18 +3224,13 @@ fn start_android_session(
                                 // server fans the return traffic out
                                 // the same way (the server has no rule
                                 // table; the flag is the signaling).
+                                // An adaptive handover duplicates the
+                                // same way, on its two legs.
                                 // Non-redundant flows keep the
                                 // try-list discipline below.
-                                let mode = engine.mode_for_packet(&packet);
-                                let redundant = mode
-                                    == bonded_core::traffic_mode::TrafficMode::Redundant;
+                                let redundant = pin.duplicate;
                                 let frame_flags = if redundant { FLAG_REDUNDANT } else { 0 };
-                                let ordered = engine.order_for_packet(
-                                    &packet,
-                                    transports.len(),
-                                    active_index,
-                                    &path_signals(&worker_snapshot, transports.len()),
-                                );
+                                let ordered = pin.candidates;
                                 let frame = session
                                     .create_outbound_frame(Bytes::from(packet), frame_flags);
                                 // Paused paths go last in the try-list:
@@ -3190,9 +3532,25 @@ fn start_android_session(
                                         // they see for this path's
                                         // connection: record it as the
                                         // path's public egress address.
-                                        if let Some(observed) =
-                                            decode_observed_address(&frame.payload)
-                                        {
+                                        // The extended format (4.107)
+                                        // also carries the network name
+                                        // for that address (ASN org +
+                                        // PTR hostname); the extended
+                                        // decoder accepts plain
+                                        // address-only payloads too, so
+                                        // old servers behave exactly as
+                                        // before. A name the pong
+                                        // carries overwrites the stored
+                                        // one on a peer leg (the pong
+                                        // is the live per-leg value —
+                                        // there is no introduction seed
+                                        // since 4.113); a pong that
+                                        // carries no name leaves the
+                                        // stored one alone.
+                                        let (observed, asn_org, ptr_hostname) =
+                                            decode_observed_network(&frame.payload);
+                                        if let Some(observed) = observed {
+                                            let observed_ip = observed.ip();
                                             let observed = observed.to_string();
                                             update_snapshot(
                                                 &worker_snapshot,
@@ -3201,11 +3559,62 @@ fn start_android_session(
                                                         .path_stats
                                                         .get_mut(index)
                                                     {
+                                                        // Network names (4.109): the ASN
+                                                        // org and PTR hostname on a row
+                                                        // must describe the SAME IP. A
+                                                        // named pong (carrying an ASN
+                                                        // and/or a PTR) is the live pair
+                                                        // for its observed address: when
+                                                        // the observed IP changed since
+                                                        // the names were set, the old
+                                                        // names belong to the old IP, so
+                                                        // clear both before applying the
+                                                        // pong's names. Without the
+                                                        // clear, a pong carrying only an
+                                                        // ASN (PTR cache miss on the new
+                                                        // IP) leaves a stale PTR from the
+                                                        // old IP next to the new ASN —
+                                                        // the mismatch Tom saw. A pong
+                                                        // carrying no name at all (plain
+                                                        // pong, old server) leaves the
+                                                        // stored names alone (there is
+                                                        // no introduction seed since
+                                                        // 4.113).
+                                                        if asn_org.is_some()
+                                                            || ptr_hostname.is_some()
+                                                        {
+                                                            if observed_ip_changed(
+                                                                stat.server_seen_address
+                                                                    .as_deref(),
+                                                                observed_ip,
+                                                            ) {
+                                                                stat.network_asn_org = None;
+                                                                stat.network_ptr_hostname =
+                                                                    None;
+                                                            }
+                                                        }
                                                         if stat.server_seen_address.as_deref()
                                                             != Some(observed.as_str())
                                                         {
                                                             stat.server_seen_address =
                                                                 Some(observed);
+                                                        }
+                                                        if let Some(asn_org) = &asn_org {
+                                                            if stat.network_asn_org.as_deref()
+                                                                != Some(asn_org.as_str())
+                                                            {
+                                                                stat.network_asn_org =
+                                                                    Some(asn_org.clone());
+                                                            }
+                                                        }
+                                                        if let Some(ptr_hostname) = &ptr_hostname
+                                                        {
+                                                            if stat.network_ptr_hostname.as_deref()
+                                                                != Some(ptr_hostname.as_str())
+                                                            {
+                                                                stat.network_ptr_hostname =
+                                                                    Some(ptr_hostname.clone());
+                                                            }
                                                         }
                                                     }
                                                 },
@@ -3250,6 +3659,22 @@ fn start_android_session(
                                         // Inbound user traffic resets the idle clock.
                                         last_traffic = Instant::now();
                                         let payload = frame.payload.to_vec();
+                                        // Adaptive (4.101): count the
+                                        // return-path packet toward
+                                        // its flow's cumulative
+                                        // bytes, so a download's
+                                        // inbound stream drives its
+                                        // bulk classification (its
+                                        // outbound ACKs alone never
+                                        // would). Counted once,
+                                        // whichever delivery route
+                                        // below takes it; only a
+                                        // flow the table already
+                                        // tracks is counted.
+                                        adaptive_flows.note_inbound(
+                                            &payload,
+                                            adaptive_epoch.elapsed().as_millis() as u64,
+                                        );
                                         let payload_len = payload.len() as u64;
                                         let delivered_to_tun = {
                                             #[cfg(unix)]
@@ -3493,7 +3918,15 @@ fn start_android_session(
                             header: bonded_core::session::SessionHeader {
                                 connection_id: 0,
                                 sequence: ping_sequence,
-                                flags: FLAG_PING | FLAG_MULTIPATH_RECV,
+                                // FLAG_NETWORK_NAME (4.107): ask the
+                                // server for the extended PONG
+                                // carrying this path's network name
+                                // (ASN org + PTR) alongside the
+                                // observed address. Old servers ignore
+                                // the unknown bit and answer plain.
+                                flags: FLAG_PING
+                                    | FLAG_MULTIPATH_RECV
+                                    | FLAG_NETWORK_NAME,
                             },
                             payload: Bytes::new(),
                         };
@@ -4312,6 +4745,29 @@ pub extern "system" fn Java_com_bonded_bonded_1app_BondedVpnService_nativeResetP
     }) as jni::sys::jboolean
 }
 
+/// Server-address refresh (4.116): the platform layer re-resolved
+/// the server hostname outside the dead tunnel and hands the live
+/// worker the fresh "ip:port" dial target. Feeds
+/// `PathControl::RefreshServerAddress` to the running worker, which
+/// validates it (malformed or unchanged values are ignored),
+/// swaps its own config copy, and forwards it to the path
+/// supervisor for an immediate re-dial. Returns false when no
+/// session is running — the caller has already persisted the fresh
+/// address, so the next session (re)start picks it up anyway.
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bonded_bonded_1app_BondedVpnService_nativeRefreshServerAddress(
+    mut env: jni::JNIEnv,
+    _obj: jni::objects::JObject,
+    resolved_server_address: jni::objects::JString,
+) -> jni::sys::jboolean {
+    let address: String = match env.get_string(&resolved_server_address) {
+        Ok(value) => value.into(),
+        Err(_) => return false as jni::sys::jboolean,
+    };
+    send_path_control(PathControl::RefreshServerAddress { address }) as jni::sys::jboolean
+}
+
 /// Network path-set update (an interface appeared or vanished):
 /// hands the live worker the current bind-address list so it can
 /// add/remove paths surgically instead of restarting the session.
@@ -4500,6 +4956,74 @@ mod tests {
     use super::diff_path_addresses;
     use super::prefer_wireguard_first;
     use super::redundant_fan_out_targets;
+    use super::peer_relay_superseded;
+    use super::validate_refresh_address;
+
+    #[test]
+    fn refresh_address_accepts_a_different_well_formed_socket_address() {
+        assert_eq!(
+            validate_refresh_address("75.164.64.252:443", "75.164.73.150:443"),
+            Some("75.164.64.252:443".to_owned())
+        );
+        // Bracketed IPv6 with a port is a valid dial target too.
+        assert_eq!(
+            validate_refresh_address("[2001:db8::1]:443", "75.164.73.150:443"),
+            Some("[2001:db8::1]:443".to_owned())
+        );
+        // Surrounding whitespace is trimmed, not rejected: the
+        // platform layer passes the string through as built.
+        assert_eq!(
+            validate_refresh_address("  75.164.64.252:443  ", "75.164.73.150:443"),
+            Some("75.164.64.252:443".to_owned())
+        );
+    }
+
+    #[test]
+    fn refresh_address_rejects_malformed_values() {
+        let current = "75.164.73.150:443";
+        // A hostname is not a dial target: the whole point of the
+        // refresh is a pre-resolved IP, and handing the worker a
+        // hostname would re-introduce the TUN DNS deadlock.
+        assert_eq!(validate_refresh_address("charter.codingwell.net:443", current), None);
+        // No port, no address, empty, and a bare IP without a port
+        // all fail the SocketAddr parse.
+        assert_eq!(validate_refresh_address("75.164.64.252", current), None);
+        assert_eq!(validate_refresh_address(":443", current), None);
+        assert_eq!(validate_refresh_address("", current), None);
+        assert_eq!(validate_refresh_address("   ", current), None);
+        // An out-of-range port and a non-numeric port fail too.
+        assert_eq!(validate_refresh_address("75.164.64.252:99999", current), None);
+        assert_eq!(validate_refresh_address("75.164.64.252:443x", current), None);
+    }
+
+    #[test]
+    fn refresh_address_is_a_no_op_when_unchanged() {
+        // Same address, with or without whitespace, changes
+        // nothing: no churn in the supervisor's backoff state.
+        assert_eq!(
+            validate_refresh_address("75.164.73.150:443", "75.164.73.150:443"),
+            None
+        );
+        assert_eq!(
+            validate_refresh_address("  75.164.73.150:443 ", "75.164.73.150:443"),
+            None
+        );
+    }
+
+    #[test]
+    fn peer_relay_superseded_replaces_older_leg_same_peer_only() {
+        // A newer introduction for the same peer supersedes the
+        // older leg (the provider's claim let the newer generation
+        // take over the path): the consumer replaces, not adds.
+        assert!(peer_relay_superseded("peer-a", 1_000, "peer-a", 1_300));
+        // Same expiry = the forward + reversed pair from one mutual
+        // introduction: complementary, NOT superseded.
+        assert!(!peer_relay_superseded("peer-a", 1_000, "peer-a", 1_000));
+        // A new leg never supersedes a newer old leg.
+        assert!(!peer_relay_superseded("peer-a", 1_300, "peer-a", 1_000));
+        // A different peer's leg is never superseded.
+        assert!(!peer_relay_superseded("peer-a", 1_000, "peer-b", 1_300));
+    }
 
     #[test]
     fn snapshot_json_carries_wakeup_counters() {
@@ -4559,7 +5083,10 @@ mod tests {
                     quic_sent_packets: Some(100),
                     last_rtt_ms: 12,
                     server_seen_address: None,
+                    network_asn_org: None,
+                    network_ptr_hostname: None,
                     peer_id: None,
+                    leg_id: None,
                 },
                 AndroidPathStat {
                     path_index: Some(1),
@@ -4576,7 +5103,10 @@ mod tests {
                     quic_sent_packets: None,
                     last_rtt_ms: 0,
                     server_seen_address: None,
+                    network_asn_org: None,
+                    network_ptr_hostname: None,
                     peer_id: None,
+                    leg_id: None,
                 },
             ],
             interception: None,
@@ -4629,12 +5159,262 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_json_carries_network_names_and_null_when_unknown() {
+        use super::AndroidPathStat;
+        use super::AndroidSessionSnapshot;
+        use super::PeerShareRelayStats;
+        use super::SessionWakeupStats;
+        use std::sync::Arc;
+
+        // 4.107: a path with a pong-derived network name serializes
+        // both name fields; a path with no name yet serializes
+        // explicit nulls, never an invented name.
+        let snapshot = AndroidSessionSnapshot {
+            state: "connected".to_owned(),
+            server_address: "example.test:443".to_owned(),
+            active_transport: "QUIC".to_owned(),
+            transport_count: 2,
+            peer_relay_count: 0,
+            accepted_peer_relay_count: 0,
+            outbound_packets: 10,
+            inbound_packets: 9,
+            outbound_bytes: 100,
+            inbound_bytes: 90,
+            relay_stats: Arc::new(PeerShareRelayStats::default()),
+            wakeup_stats: Arc::new(SessionWakeupStats::default()),
+            connected_at_ms: 1_700_000_000_000,
+            last_error: None,
+            peer_share_error: None,
+            path_stats: vec![
+                AndroidPathStat {
+                    path_index: Some(0),
+                    kind: "QUIC".to_owned(),
+                    active: true,
+                    paused: false,
+                    outbound_bytes: 100,
+                    inbound_bytes: 90,
+                    wire_tx_bytes: None,
+                    wire_rx_bytes: None,
+                    quic_ping_frames: None,
+                    quic_lost_packets: None,
+                    quic_lost_bytes: None,
+                    quic_sent_packets: None,
+                    last_rtt_ms: 12,
+                    server_seen_address: Some("75.164.76.151:54321".to_owned()),
+                    network_asn_org: Some("GOOGLE - Google LLC".to_owned()),
+                    network_ptr_hostname: Some("c-75-164-76-151.hsd1.example.net".to_owned()),
+                    peer_id: None,
+                    leg_id: None,
+                },
+                AndroidPathStat {
+                    path_index: Some(1),
+                    kind: "WebSocketTls".to_owned(),
+                    active: false,
+                    paused: false,
+                    outbound_bytes: 0,
+                    inbound_bytes: 0,
+                    wire_tx_bytes: None,
+                    wire_rx_bytes: None,
+                    quic_ping_frames: None,
+                    quic_lost_packets: None,
+                    quic_lost_bytes: None,
+                    quic_sent_packets: None,
+                    last_rtt_ms: 0,
+                    server_seen_address: None,
+                    network_asn_org: None,
+                    network_ptr_hostname: None,
+                    peer_id: None,
+                    leg_id: None,
+                },
+            ],
+            interception: None,
+        };
+        let json = super::snapshot_json(&snapshot);
+        assert!(
+            json.contains("\"networkAsnOrg\":\"GOOGLE - Google LLC\""),
+            "path should carry its ASN org name: {json}"
+        );
+        assert!(
+            json.contains("\"networkPtr\":\"c-75-164-76-151.hsd1.example.net\""),
+            "path should carry its PTR hostname: {json}"
+        );
+        assert!(
+            json.contains("\"networkAsnOrg\":null"),
+            "unnamed path should carry an explicit null ASN org: {json}"
+        );
+        assert!(
+            json.contains("\"networkPtr\":null"),
+            "unnamed path should carry an explicit null PTR: {json}"
+        );
+        assert!(
+            json.contains("\"serverSeenAddress\":\"75.164.76.151:54321\""),
+            "path should still carry its server-seen address: {json}"
+        );
+    }
+
+    #[test]
+    fn peer_leg_with_no_pong_shows_no_name() {
+        // 4.113: publish_path_stats always passes None as the
+        // claim for a peer leg (the introduction seed is gone —
+        // it is not a per-leg value, and on a mutual leg it is
+        // the acceptor's own name). So a peer leg with no
+        // PONG-derived prior name displays NO name — it must
+        // never show the introduction's provider name. The UI
+        // falls back to the public IP until the leg's first
+        // named PONG arrives.
+        use super::pick_network_names;
+        let (asn, ptr) = pick_network_names(None, None, None, None);
+        assert_eq!(asn, None, "no prior and no seed must show no ASN org");
+        assert_eq!(ptr, None, "no prior and no seed must show no PTR");
+    }
+
+    #[test]
+    fn renewed_peer_leg_does_not_inherit_the_other_legs_name() {
+        // 4.114 (the v371 bench finding): the 6a's peer legs via
+        // the OnePlus BOTH read "T-Mobile USA, Inc." while the
+        // server log shows the 6a relayed via the OnePlus from
+        // BOTH 192.168.1.1 (Wi-Fi) and 172.56.203.23 (cellular) —
+        // so one leg is a Wi-Fi leg showing the cellular leg's
+        // name. The mechanism: publish_path_stats matched the
+        // name prior by vec position, so a renewed Wi-Fi leg
+        // landing on the old cellular leg's position inherited
+        // its PONG-derived T-Mobile name, and the Wi-Fi leg's
+        // nameless PONGs never cleared it. The name prior is
+        // now matched by leg_id: a renewed leg (new id) has no
+        // prior and starts nameless, even when it lands on the
+        // position the named leg used to hold.
+        use super::{name_prior, AndroidPathStat};
+        let previous = vec![
+            AndroidPathStat {
+                leg_id: Some(1),
+                peer_id: Some("YeZMPfbc".to_owned()),
+                network_asn_org: None,
+                network_ptr_hostname: None,
+                server_seen_address: Some("192.168.1.1:43450".to_owned()),
+                ..Default::default()
+            },
+            AndroidPathStat {
+                leg_id: Some(2),
+                peer_id: Some("YeZMPfbc".to_owned()),
+                network_asn_org: Some("T-Mobile USA, Inc.".to_owned()),
+                network_ptr_hostname: None,
+                server_seen_address: Some("172.56.203.23:34950".to_owned()),
+                ..Default::default()
+            },
+        ];
+        // A renewed Wi-Fi leg (new leg_id 3) landing on vec
+        // position 1 — the old cellular leg's position — must
+        // NOT inherit the T-Mobile name from that position.
+        let prior = name_prior(&previous, None, Some(3), 1);
+        assert!(
+            prior.is_none(),
+            "a renewed leg (new leg_id) must have no name prior, not the old leg's T-Mobile"
+        );
+        // The same cellular leg republished (same leg_id 2)
+        // keeps its PONG-derived name.
+        let prior = name_prior(&previous, None, Some(2), 1);
+        assert_eq!(
+            prior.and_then(|stat| stat.network_asn_org.as_deref()),
+            Some("T-Mobile USA, Inc."),
+            "the same leg republished must keep its PONG-derived name"
+        );
+        // A direct leg (no leg_id) is still matched by path
+        // index, even when it is not at that vec position.
+        let direct = vec![AndroidPathStat {
+            path_index: Some(0),
+            network_asn_org: Some("T-Mobile USA, Inc.".to_owned()),
+            ..Default::default()
+        }];
+        let prior = name_prior(&direct, Some(0), None, 5);
+        assert_eq!(
+            prior.and_then(|stat| stat.network_asn_org.as_deref()),
+            Some("T-Mobile USA, Inc."),
+            "a direct leg must be matched by path index"
+        );
+    }
+
+    #[test]
+    fn network_names_are_picked_as_a_pair_not_mixed() {
+        // 4.109: the prior pair and the introduction claim are each
+        // a pair for one IP. A prior ASN-only pair (a pong carried
+        // the ASN for the new IP but no PTR yet) must NOT be filled
+        // out with the claim's PTR, which was resolved for the mint
+        // IP — mixing them shows two names for different addresses
+        // on one row, the mismatch Tom saw.
+        // NOTE (4.113): publish_path_stats no longer passes a claim
+        // for peer legs (the introduction seed is gone), so the
+        // claim branch below is the pair-assembly rule for the
+        // helper, not a live seed path — a peer leg with no prior
+        // shows no name (see peer_leg_with_no_pong_shows_no_name).
+        use super::pick_network_names;
+        let (asn, ptr) = pick_network_names(
+            Some("AT&T Enterprises, LLC".to_owned()),
+            None,
+            Some("AT&T Enterprises, LLC".to_owned()),
+            Some("old-ptr.example.net".to_owned()),
+        );
+        assert_eq!(asn.as_deref(), Some("AT&T Enterprises, LLC"));
+        assert_eq!(ptr, None, "claim PTR must not fill a prior ASN-only pair");
+        // No prior at all: the claim pair seeds the row.
+        let (asn, ptr) = pick_network_names(
+            None,
+            None,
+            Some("Google LLC".to_owned()),
+            Some("c-1-2-3-4.example.net".to_owned()),
+        );
+        assert_eq!(asn.as_deref(), Some("Google LLC"));
+        assert_eq!(ptr.as_deref(), Some("c-1-2-3-4.example.net"));
+        // A prior PTR-only pair likewise keeps its own (absent) ASN.
+        let (asn, ptr) = pick_network_names(
+            None,
+            Some("c-1-2-3-4.example.net".to_owned()),
+            Some("Google LLC".to_owned()),
+            Some("other.example.net".to_owned()),
+        );
+        assert_eq!(asn, None, "claim ASN must not fill a prior PTR-only pair");
+        assert_eq!(ptr.as_deref(), Some("c-1-2-3-4.example.net"));
+    }
+
+    #[test]
+    fn observed_ip_change_marks_stored_names_stale() {
+        // 4.109: the stored names belong to the stored observed
+        // address. A new observed IP means they are stale; the same
+        // IP (even a new source port after a re-dial) means they
+        // still describe this leg.
+        use super::observed_ip_changed;
+        let new_ip: std::net::IpAddr = "107.77.214.66".parse().unwrap();
+        assert!(
+            observed_ip_changed(Some("172.56.200.102:34958"), new_ip),
+            "different IP must mark the stored names stale"
+        );
+        assert!(
+            !observed_ip_changed(Some("107.77.214.66:27525"), new_ip),
+            "same IP must keep the stored names (port change is a re-dial)"
+        );
+        assert!(
+            observed_ip_changed(None, new_ip),
+            "no stored address (first pong) counts as changed"
+        );
+        assert!(
+            observed_ip_changed(Some("not-an-address"), new_ip),
+            "an unparseable stored address counts as changed"
+        );
+    }
+
+    #[test]
     fn path_grades_parse_and_signal_build() {
         use super::AndroidPathStat;
         use super::AndroidSessionSnapshot;
         use super::PeerShareRelayStats;
         use super::SessionWakeupStats;
         use std::sync::Arc;
+
+        // Serialize with the session tests (4.101): they clear the
+        // process-global PATH_GRADES through start_android_session,
+        // and one of them clearing the grades between this test's
+        // set and assert failed it intermittently. See
+        // SESSION_TEST_LOCK.
+        let _guard = session_test_lock();
 
         // Grade JSON is a bare array in snapshot paths-list order:
         // one grade total (0–100) per transport vec index, null
@@ -4683,7 +5463,10 @@ mod tests {
                     quic_sent_packets: Some(100),
                     last_rtt_ms: 12,
                     server_seen_address: None,
+                    network_asn_org: None,
+                    network_ptr_hostname: None,
                     peer_id: None,
+                    leg_id: None,
                 },
                 AndroidPathStat {
                     path_index: Some(1),
@@ -4700,7 +5483,10 @@ mod tests {
                     quic_sent_packets: None,
                     last_rtt_ms: 0,
                     server_seen_address: None,
+                    network_asn_org: None,
+                    network_ptr_hostname: None,
                     peer_id: None,
+                    leg_id: None,
                 },
             ],
             interception: None,
@@ -4990,7 +5776,14 @@ mod tests {
     }
 
     /// The session tests drive a process-global session slot; serialize
-    /// them so they cannot interleave workers and snapshots.
+    /// them so they cannot interleave workers and snapshots. The grade
+    /// test takes it too (4.101): the session tests clear the
+    /// process-global PATH_GRADES through `start_android_session`,
+    /// which raced the grade test's set-then-assert and failed it
+    /// intermittently (left: `[]` vs right: `[Some(84), None,
+    /// Some(71)]`). Production `set_path_grades` /
+    /// `path_grades_snapshot` behaviour is unchanged — only the
+    /// tests serialize.
     static SESSION_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     pub(crate) fn session_test_lock() -> std::sync::MutexGuard<'static, ()> {

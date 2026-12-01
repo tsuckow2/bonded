@@ -14,7 +14,7 @@ use bonded_core::session::{
     FLAG_PING, FLAG_PONG, FLAG_REDUNDANT,
 };
 #[cfg(target_os = "linux")]
-use bonded_core::traffic_mode::TrafficMode;
+use bonded_core::traffic_mode::PathSignal;
 use bonded_core::transport::{
     NaiveTcpTransport, QuicTransport, Transport, WebSocketTlsTransport, WireGuardTransport,
 };
@@ -69,6 +69,31 @@ pub enum ClientTransport {
     PeerRelay {
         transport: Box<QuicTransport>,
         peer_id: String,
+        // Stable per-leg identity (4.114): a fresh id for every
+        // PeerRelay transport, assigned in `peer_relay()` from a
+        // process-wide counter. A renewed leg gets a NEW id, so
+        // `publish_path_stats` (bonded-ffi) can tell a renewed
+        // leg from the same leg republished — the name prior is
+        // matched by this id, not by vec position, so a renewal
+        // can no longer hand a Wi-Fi leg the cellular leg's
+        // PONG-derived name (the v371 bench finding: both OnePlus
+        // legs read T-Mobile because the vec-position prior
+        // matched the renewed Wi-Fi leg to the old cellular leg).
+        leg_id: u64,
+        // No introduction-seeded network name (4.113): the
+        // server-signed introduction carries ONE provider name,
+        // resolved from the provider's last-seen IP, and for a
+        // mutual (reversed) leg that name is the acceptor's OWN
+        // name (the roles swap, 4.93) — so seeding a peer leg
+        // from it shows the wrong network on the leg (the 7a's
+        // peer legs both read T-Mobile, its own cellular; a
+        // Wi-Fi peer leg reads the provider's cellular carrier,
+        // because its PONGs carry no name to correct it — the
+        // Wi-Fi egress is hairpinned to 192.168.1.1). A peer
+        // leg's name comes only from a PONG on that leg (the
+        // live per-leg value, see bonded-ffi); until its first
+        // named PONG the leg shows no name and the UI falls
+        // back to the public IP.
         close_notifier: Option<tokio::sync::mpsc::UnboundedSender<String>>,
         expires_at: u64,
     },
@@ -76,6 +101,15 @@ pub enum ClientTransport {
 }
 
 impl ClientTransport {
+    /// Next stable peer-leg id (4.114). One fresh id per
+    /// `peer_relay()` call; a renewed leg gets a new id, so the
+    /// FFI name prior can distinguish it from the leg it replaces.
+    fn next_peer_leg_id() -> u64 {
+        static NEXT_PEER_LEG_ID: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1);
+        NEXT_PEER_LEG_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub fn peer_relay(
         transport: QuicTransport,
         peer_id: String,
@@ -85,8 +119,18 @@ impl ClientTransport {
         Self::PeerRelay {
             transport: Box::new(transport),
             peer_id,
+            leg_id: Self::next_peer_leg_id(),
             close_notifier: Some(close_notifier),
             expires_at,
+        }
+    }
+
+    /// Stable per-leg identity for a peer relay (4.114); `None`
+    /// for direct transports, which are matched by path index.
+    pub fn peer_leg_id(&self) -> Option<u64> {
+        match self {
+            ClientTransport::PeerRelay { leg_id, .. } => Some(*leg_id),
+            _ => None,
         }
     }
 
@@ -112,6 +156,21 @@ impl ClientTransport {
         match self {
             ClientTransport::PeerRelay { transport, .. } => transport.connection_closed(),
             _ => false,
+        }
+    }
+
+    /// (peer_id, introduction expires_at) for a peer-relay transport,
+    /// else None. Used by the FFI worker to retire a superseded leg
+    /// when a newer leg for the same peer arrives: the provider's
+    /// RelayPathClaims lets a newer introduction take over a path,
+    /// so the consumer must replace the old leg, not add alongside
+    /// it (4.110).
+    pub fn peer_relay_key(&self) -> Option<(&str, u64)> {
+        match self {
+            ClientTransport::PeerRelay {
+                peer_id, expires_at, ..
+            } => Some((peer_id, *expires_at)),
+            _ => None,
         }
     }
 
@@ -2770,6 +2829,38 @@ async fn recv_batch(
 }
 
 #[cfg(target_os = "linux")]
+/// Build the per-transport signals for one packet's pin decision
+/// on the Linux CLI (4.101): RTT from the heartbeat ping/pong
+/// round trip, loss from the QUIC counters in `wire_stats`
+/// (lost/sent — the same shape as the FFI's `path_signals`). No
+/// grades: grade computation lives in the Dart UI, so the CLI
+/// ranks on RTT then loss (the engine's BestTransport order with
+/// unknown grades) and degrades on loss spikes only. Pure over its
+/// inputs so the loss math is unit-testable without transports.
+fn cli_path_signals(
+    wire_stats: &[Option<bonded_core::transport::WireStats>],
+    rtt_by_index: &std::collections::HashMap<usize, u64>,
+) -> Vec<PathSignal> {
+    wire_stats
+        .iter()
+        .enumerate()
+        .map(|(index, stats)| {
+            let loss_rate = stats.as_ref().and_then(|stats| {
+                match (stats.quic_lost_packets, stats.quic_sent_packets) {
+                    (Some(lost), Some(sent)) if sent > 0 => Some(lost as f64 / sent as f64),
+                    _ => None,
+                }
+            });
+            PathSignal {
+                rtt_ms: rtt_by_index.get(&index).copied(),
+                loss_rate,
+                grade: None,
+            }
+        })
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
 async fn run_linux_packet_loop(
     tun_name: &str,
     transports: Vec<ClientTransport>,
@@ -2851,6 +2942,19 @@ async fn run_linux_packet_loop(
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut last_pong_by_index: std::collections::HashMap<usize, Instant> =
         (0..transports.len()).map(|i| (i, Instant::now())).collect();
+    // Signals for the adaptive table (4.101): when each path's last
+    // heartbeat ping went out, and the RTT the last pong measured
+    // for it. The ping send time is recorded per index — standbys
+    // are pinged on a 60 s cadence while the active path is pinged
+    // every 5 s, so one shared timestamp (the FFI's shape, where
+    // every path is pinged on the same tick) would attribute a
+    // standby's pong to the active path's ping. Both maps start
+    // empty: no RTT exists until a pong answers a ping sent after
+    // session start.
+    let mut last_ping_sent_by_index: std::collections::HashMap<usize, Instant> =
+        std::collections::HashMap::new();
+    let mut last_rtt_by_index: std::collections::HashMap<usize, u64> =
+        std::collections::HashMap::new();
     let mut last_transport_count = transports.len();
     let mut last_traffic = Instant::now();
     let mut last_transport_change = Instant::now();
@@ -2864,6 +2968,17 @@ async fn run_linux_packet_loop(
     // slice, so the loop below runs the default engine — today's
     // flow-hash spreading, unchanged.
     let traffic_engine = bonded_core::traffic_mode::TrafficModeEngine::default();
+    // Adaptive traffic mode (4.100, signals 4.101): one AdaptiveFlow per flow, in
+    // the table the pin point below consults for every packet — the
+    // same call the Android worker makes, so the two pin points
+    // cannot drift. The CLI feeds it the per-path signals built at
+    // the pin point below (heartbeat RTT + QUIC loss; no grades —
+    // grade computation lives in the Dart UI), so an adaptive flow
+    // here ranks on RTT then loss instead of starting on leg 0 and
+    // staying there. The epoch is the loop's monotonic clock for
+    // decide's now_ms.
+    let mut adaptive_flows = bonded_core::adaptive::AdaptiveFlowTable::new();
+    let adaptive_epoch = Instant::now();
     // Skip the immediate first tick; we just completed binding.
     heartbeat.tick().await;
 
@@ -2880,6 +2995,36 @@ async fn run_linux_packet_loop(
                 last_traffic = Instant::now();
 
                 let packet = Bytes::copy_from_slice(&tun_buf[..read]);
+                // Adaptive (4.100, signals 4.101): the pin comes from the per-flow
+                // table — one call that resolves the mode and, when
+                // it is adaptive, applies the flow's decision (stay
+                // / move / spread / duplicate), fed with this
+                // packet's length, the live signals built just
+                // below, and the loop clock. The same call the Android
+                // worker makes, so the two pin points cannot drift.
+                // A flow pinned by a rule to another mode never
+                // reaches the table; `duplicate` is true exactly
+                // for a redundant flow or an adaptive handover.
+                // Signals (4.101): the CLI's per-path signals —
+                // heartbeat RTT + QUIC loss — so adaptive flows
+                // rank on RTT then loss and degrade on loss spikes.
+                // No grades: grade computation lives in the Dart
+                // UI. Built fresh per packet from the live
+                // counters, the same shape as the FFI's
+                // path_signals.
+                let wire_stats: Vec<_> = transports
+                    .iter()
+                    .map(|transport| transport.wire_stats())
+                    .collect();
+                let signals = cli_path_signals(&wire_stats, &last_rtt_by_index);
+                let pin = adaptive_flows.pin_for_packet(
+                    &traffic_engine,
+                    &packet,
+                    transports.len(),
+                    active_index,
+                    &signals,
+                    adaptive_epoch.elapsed().as_millis() as u64,
+                );
                 // Redundant (4.54): a flow in this mode is NOT pinned
                 // — its packet is fanned out to every live transport,
                 // and the frame carries FLAG_REDUNDANT so the server
@@ -2888,16 +3033,12 @@ async fn run_linux_packet_loop(
                 // flow resolves redundant here today — the branch is
                 // the same fan-out the Android worker runs, kept so
                 // the two pin points cannot drift when CLI rule
-                // input lands.
-                let redundant = traffic_engine.mode_for_packet(&packet)
-                    == TrafficMode::Redundant;
+                // input lands. An adaptive handover duplicates the
+                // same way, on its two legs.
+                let redundant = pin.duplicate;
                 let frame_flags = if redundant { FLAG_REDUNDANT } else { 0 };
                 let frame = state.create_outbound_frame(packet.clone(), frame_flags);
-                // Traffic modes (4.51): the engine resolves the mode
-                // for this packet's destination IP and orders the
-                // try-list. The Linux CLI has no rule input in this
-                // slice, so it runs the default engine — today's
-                // flow-hash spreading, unchanged. Candidates are the
+                // Traffic modes (4.51): the candidates are the
                 // mode-ordered transports, then the active transport
                 // as a last resort. A failed candidate is removed and
                 // the next one is tried with the same frame; failing
@@ -2906,12 +3047,7 @@ async fn run_linux_packet_loop(
                 // the fan-out set (every transport, index order) and
                 // each gets a copy instead of the first success
                 // stopping the loop.
-                let candidates: Vec<usize> = traffic_engine.order_for_packet(
-                    &packet,
-                    transports.len(),
-                    active_index,
-                    &[],
-                );
+                let candidates: Vec<usize> = pin.candidates;
                 let mut sent = false;
                 if redundant {
                     // Fan out: targets are ascending (redundant
@@ -3006,6 +3142,12 @@ async fn run_linux_packet_loop(
                     last_pong_by_index = (0..transports.len())
                         .map(|i| (i, Instant::now()))
                         .collect();
+                    // The RTT maps are index-keyed too: a shifted
+                    // index would inherit the wrong path's ping time
+                    // and RTT, so clear them — the next pong on each
+                    // path re-measures its RTT within one interval.
+                    last_ping_sent_by_index.clear();
+                    last_rtt_by_index.clear();
                     last_transport_count = transports.len();
                     last_transport_change = Instant::now();
                     // A changed transport set is pinged in full on
@@ -3053,6 +3195,9 @@ async fn run_linux_packet_loop(
                     if index != active_index && !ping_standbys {
                         continue;
                     }
+                    // RTT (4.101): record when this path's ping went
+                    // out, so its pong measures the round trip.
+                    last_ping_sent_by_index.insert(index, Instant::now());
                     if let Err(err) = transports[index].send(ping.clone()).await {
                         warn!(path = index, error = %err, "heartbeat ping send failed, dropping path");
                         failed.push(index);
@@ -3135,6 +3280,20 @@ async fn run_linux_packet_loop(
                             // out of the session reorder buffer and off the TUN device.
                             if frame.header.flags & FLAG_PONG != 0 {
                                 last_pong_by_index.insert(index, Instant::now());
+                                // RTT (4.101): the pong answers the
+                                // last ping sent on this index. A
+                                // pong arriving after the next ping
+                                // went out overstates the RTT by up
+                                // to one interval — the same
+                                // tradeoff the FFI's shared
+                                // timestamp makes — and a slow path
+                                // ranking last is the safe direction.
+                                if let Some(sent) = last_ping_sent_by_index.get(&index) {
+                                    last_rtt_by_index.insert(
+                                        index,
+                                        sent.elapsed().as_millis() as u64,
+                                    );
+                                }
                                 continue;
                             }
                             // Inbound user traffic resets the idle clock.
@@ -3160,6 +3319,18 @@ async fn run_linux_packet_loop(
                                 Err(err) => return Err(err.into()),
                             };
                             for packet in ready {
+                                // Adaptive (4.101): count the
+                                // return-path packet toward its
+                                // flow's cumulative bytes, so a
+                                // download's inbound stream drives
+                                // its bulk classification (its
+                                // outbound ACKs alone never would).
+                                // Only a flow the table already
+                                // tracks is counted.
+                                adaptive_flows.note_inbound(
+                                    &packet.payload,
+                                    adaptive_epoch.elapsed().as_millis() as u64,
+                                );
                                 let _ = device.send(&packet.payload).await?;
                             }
                         }
@@ -3423,5 +3594,54 @@ mod tests {
             "race waited out the grace: {:?}",
             start.elapsed()
         );
+    }
+
+    #[test]
+    fn cli_path_signals_loss_and_rtt() {
+        use bonded_core::transport::WireStats;
+        use std::collections::HashMap;
+        // Path 0: QUIC with loss 3/100 and a measured RTT.
+        // Path 1: TCP (no QUIC counters) and no RTT yet.
+        // Path 2: QUIC with no packets sent yet (no rate).
+        let stats = vec![
+            Some(WireStats {
+                quic_lost_packets: Some(3),
+                quic_sent_packets: Some(100),
+                ..Default::default()
+            }),
+            Some(WireStats {
+                quic_lost_packets: None,
+                quic_sent_packets: None,
+                ..Default::default()
+            }),
+            Some(WireStats {
+                quic_lost_packets: Some(0),
+                quic_sent_packets: Some(0),
+                ..Default::default()
+            }),
+        ];
+        let mut rtt = HashMap::new();
+        rtt.insert(0, 12u64);
+        let signals = super::cli_path_signals(&stats, &rtt);
+        assert_eq!(signals.len(), 3);
+        // Path 0: RTT 12 ms, loss 3/100, no grade (the CLI has no
+        // grader — grades stay unknown).
+        assert_eq!(signals[0].rtt_ms, Some(12));
+        assert_eq!(signals[0].loss_rate, Some(0.03));
+        assert_eq!(signals[0].grade, None);
+        // Path 1: nothing measured yet — all unknown, never a
+        // fabricated 0.
+        assert_eq!(signals[1].rtt_ms, None);
+        assert_eq!(signals[1].loss_rate, None);
+        assert_eq!(signals[1].grade, None);
+        // Path 2: no packets sent, so no loss rate exists.
+        assert_eq!(signals[2].rtt_ms, None);
+        assert_eq!(signals[2].loss_rate, None);
+        // A transport with no wire stats at all is all-unknown.
+        let signals = super::cli_path_signals(&[None], &HashMap::new());
+        assert_eq!(signals.len(), 1);
+        assert_eq!(signals[0].rtt_ms, None);
+        assert_eq!(signals[0].loss_rate, None);
+        assert_eq!(signals[0].grade, None);
     }
 }
