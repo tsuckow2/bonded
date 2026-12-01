@@ -2,12 +2,14 @@ use bonded_client::{
     establish_transport_paths, establish_transport_paths_with_observer,
     peer_listener::PeerShareRelayStats, peer_runtime, ClientTransport,
 };
+use bonded_client::platform::CallbackPlatformHooks;
+use bonded_client::session_runtime::{
+    SessionRuntime, TickInput, HEARTBEAT_ACTIVE_INTERVAL,
+};
 #[cfg(test)]
 use bonded_client::establish_naive_tcp_session;
 use bonded_core::config::ClientConfig;
-use bonded_core::heartbeat::{
-    is_idle, next_heartbeat_idle, standby_ping_due, IDLE_INTERVAL, STANDBY_PING_INTERVAL,
-};
+use bonded_core::heartbeat::is_idle;
 #[cfg(target_os = "android")]
 use bonded_core::config::SocketNetworkBindFn;
 #[cfg(target_os = "android")]
@@ -36,9 +38,7 @@ use tokio_util::sync::CancellationToken;
 
 mod desktop;
 mod path_supervisor;
-use path_supervisor::{
-    spawn_path_supervisor, PathIndexMap, PathsUpdate, RedialOutcome,
-};
+use path_supervisor::{PathIndexMap, PathsUpdate, RedialOutcome};
 
 // Per-path connect attempts inside establish_transport_paths each carry an 8s
 // timeout.  With two paths and a bind-aware attempt first, path 0 can take close
@@ -714,13 +714,16 @@ struct AndroidSessionHandle {
 #[derive(Debug, Default)]
 pub(crate) struct SessionWakeupStats {
     /// Session heartbeat PING frames sent (all paths, all ticks).
-    pub heartbeat_pings_sent: std::sync::atomic::AtomicU64,
+    /// Shared as `Arc`s so the path supervisor (now in
+    /// `bonded-client`, 4.117 slice 4) can increment the re-dial
+    /// counter directly while the snapshot reads it live.
+    pub heartbeat_pings_sent: Arc<std::sync::atomic::AtomicU64>,
     /// Path-supervisor re-dial attempts (one per due path per
     /// supervisor wakeup). Incremented by the supervisor task, read
     /// live at snapshot serialization like the heartbeat count, so
     /// the profiler can attribute the re-dial loop's share of the
     /// wakeups (battery investigation §5(b)/§9).
-    pub supervisor_redial_attempts: std::sync::atomic::AtomicU64,
+    pub supervisor_redial_attempts: Arc<std::sync::atomic::AtomicU64>,
 }
 
 #[derive(Clone, Debug)]
@@ -1420,75 +1423,6 @@ fn prefer_wireguard_first(protocols: &mut Vec<String>) {
     }
 }
 
-/// Desired battery-saver auto-pause set for one evaluation tick.
-/// Auto-pause parks cellular paths only while ALL of these hold:
-/// battery saver is on, the session is idle (the same 60 s definition
-/// as the adaptive heartbeat), and a non-cellular path is live. Any
-/// other state clears the set, so a traffic burst or Wi-Fi loss
-/// resumes cellular immediately. Auto-pause is separate from the debug
-/// pause set: the send predicate treats a path as paused if either set
-/// contains it, and toggling one never touches the other.
-///
-/// What auto-pause does NOT do: it stops data spreading and (with the
-/// idle heartbeat policy) session heartbeats on the parked path, but
-/// the cellular QUIC connection's 60 s keepalive PINGs continue —
-/// quinn fixes keepalive at connect time and offers no runtime toggle
-/// per connection. Full radio sleep would need tearing the cellular
-/// transport down and re-dialing on demand, which is a larger
-/// supervisor change with failover risk; that step is deliberately
-/// not taken here.
-fn compute_auto_paused(
-    battery_saver: bool,
-    idle: bool,
-    non_cellular_up: bool,
-    cellular_live: &std::collections::HashSet<usize>,
-) -> std::collections::HashSet<usize> {
-    if battery_saver && idle && non_cellular_up {
-        cellular_live.clone()
-    } else {
-        std::collections::HashSet::new()
-    }
-}
-
-/// Path indexes whose desired bind address is a cellular address.
-fn cellular_path_indexes(
-    desired: &std::collections::HashMap<usize, String>,
-    cellular_bind_addresses: &std::collections::HashSet<String>,
-) -> std::collections::HashSet<usize> {
-    desired
-        .iter()
-        .filter(|(_, address)| cellular_bind_addresses.contains(*address))
-        .map(|(index, _)| *index)
-        .collect()
-}
-
-/// Desired battery-saver auto-pause set for the CURRENT live path set.
-/// Pure: the heartbeat tick and the path-loss sites share this so a
-/// lost path re-evaluates parking the same way a tick does. When no
-/// non-cellular path is live, `compute_auto_paused` returns empty for
-/// any idle value, so a lost Wi-Fi path clears parking even if the
-/// session was idle a moment ago.
-fn desired_auto_paused(
-    battery_saver: bool,
-    idle: bool,
-    live_indexes: &[usize],
-    desired_addresses: &std::collections::HashMap<usize, String>,
-    cellular_bind_addresses: &std::collections::HashSet<String>,
-) -> std::collections::HashSet<usize> {
-    let cellular_live: std::collections::HashSet<usize> = live_indexes
-        .iter()
-        .copied()
-        .filter(|index| {
-            desired_addresses
-                .get(index)
-                .map(|address| cellular_bind_addresses.contains(address))
-                .unwrap_or(false)
-        })
-        .collect();
-    let non_cellular_up = live_indexes.iter().any(|index| !cellular_live.contains(index));
-    compute_auto_paused(battery_saver, idle, non_cellular_up, &cellular_live)
-}
-
 /// Poll every transport's `recv()` concurrently and return the frames
 /// that complete: the first one awaited, plus whatever else is already
 /// buffered (bounded drain, no waiting). Every transport impl's `recv()`
@@ -1622,120 +1556,7 @@ fn sync_paused_snapshot_flags(
     });
 }
 
-/// Desired battery-saver supervisor-suppression set (4.64): every
-/// cellular path index — live or dead — while the park condition
-/// holds (battery saver + idle + a non-cellular path up). Pure.
-/// This is deliberately NOT the live auto-pause set: a *dead*
-/// cellular path is not in the live set, so the supervisor would
-/// keep re-dialing it on its 60 s schedule while the saver parked
-/// it. Suppression is computed from the condition, not the live
-/// set, so the dead path is suppressed exactly when a live one
-/// would be parked.
-fn desired_suppressed_paths(
-    battery_saver: bool,
-    idle: bool,
-    live_indexes: &[usize],
-    desired_addresses: &std::collections::HashMap<usize, String>,
-    cellular_bind_addresses: &std::collections::HashSet<String>,
-) -> std::collections::HashSet<usize> {
-    let cellular_all = cellular_path_indexes(desired_addresses, cellular_bind_addresses);
-    let non_cellular_up = live_indexes.iter().any(|index| !cellular_all.contains(index));
-    compute_auto_paused(battery_saver, idle, non_cellular_up, &cellular_all)
-}
 
-/// Re-evaluate battery-saver cellular parking from the CURRENT live
-/// path set and apply it — log and sync the snapshot flags when it
-/// changes — exactly as the heartbeat tick does, but immediately.
-/// Called when the live path set changes (a transport is lost), so a
-/// lost non-cellular path resumes cellular at once instead of waiting
-/// up to 60 s for the next tick. A path loss is itself a transport
-/// change, so callers pass `idle` computed after updating
-/// `last_transport_change`; the recompute then clears parking. The
-/// parking rule itself is unchanged (see `compute_auto_paused`).
-/// No-op when battery saver is off or the set is unchanged.
-///
-/// Also re-evaluates the supervisor-suppression set (4.64) and sends
-/// its diff to the supervisor: a newly parked cellular path stops
-/// being re-dialed, and a newly unparked one is due at once. The
-/// suppressed set is computed from the same condition, so parking
-/// and suppression flip together; the diff is sent only when the
-/// set actually changes.
-#[allow(clippy::too_many_arguments)]
-fn reevaluate_auto_paused(
-    battery_saver: bool,
-    idle: bool,
-    live_indexes: &[usize],
-    desired_addresses: &Arc<std::sync::RwLock<std::collections::HashMap<usize, String>>>,
-    cellular_bind_addresses: &std::collections::HashSet<String>,
-    auto_paused_paths: &mut std::collections::HashSet<usize>,
-    paused_paths: &std::collections::HashSet<usize>,
-    snapshot: &Arc<Mutex<AndroidSessionSnapshot>>,
-    suppressed_paths: &mut std::collections::HashSet<usize>,
-    supervisor_paths_tx: &tokio::sync::mpsc::UnboundedSender<PathsUpdate>,
-) {
-    if !battery_saver {
-        return;
-    }
-    let desired = desired_addresses
-        .read()
-        .expect("path address map lock poisoned");
-    let desired_auto = desired_auto_paused(
-        battery_saver,
-        idle,
-        live_indexes,
-        &desired,
-        cellular_bind_addresses,
-    );
-    if desired_auto != *auto_paused_paths {
-        if desired_auto.is_empty() {
-            alog_info!("Worker: battery saver resumed cellular paths");
-        } else {
-            alog_info!(
-                "Worker: battery saver parked cellular paths {:?} (idle, non-cellular path up)",
-                desired_auto
-            );
-        }
-        *auto_paused_paths = desired_auto;
-        sync_paused_snapshot_flags(snapshot, paused_paths, auto_paused_paths);
-    }
-    let desired_suppressed = desired_suppressed_paths(
-        battery_saver,
-        idle,
-        live_indexes,
-        &desired,
-        cellular_bind_addresses,
-    );
-    if desired_suppressed != *suppressed_paths {
-        let parked: Vec<usize> = desired_suppressed
-            .difference(suppressed_paths)
-            .copied()
-            .collect();
-        let unparked: Vec<usize> = suppressed_paths
-            .difference(&desired_suppressed)
-            .copied()
-            .collect();
-        if !parked.is_empty() {
-            alog_info!(
-                "Worker: battery saver suppressed supervisor re-dial for cellular paths {:?}",
-                parked
-            );
-        }
-        if !unparked.is_empty() {
-            alog_info!(
-                "Worker: battery saver resumed supervisor re-dial for cellular paths {:?}",
-                unparked
-            );
-        }
-        *suppressed_paths = desired_suppressed;
-        let _ = supervisor_paths_tx.send(PathsUpdate {
-            added: Vec::new(),
-            removed: Vec::new(),
-            parked,
-            unparked,
-            server_resolved_address: None,
-        });
-    }
-}
 
 /// Pick the network-name pair for a republished path (4.109):
 /// the prior pair and the introduction claim are each a pair
@@ -2310,14 +2131,13 @@ fn start_android_session(
             // only reads it. Created here, ahead of the peer runtime
             // start, so the runtime can share it.
             let peer_pacing_idle = Arc::new(AtomicBool::new(false));
-            let mut display_interactive = true;
-            // Doze state (4.77): local mirror of
-            // `device_idle_mode_flag` for the heartbeat gate below;
-            // the shared flag feeds the diagnostics uploader and
-            // the peer runtime. Defaults to false (not dozing) —
-            // the platform layer re-pushes the current state at
-            // session start.
-            let mut device_idle_mode = false;
+            // Display / Doze state (4.58/4.77) is owned by the
+            // session runtime (constructed below): the platform
+            // layer re-pushes the current state at session start,
+            // and the runtime's mirrors default to screen-on /
+            // not-dozing, as the loop's locals did. The shared
+            // `device_idle_mode_flag` still feeds the diagnostics
+            // uploader and the peer runtime.
             let _peer_share_runtime = if config.client.peer_share_enabled {
                 let peer_snapshot = Arc::clone(&worker_snapshot);
                 let peer_logger = Arc::new(move |message: String| {
@@ -2584,83 +2404,49 @@ fn start_android_session(
             // them (see demote_paused_paths).
             let mut paused_paths: std::collections::HashSet<usize> =
                 std::collections::HashSet::new();
-            // Battery-saver auto-pause (see compute_auto_paused): a
-            // separate set from the debug pause above, so toggling one
-            // never touches the other. The send predicate treats a path
-            // as paused if either set contains it.
-            let mut auto_paused_paths: std::collections::HashSet<usize> =
-                std::collections::HashSet::new();
-            // Battery-saver supervisor suppression (4.64): the
-            // cellular path indexes the worker has told the
-            // supervisor to stop re-dialing. Unlike the live
-            // auto-pause set above, this covers DEAD cellular paths
-            // too — a dead path is not in the live set, so it is
-            // computed from the park condition, not the live set
-            // (see `desired_suppressed_paths`). Starts empty: the
-            // session is not idle yet, so nothing is suppressed.
-            let mut suppressed_paths: std::collections::HashSet<usize> =
-                std::collections::HashSet::new();
-            let mut cellular_bind_addresses: std::collections::HashSet<String> =
-                config.client.cellular_bind_addresses.iter().cloned().collect();
-            let (path_lost_tx, path_lost_rx) =
-                tokio::sync::mpsc::unbounded_channel::<usize>();
+            // Session runtime (4.117 slice 4): one owner for the
+            // supervisor, the heartbeat / idle logic, the
+            // battery-saver (standby ping + cellular parking), and
+            // the adaptive pinning. Constructed fresh per session
+            // start, so no decision state survives a stop /
+            // restart. It owns the supervisor channels (sends
+            // before any supervisor exists buffer harmlessly),
+            // the heartbeat state, the parking sets, and the
+            // adaptive flow table; the loop below calls
+            // `runtime.tick` on every heartbeat tick and routes
+            // supervisor notifications and pinning through it.
+            // The supervisor is spawned for multi-path sessions;
+            // a session that starts single-path grows one in the
+            // PathsChanged arm.
             let (redial_outcome_tx, mut redial_outcome_rx) =
                 tokio::sync::mpsc::unbounded_channel::<RedialOutcome>();
-            let (supervisor_paths_tx, supervisor_paths_rx) =
-                tokio::sync::mpsc::unbounded_channel::<PathsUpdate>();
-            // Receivers are held as Options so a supervisor spawned
-            // mid-session (a session that started single-path and
-            // grew) can take them; the setup spawn below takes them
-            // in the multi-path case. Unsent path updates buffer
-            // harmlessly when no supervisor exists yet.
-            let mut supervisor_paths_rx = Some(supervisor_paths_rx);
-            let mut path_lost_rx = Some(path_lost_rx);
             let supervisor_log: Arc<dyn Fn(String) + Send + Sync> =
                 Arc::new(|message: String| {
                     alog_info!("PathSupervisor: {message}");
                 });
-            let mut supervisor_present = false;
-            let _path_supervisor = if requested_paths >= 2 {
-                supervisor_present = true;
-                Some(spawn_path_supervisor(
-                    config.clone(),
-                    requested_paths,
+            let mut runtime = SessionRuntime::new(
+                Arc::new(CallbackPlatformHooks::from_config(&config)),
+                config.clone(),
+                requested_paths,
+                worker_cancel_token.clone(),
+                path_addresses.clone(),
+                redial_outcome_tx.clone(),
+                supervisor_log,
+                Arc::clone(&wakeup_stats.supervisor_redial_attempts),
+                transports.len(),
+                Instant::now(),
+            );
+            if requested_paths >= 2 {
+                runtime.spawn_supervisor(
                     (0..requested_paths).collect(),
                     candidate_paths.clone(),
-                    suppressed_paths.iter().copied().collect(),
                     session_id,
-                    worker_cancel_token.clone(),
-                    path_lost_rx.take().expect("supervisor lost channel"),
-                    supervisor_paths_rx.take().expect("supervisor paths channel"),
-                    path_addresses.clone(),
-                    redial_outcome_tx.clone(),
-                    supervisor_log.clone(),
-                    Arc::clone(&wakeup_stats),
-                ))
-            } else {
-                None
-            };
+                );
+            }
             let mut active_index = 0_usize;
-            // Adaptive traffic mode (4.100): one AdaptiveFlow per
-            // flow, keyed by the direction-independent flow key (so
-            // a reply matches the entry its outbound packets
-            // created), in the table the pin point below consults
-            // for every packet. The epoch is the session's
-            // monotonic clock for decide's now_ms; the table itself
-            // is created per session, so a flow never carries
-            // adaptive state across a restart.
-            let mut adaptive_flows = bonded_core::adaptive::AdaptiveFlowTable::new();
-            let adaptive_epoch = Instant::now();
             let mut session = SessionState::new(session_id);
             let mut ping_sequence = 0u64;
             let mut last_ping_sent_ms: Option<u64> = None;
-            // Consecutive heartbeat ping failures per standby
-            // transport index. Indices are only stable while the
-            // transport set keeps its size, so the map is cleared
-            // whenever the count changes (checked each tick).
-            let mut standby_ping_failures: std::collections::HashMap<usize, u8> =
-                std::collections::HashMap::new();
-            let mut last_transport_count = transports.len();
             // Adaptive heartbeat (battery): 10 s while traffic flows,
             // 60 s on the active path only while idle — see
             // bonded_core::heartbeat for the policy. While active,
@@ -2679,23 +2465,10 @@ fn start_android_session(
             // if dead, then re-dialed by the supervisor) when traffic
             // resumes. A fresh interval's first tick fires immediately,
             // so it is consumed below and on every mode flip.
-            const HEARTBEAT_ACTIVE_INTERVAL: Duration = Duration::from_secs(10);
             let mut heartbeat = tokio::time::interval(HEARTBEAT_ACTIVE_INTERVAL);
             heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut last_traffic = Instant::now();
             let mut last_transport_change = Instant::now();
-            let mut heartbeat_idle = false;
-            // Heartbeat hysteresis (4.65): consecutive ticks with
-            // user traffic observed, and the previous tick's time.
-            // A tick counts when last_traffic advanced since the
-            // previous tick; any quiet tick resets the count.
-            let mut heartbeat_traffic_ticks: u32 = 0;
-            let mut prev_heartbeat_tick = Instant::now();
-            // Standby-ping timer (4.74): standbys are pinged every
-            // 60 s while active, not every 10 s tick. Seeded in the
-            // past so the first active tick pings every path and
-            // proves the set early, then every 60 s after.
-            let mut last_standby_ping = Instant::now() - STANDBY_PING_INTERVAL;
             // Consume the immediate first tick so the first ping fires after 10s, not instantly.
             heartbeat.tick().await;
 
@@ -2738,17 +2511,16 @@ fn start_android_session(
                                 // flag flips now, not on the next
                                 // heartbeat tick, so a screen-on
                                 // restores full discovery cadence
-                                // immediately.
-                                display_interactive = interactive;
-                                let idle_now = is_idle(
+                                // immediately. The runtime owns the
+                                // display mirror and computes the
+                                // pacing flag from it.
+                                let pacing_idle = runtime.set_display_interactive(
+                                    interactive,
+                                    Instant::now(),
                                     last_traffic,
                                     last_transport_change,
-                                    Instant::now(),
                                 );
-                                peer_pacing_idle.store(
-                                    !interactive && idle_now,
-                                    Ordering::Relaxed,
-                                );
+                                peer_pacing_idle.store(pacing_idle, Ordering::Relaxed);
                                 alog_info!(
                                     "Worker: display interactive={interactive}"
                                 );
@@ -2761,10 +2533,10 @@ fn start_android_session(
                                 // immediately — a wake restores full
                                 // cadence without waiting out a
                                 // period. The heartbeat gate reads
-                                // the local mirror; the uploader and
+                                // the runtime's mirror; the uploader and
                                 // the peer runtime read the shared
                                 // flag.
-                                device_idle_mode = idle;
+                                runtime.set_device_idle_mode(idle);
                                 device_idle_mode_flag
                                     .store(idle, Ordering::Relaxed);
                                 alog_info!("Worker: device idle mode={idle}");
@@ -2788,23 +2560,29 @@ fn start_android_session(
                                     }
                                     // Battery saver (4.61): a path was
                                     // reset — re-evaluate parking
-                                    // immediately on path loss.
-                                    reevaluate_auto_paused(
-                                        config.client.battery_saver,
-                                        is_idle(
-                                            last_traffic,
-                                            last_transport_change,
-                                            Instant::now(),
-                                        ),
-                                        &path_index_map.path_indexes(),
-                                        &path_addresses,
-                                        &cellular_bind_addresses,
-                                        &mut auto_paused_paths,
-                                        &paused_paths,
-                                        &worker_snapshot,
-                                        &mut suppressed_paths,
-                                        &supervisor_paths_tx,
-                                    );
+                                    // immediately on path loss. The
+                                    // runtime owns the parking sets;
+                                    // the snapshot's paused flags are
+                                    // synced only when the live
+                                    // auto-pause set changes, as
+                                    // before.
+                                    if runtime
+                                        .reevaluate_parking(
+                                            is_idle(
+                                                last_traffic,
+                                                last_transport_change,
+                                                Instant::now(),
+                                            ),
+                                            &path_index_map.path_indexes(),
+                                        )
+                                        .auto_paused_changed
+                                    {
+                                        sync_paused_snapshot_flags(
+                                            &worker_snapshot,
+                                            &paused_paths,
+                                            runtime.auto_paused_paths(),
+                                        );
+                                    }
                                     sync_transport_snapshot(
                                         &worker_snapshot,
                                         &transports,
@@ -2841,7 +2619,7 @@ fn start_android_session(
                                         );
                                         break;
                                     }
-                                    let _ = path_lost_tx.send(path_index);
+                                    let _ = runtime.note_path_lost(path_index);
                                 } else {
                                     alog_warn!(
                                         "Worker: reset for unknown path {}",
@@ -2880,15 +2658,7 @@ fn start_android_session(
                                         );
                                         config.client.server_resolved_address =
                                             fresh.clone();
-                                        let _ = supervisor_paths_tx.send(
-                                            PathsUpdate {
-                                                added: Vec::new(),
-                                                removed: Vec::new(),
-                                                parked: Vec::new(),
-                                                unparked: Vec::new(),
-                                                server_resolved_address: Some(fresh),
-                                            },
-                                        );
+                                        runtime.refresh_server_address(fresh);
                                     }
                                     None => {
                                         alog_info!(
@@ -2907,8 +2677,9 @@ fn start_android_session(
                                 // set: a roam can move the cellular
                                 // address, and battery saver must keep
                                 // parking the right path.
-                                cellular_bind_addresses =
-                                    new_cellular.into_iter().collect();
+                                runtime.set_cellular_bind_addresses(
+                                    new_cellular.into_iter().collect(),
+                                );
                                 // Surgical path-set update: surviving
                                 // transports are never touched (no
                                 // session restart, no re-dial of
@@ -2996,30 +2767,30 @@ fn start_android_session(
                                     // immediately on path loss, now
                                     // that the address map reflects
                                     // the removals.
-                                    if !removed.is_empty() {
-                                        reevaluate_auto_paused(
-                                            config.client.battery_saver,
-                                            is_idle(
-                                                last_traffic,
-                                                last_transport_change,
-                                                Instant::now(),
-                                            ),
-                                            &path_index_map.path_indexes(),
-                                            &path_addresses,
-                                            &cellular_bind_addresses,
-                                            &mut auto_paused_paths,
-                                            &paused_paths,
+                                    if !removed.is_empty()
+                                        && runtime
+                                            .reevaluate_parking(
+                                                is_idle(
+                                                    last_traffic,
+                                                    last_transport_change,
+                                                    Instant::now(),
+                                                ),
+                                                &path_index_map.path_indexes(),
+                                            )
+                                            .auto_paused_changed
+                                    {
+                                        sync_paused_snapshot_flags(
                                             &worker_snapshot,
-                                            &mut suppressed_paths,
-                                            &supervisor_paths_tx,
+                                            &paused_paths,
+                                            runtime.auto_paused_paths(),
                                         );
                                     }
                                     let added_indexes: Vec<usize> = added
                                         .iter()
                                         .map(|(index, _)| *index)
                                         .collect();
-                                    if supervisor_present {
-                                        let _ = supervisor_paths_tx.send(PathsUpdate {
+                                    if runtime.supervisor_present() {
+                                        runtime.apply_paths_update(PathsUpdate {
                                             added: added_indexes,
                                             removed: removed.clone(),
                                             parked: Vec::new(),
@@ -3054,37 +2825,18 @@ fn start_android_session(
                                         };
                                         let present =
                                             path_index_map.path_indexes();
-                                        if desired.len() >= 2 {
-                                            if let (Some(lost_rx), Some(paths_rx)) = (
-                                                path_lost_rx.take(),
-                                                supervisor_paths_rx.take(),
-                                            ) {
-                                                spawn_path_supervisor(
-                                                    config.clone(),
-                                                    requested_paths,
-                                                    desired,
-                                                    present,
-                                                    suppressed_paths.iter().copied().collect(),
-                                                    session_id,
-                                                    worker_cancel_token.clone(),
-                                                    lost_rx,
-                                                    paths_rx,
-                                                    path_addresses.clone(),
-                                                    redial_outcome_tx.clone(),
-                                                    supervisor_log.clone(),
-                                                    Arc::clone(&wakeup_stats),
-                                                );
-                                                supervisor_present = true;
-                                                let _ = supervisor_paths_tx.send(
-                                                    PathsUpdate {
-                                                        added: added_indexes,
-                                                        removed: removed.clone(),
-                                                        parked: Vec::new(),
-                                                        unparked: Vec::new(),
-                                                        server_resolved_address: None,
-                                                    },
-                                                );
-                                            }
+                                        if desired.len() >= 2
+                                            && runtime.spawn_supervisor(
+                                                desired, present, session_id,
+                                            )
+                                        {
+                                            runtime.apply_paths_update(PathsUpdate {
+                                                added: added_indexes,
+                                                removed: removed.clone(),
+                                                parked: Vec::new(),
+                                                unparked: Vec::new(),
+                                                server_resolved_address: None,
+                                            });
                                         }
                                     }
                                     // Retire the dead paths
@@ -3280,7 +3032,7 @@ fn start_android_session(
                                         "Worker: path {} re-dial went stale (current {:?}, dialed {:?}); closed",
                                         path_index, current_address, bind_address
                                     );
-                                    let _ = path_lost_tx.send(path_index);
+                                    let _ = runtime.note_path_lost(path_index);
                                 } else {
                                     transports.push(transport);
                                     path_index_map
@@ -3341,12 +3093,11 @@ fn start_android_session(
                                 // the burst can spread; re-parking
                                 // happens on a later tick once the
                                 // session is idle again.
-                                if !auto_paused_paths.is_empty() {
-                                    auto_paused_paths.clear();
+                                if runtime.clear_auto_paused_on_traffic_burst() {
                                     sync_paused_snapshot_flags(
                                         &worker_snapshot,
                                         &paused_paths,
-                                        &auto_paused_paths,
+                                        runtime.auto_paused_paths(),
                                     );
                                     alog_info!(
                                         "Worker: battery saver resumed cellular paths on traffic burst"
@@ -3425,7 +3176,7 @@ fn start_android_session(
                                         .map(|store| store.totals_in_order(&stats))
                                         .unwrap_or_default()
                                 };
-                                let pin = adaptive_flows.pin_for_packet(
+                                let pin = runtime.pin_for_packet(
                                     &engine,
                                     &packet,
                                     transports.len(),
@@ -3435,7 +3186,6 @@ fn start_android_session(
                                         &grade_totals,
                                         transports.len(),
                                     ),
-                                    adaptive_epoch.elapsed().as_millis() as u64,
                                 );
                                 // Redundant (4.54): a flow in this mode
                                 // is NOT pinned — its packet is fanned
@@ -3472,7 +3222,9 @@ fn start_android_session(
                                             .path_of(vec_index)
                                             .map(|path| {
                                                 paused_paths.contains(&path)
-                                                    || auto_paused_paths.contains(&path)
+                                                    || runtime
+                                                        .auto_paused_paths()
+                                                        .contains(&path)
                                             })
                                             .unwrap_or(false)
                                     };
@@ -3543,7 +3295,7 @@ fn start_android_session(
                                                 if let Some(lost_path) =
                                                     path_index_map.path_of(index)
                                                 {
-                                                    let _ = path_lost_tx.send(lost_path);
+                                                    let _ = runtime.note_path_lost(lost_path);
                                                 }
                                                 last_transport_change = Instant::now();
                                                 transports.remove(index);
@@ -3560,22 +3312,23 @@ fn start_android_session(
                                                 // re-evaluate parking
                                                 // immediately on path
                                                 // loss.
-                                                reevaluate_auto_paused(
-                                                    config.client.battery_saver,
-                                                    is_idle(
-                                                        last_traffic,
-                                                        last_transport_change,
-                                                        Instant::now(),
-                                                    ),
-                                                    &path_index_map.path_indexes(),
-                                                    &path_addresses,
-                                                    &cellular_bind_addresses,
-                                                    &mut auto_paused_paths,
-                                                    &paused_paths,
-                                                    &worker_snapshot,
-                                                    &mut suppressed_paths,
-                                                    &supervisor_paths_tx,
-                                                );
+                                                if runtime
+                                                    .reevaluate_parking(
+                                                        is_idle(
+                                                            last_traffic,
+                                                            last_transport_change,
+                                                            Instant::now(),
+                                                        ),
+                                                        &path_index_map.path_indexes(),
+                                                    )
+                                                    .auto_paused_changed
+                                                {
+                                                    sync_paused_snapshot_flags(
+                                                        &worker_snapshot,
+                                                        &paused_paths,
+                                                        runtime.auto_paused_paths(),
+                                                    );
+                                                }
                                                 sync_transport_snapshot(
                                                     &worker_snapshot,
                                                     &transports,
@@ -3615,7 +3368,7 @@ fn start_android_session(
                                                 if let Some(lost_path) =
                                                     path_index_map.path_of(index)
                                                 {
-                                                    let _ = path_lost_tx.send(lost_path);
+                                                    let _ = runtime.note_path_lost(lost_path);
                                                 }
                                                 last_transport_change = Instant::now();
                                                 transports.remove(index);
@@ -3631,22 +3384,23 @@ fn start_android_session(
                                                 // re-evaluate parking
                                                 // immediately on path
                                                 // loss.
-                                                reevaluate_auto_paused(
-                                                    config.client.battery_saver,
-                                                    is_idle(
-                                                        last_traffic,
-                                                        last_transport_change,
-                                                        Instant::now(),
-                                                    ),
-                                                    &path_index_map.path_indexes(),
-                                                    &path_addresses,
-                                                    &cellular_bind_addresses,
-                                                    &mut auto_paused_paths,
-                                                    &paused_paths,
-                                                    &worker_snapshot,
-                                                    &mut suppressed_paths,
-                                                    &supervisor_paths_tx,
-                                                );
+                                                if runtime
+                                                    .reevaluate_parking(
+                                                        is_idle(
+                                                            last_traffic,
+                                                            last_transport_change,
+                                                            Instant::now(),
+                                                        ),
+                                                        &path_index_map.path_indexes(),
+                                                    )
+                                                    .auto_paused_changed
+                                                {
+                                                    sync_paused_snapshot_flags(
+                                                        &worker_snapshot,
+                                                        &paused_paths,
+                                                        runtime.auto_paused_paths(),
+                                                    );
+                                                }
                                                 // The removal shifts every
                                                 // queued candidate above the
                                                 // removed index down by one.
@@ -3891,10 +3645,7 @@ fn start_android_session(
                                         // below takes it; only a
                                         // flow the table already
                                         // tracks is counted.
-                                        adaptive_flows.note_inbound(
-                                            &payload,
-                                            adaptive_epoch.elapsed().as_millis() as u64,
-                                        );
+                                        runtime.note_inbound(&payload);
                                         let payload_len = payload.len() as u64;
                                         let delivered_to_tun = {
                                             #[cfg(unix)]
@@ -3944,7 +3695,7 @@ fn start_android_session(
                             if let Some(lost_path) =
                                 path_index_map.path_of(index)
                             {
-                                let _ = path_lost_tx.send(lost_path);
+                                let _ = runtime.note_path_lost(lost_path);
                             }
                             let was_active = index == active_index;
                             last_transport_change = Instant::now();
@@ -3959,22 +3710,23 @@ fn start_android_session(
                             // re-evaluate parking immediately so a
                             // lost non-cellular path resumes cellular
                             // now instead of at the next tick.
-                            reevaluate_auto_paused(
-                                config.client.battery_saver,
-                                is_idle(
-                                    last_traffic,
-                                    last_transport_change,
-                                    Instant::now(),
-                                ),
-                                &path_index_map.path_indexes(),
-                                &path_addresses,
-                                &cellular_bind_addresses,
-                                &mut auto_paused_paths,
-                                &paused_paths,
-                                &worker_snapshot,
-                                &mut suppressed_paths,
-                                &supervisor_paths_tx,
-                            );
+                            if runtime
+                                .reevaluate_parking(
+                                    is_idle(
+                                        last_traffic,
+                                        last_transport_change,
+                                        Instant::now(),
+                                    ),
+                                    &path_index_map.path_indexes(),
+                                )
+                                .auto_paused_changed
+                            {
+                                sync_paused_snapshot_flags(
+                                    &worker_snapshot,
+                                    &paused_paths,
+                                    runtime.auto_paused_paths(),
+                                );
+                            }
                             sync_transport_snapshot(&worker_snapshot, &transports, active_index);
                             publish_path_stats(
                                 &worker_snapshot,
@@ -3991,116 +3743,66 @@ fn start_android_session(
                         }
                     }
                     _ = heartbeat.tick() => {
-                        // Heartbeat cadence (4.65): traffic-only idle
-                        // with hysteresis, decoupled from transport
-                        // churn. A tick counts as "traffic" when
-                        // last_traffic advanced since the previous
-                        // tick; any quiet tick resets the count, so
-                        // a lone background packet cannot re-arm the
-                        // 10 s all-paths heartbeat. The churn-aware
-                        // is_idle below still drives peer pacing and
-                        // battery-saver parking — only the heartbeat
-                        // cadence uses the decoupled gate.
+                        // Heartbeat tick (4.117 slice 4): every
+                        // decision on this tick — the heartbeat
+                        // cadence (4.65 traffic hysteresis, 4.73
+                        // screen-off + battery-saver force-idle,
+                        // 4.77 Doze force-idle), the churn-aware
+                        // idle (60 s, traffic + transport change),
+                        // peer-share pacing (4.58), battery-saver
+                        // parking (4.61/4.64), the transport-set
+                        // change, and the standby-ping cadence
+                        // (4.74) — is made by the session runtime in
+                        // exactly this order (see
+                        // SessionRuntime::tick for the contract, and
+                        // its tick-order test). The loop below applies
+                        // the outcome: it recreates its interval when
+                        // the period flips, stores the pacing flag,
+                        // syncs the snapshot's paused flags, and
+                        // sends the pings the outcome asks for. The
+                        // supervisor's own re-dial schedule is NOT
+                        // evaluated here — the supervisor task wakes
+                        // on its own sleep and dials due paths there.
                         let now = Instant::now();
-                        let traffic_this_tick = last_traffic > prev_heartbeat_tick;
-                        prev_heartbeat_tick = now;
-                        if traffic_this_tick {
-                            heartbeat_traffic_ticks += 1;
-                        } else {
-                            heartbeat_traffic_ticks = 0;
-                        }
-                        let heartbeat_idle_now = next_heartbeat_idle(
-                            heartbeat_idle,
-                            last_traffic,
-                            heartbeat_traffic_ticks,
+                        let outcome = runtime.tick(TickInput {
                             now,
-                            // 4.73: screen off + battery saver forces
-                            // the idle cadence regardless of background
-                            // traffic — the 180 s traffic gate alone
-                            // never fires overnight because the phone's
-                            // own background traffic resets it. The
-                            // screen state arrives via
-                            // PathControl::DisplayInteractive (pushed
-                            // by BondedVpnService on ACTION_SCREEN_ON /
-                            // OFF and at session start); battery saver
-                            // is the session config value. The 180 s
-                            // traffic rule stays the fallback for the
-                            // screen-on (or saver-off) case.
-                            !display_interactive && config.client.battery_saver,
-                            // 4.77: Doze is the direct version of the
-                            // same signal — it forces the idle cadence
-                            // regardless of traffic, independently of
-                            // the 4.73 proxy. Arrives via
-                            // PathControl::DeviceIdleMode (pushed by
-                            // BondedVpnService on
-                            // ACTION_DEVICE_IDLE_MODE_CHANGED and at
-                            // session start).
-                            device_idle_mode,
-                        );
+                            last_traffic,
+                            last_transport_change,
+                            live_path_indexes: &path_index_map.path_indexes(),
+                            transport_count: transports.len(),
+                        });
                         // Adaptive cadence: flip the interval when the
                         // idle state changes, consuming the fresh
                         // interval's immediate tick so a full period
                         // passes before the next ping.
-                        let idle_now = is_idle(
-                            last_traffic,
-                            last_transport_change,
-                            now,
-                        );
-                        if heartbeat_idle_now != heartbeat_idle {
-                            heartbeat_idle = heartbeat_idle_now;
-                            let period = if heartbeat_idle {
-                                IDLE_INTERVAL
-                            } else {
-                                HEARTBEAT_ACTIVE_INTERVAL
-                            };
-                            heartbeat = tokio::time::interval(period);
+                        if outcome.heartbeat_period_changed {
+                            heartbeat = tokio::time::interval(outcome.heartbeat_period);
                             heartbeat.set_missed_tick_behavior(
                                 tokio::time::MissedTickBehavior::Delay,
                             );
                             heartbeat.tick().await;
                             alog_info!(
                                 "Worker: heartbeat cadence changed idle={} period_secs={}",
-                                heartbeat_idle,
-                                period.as_secs()
+                                outcome.heartbeat_idle,
+                                outcome.heartbeat_period.as_secs()
                             );
                         }
-                        // Peer-share idle pacing (4.58): refresh on
+                        // Peer-share idle pacing (4.58): refreshed on
                         // every tick so the flag tracks the traffic
                         // idle state as well as display changes
                         // (which flip it immediately in the control
                         // arm above).
-                        peer_pacing_idle.store(
-                            !display_interactive && idle_now,
-                            Ordering::Relaxed,
-                        );
-                        // Battery saver: re-evaluate cellular parking
-                        // on every tick. Path-loss sites re-evaluate
-                        // immediately too (see reevaluate_auto_paused),
-                        // so this tick is the periodic backstop, not
-                        // the only trigger. Live path indexes come from
-                        // the map (direct paths only; relays have no
-                        // index).
+                        peer_pacing_idle.store(outcome.peer_pacing_idle, Ordering::Relaxed);
+                        // Battery saver: the tick re-evaluated
+                        // cellular parking. Sync flags every tick: a
+                        // structural republish between ticks can
+                        // restore a stale flag, and this is one cheap
+                        // pass over a handful of rows.
                         if config.client.battery_saver {
-                            reevaluate_auto_paused(
-                                true,
-                                idle_now,
-                                &path_index_map.path_indexes(),
-                                &path_addresses,
-                                &cellular_bind_addresses,
-                                &mut auto_paused_paths,
-                                &paused_paths,
-                                &worker_snapshot,
-                                &mut suppressed_paths,
-                                &supervisor_paths_tx,
-                            );
-                            // Sync flags every tick: a structural
-                            // republish between ticks can restore a
-                            // stale flag, and this is one cheap pass
-                            // over a handful of rows.
                             sync_paused_snapshot_flags(
                                 &worker_snapshot,
                                 &paused_paths,
-                                &auto_paused_paths,
+                                runtime.auto_paused_paths(),
                             );
                         }
                         // Overhead diagnostic: refresh per-path socket
@@ -4166,27 +3868,24 @@ fn start_android_session(
                         // they are re-pinged — and evicted if dead,
                         // then re-dialed by the supervisor — when
                         // traffic resumes and the fast cadence restarts.
-                        if transports.len() != last_transport_count {
-                            standby_ping_failures.clear();
-                            last_transport_count = transports.len();
+                        // A changed transport set is pinged in full
+                        // on this tick (the runtime reset its standby
+                        // timer to due-now) so a newly added standby
+                        // proves itself promptly instead of waiting
+                        // out a 60 s standby cadence. The loop's own
+                        // churn clock moves here, at the same point
+                        // the old count-change block sat — after the
+                        // wire counters, before the ping sends — so
+                        // the churn-aware idle gate sees the change
+                        // on the next tick, as before.
+                        if outcome.transport_set_changed {
                             last_transport_change = Instant::now();
-                            // A changed transport set is pinged in
-                            // full on this tick so a newly added
-                            // standby proves itself promptly instead
-                            // of waiting out a 60 s standby cadence.
-                            last_standby_ping = now - STANDBY_PING_INTERVAL;
                         }
                         // Standbys are pinged on this tick only when
-                        // active AND their 60 s cadence is due. The
-                        // timer resets here so the cadence is measured
-                        // from the last standby ping, not from session
-                        // start — idle stretches (where standbys are
-                        // not pinged at all) do not shift it.
-                        let ping_standbys =
-                            !heartbeat_idle && standby_ping_due(last_standby_ping, now);
-                        if ping_standbys {
-                            last_standby_ping = now;
-                        }
+                        // active AND their 60 s cadence is due (the
+                        // runtime owns the timer; idle stretches do
+                        // not shift it).
+                        let ping_standbys = outcome.ping_standbys;
                         let mut any_sent = false;
                         for (path_index, transport) in transports.iter_mut().enumerate() {
                             if path_index != active_index && !ping_standbys {
@@ -4201,7 +3900,11 @@ fn start_android_session(
                                     worker_wakeup_stats
                                         .heartbeat_pings_sent
                                         .fetch_add(1, Ordering::Relaxed);
-                                    standby_ping_failures.remove(&path_index);
+                                    runtime.note_ping_result(
+                                        path_index,
+                                        true,
+                                        path_index == active_index,
+                                    );
                                 }
                                 Err(err) => {
                                     alog_warn!(
@@ -4215,11 +3918,15 @@ fn start_android_session(
                                     // here exactly like direct standbys
                                     // (their expiry/closed-connection
                                     // retirement below still applies).
-                                    if path_index != active_index {
-                                        *standby_ping_failures
-                                            .entry(path_index)
-                                            .or_default() += 1;
-                                    }
+                                    // The runtime ignores active-path
+                                    // failures itself; the call is
+                                    // unconditional so the decision
+                                    // lives in one place.
+                                    runtime.note_ping_result(
+                                        path_index,
+                                        false,
+                                        path_index == active_index,
+                                    );
                                 }
                             }
                         }
@@ -4267,16 +3974,12 @@ fn start_android_session(
                             // supervisor for direct paths, which re-dials
                             // the path in place, and closes a relay leg
                             // so the peer runtime re-discovers it.)
-                            let standby_dead = standby_ping_failures
-                                .get(&index)
-                                .copied()
-                                .unwrap_or(0)
-                                >= 2;
+                            let standby_dead = runtime.standby_dead(index);
                             if !expired && !connection_closed && !standby_dead {
                                 continue;
                             }
                             if let Some(lost_path) = path_index_map.path_of(index) {
-                                let _ = path_lost_tx.send(lost_path);
+                                let _ = runtime.note_path_lost(lost_path);
                             }
                             last_transport_change = Instant::now();
                             let mut expired_transport = transports.remove(index);
@@ -4315,26 +4018,36 @@ fn start_android_session(
                             // Battery saver (4.61): transports were
                             // retired — re-evaluate parking immediately
                             // on path loss.
-                            reevaluate_auto_paused(
-                                config.client.battery_saver,
-                                is_idle(
-                                    last_traffic,
-                                    last_transport_change,
-                                    Instant::now(),
-                                ),
-                                &path_index_map.path_indexes(),
-                                &path_addresses,
-                                &cellular_bind_addresses,
-                                &mut auto_paused_paths,
-                                &paused_paths,
-                                &worker_snapshot,
-                                &mut suppressed_paths,
-                                &supervisor_paths_tx,
-                            );
+                            if runtime
+                                .reevaluate_parking(
+                                    is_idle(
+                                        last_traffic,
+                                        last_transport_change,
+                                        Instant::now(),
+                                    ),
+                                    &path_index_map.path_indexes(),
+                                )
+                                .auto_paused_changed
+                            {
+                                sync_paused_snapshot_flags(
+                                    &worker_snapshot,
+                                    &paused_paths,
+                                    runtime.auto_paused_paths(),
+                                );
+                            }
                         }
                     }
                 }
             }
+            // Session runtime (4.117 slice 4): stop the supervisor
+            // task. The cancel token alone cannot stop it mid-dial
+            // (a dial deadline is 30 s), so shutdown() aborts the
+            // task; the worker thread is joined before a new session
+            // starts, so no old supervisor can dial alongside the
+            // new session's. Every loop exit is a `break` to here
+            // (discovery returns are before the loop); the panic
+            // path relies on the tokio runtime drop, as before.
+            runtime.shutdown();
             alog_info!("Worker thread: exiting main loop");
         }); // end block_on
         })); // end catch_unwind
@@ -5162,10 +4875,7 @@ pub unsafe extern "C" fn bonded_ffi_decode_frame_metadata(
 
 #[cfg(test)]
 mod tests {
-    use super::cellular_path_indexes;
-    use super::compute_auto_paused;
     use super::demote_paused_paths;
-    use super::desired_auto_paused;
     use super::diff_path_addresses;
     use super::prefer_wireguard_first;
     use super::redundant_fan_out_targets;
@@ -7360,146 +7070,5 @@ mod tests {
             vec!["wireguard".to_owned(), "h3".to_owned()];
         prefer_wireguard_first(&mut already_first);
         assert_eq!(already_first, vec!["wireguard", "h3"]);
-    }
-
-    #[test]
-    fn auto_pause_parks_cellular_only_when_idle_with_non_cellular_up() {
-        use std::collections::HashSet;
-        let cellular: HashSet<usize> = [1].into_iter().collect();
-        assert_eq!(
-            compute_auto_paused(true, true, true, &cellular),
-            cellular,
-            "idle + wifi up parks cellular"
-        );
-        assert!(
-            compute_auto_paused(true, false, true, &cellular).is_empty(),
-            "traffic burst resumes cellular"
-        );
-        assert!(
-            compute_auto_paused(true, true, false, &cellular).is_empty(),
-            "wifi loss resumes cellular"
-        );
-        assert!(
-            compute_auto_paused(false, true, true, &cellular).is_empty(),
-            "battery saver off never parks"
-        );
-    }
-
-    #[test]
-    fn path_loss_clears_auto_pause_without_heartbeat_tick() {
-        // 4.61 (a): the worker re-evaluates parking on path loss, not
-        // just on heartbeat ticks. Given battery saver on, a parked
-        // cellular path, and a live Wi-Fi path, losing the Wi-Fi path
-        // clears the auto-pause set — even while the session is still
-        // idle, because `compute_auto_paused` returns empty whenever
-        // no non-cellular path is live, for any idle value. No
-        // heartbeat tick (and no idle flip) is involved.
-        use std::collections::{HashMap, HashSet};
-        let desired: HashMap<usize, String> = [
-            (0, "192.168.1.250".to_owned()),
-            (1, "192.0.0.4".to_owned()),
-        ]
-        .into_iter()
-        .collect();
-        let cellular: HashSet<String> = ["192.0.0.4".to_owned()].into_iter().collect();
-        // Before the loss: idle, Wi-Fi up — cellular is parked.
-        let parked = desired_auto_paused(true, true, &[0, 1], &desired, &cellular);
-        assert_eq!(
-            parked,
-            [1].into_iter().collect::<HashSet<usize>>(),
-            "idle + wifi up parks cellular path 1"
-        );
-        // The Wi-Fi path is lost; only cellular remains live. The
-        // recompute clears parking even though the session is still
-        // idle — no non-cellular path is left to justify parking.
-        let cleared = desired_auto_paused(true, true, &[1], &desired, &cellular);
-        assert!(
-            cleared.is_empty(),
-            "losing wifi must clear parking without a tick: got {cleared:?}"
-        );
-        // Losing the cellular path instead leaves nothing to park.
-        let no_cellular = desired_auto_paused(true, true, &[0], &desired, &cellular);
-        assert!(
-            no_cellular.is_empty(),
-            "no live cellular path means nothing to park: got {no_cellular:?}"
-        );
-        // A non-cellular path still up keeps parking while idle.
-        let still_parked = desired_auto_paused(true, true, &[0, 1], &desired, &cellular);
-        assert_eq!(
-            still_parked,
-            [1].into_iter().collect::<HashSet<usize>>(),
-            "wifi still up keeps cellular parked"
-        );
-    }
-
-    #[test]
-    fn suppressed_paths_cover_dead_cellular_paths_while_parked() {
-        // 4.64: the suppression set is computed from the park
-        // condition, NOT the live auto-pause set. A dead cellular
-        // path (not in the live set) is suppressed exactly when a
-        // live one would be parked — otherwise the supervisor keeps
-        // re-dialing it every 60 s while the saver parked it.
-        use std::collections::{HashMap, HashSet};
-        use super::desired_suppressed_paths;
-        let desired: HashMap<usize, String> = [
-            (0, "192.168.1.250".to_owned()),
-            (1, "192.0.0.4".to_owned()),
-        ]
-        .into_iter()
-        .collect();
-        let cellular: HashSet<String> = ["192.0.0.4".to_owned()].into_iter().collect();
-        let suppressed: HashSet<usize> = [1].into_iter().collect();
-        // Idle, Wi-Fi up, cellular DEAD (only path 0 live): the
-        // live auto-pause set is empty (nothing live to park) but
-        // suppression still covers the dead cellular path 1.
-        assert_eq!(
-            desired_suppressed_paths(true, true, &[0], &desired, &cellular),
-            suppressed,
-            "dead cellular path is suppressed while wifi is up and idle"
-        );
-        assert!(
-            desired_auto_paused(true, true, &[0], &desired, &cellular).is_empty(),
-            "the live set is empty for a dead path — suppression is not the live set"
-        );
-        // Same condition with cellular live: both sets agree.
-        assert_eq!(
-            desired_suppressed_paths(true, true, &[0, 1], &desired, &cellular),
-            suppressed
-        );
-        // Traffic burst clears suppression (park condition lifts).
-        assert!(
-            desired_suppressed_paths(true, false, &[0], &desired, &cellular).is_empty(),
-            "traffic burst resumes re-dial"
-        );
-        // Wi-Fi loss clears suppression (no non-cellular path up).
-        assert!(
-            desired_suppressed_paths(true, true, &[1], &desired, &cellular).is_empty(),
-            "losing wifi resumes re-dial of cellular"
-        );
-        // Battery saver off: nothing suppressed.
-        assert!(
-            desired_suppressed_paths(false, true, &[0], &desired, &cellular).is_empty(),
-            "battery saver off never suppresses"
-        );
-    }
-
-    #[test]
-    fn cellular_path_indexes_match_on_bind_address() {
-        use std::collections::{HashMap, HashSet};
-        let desired: HashMap<usize, String> = [
-            (0, "192.168.1.250".to_owned()),
-            (1, "192.0.0.4".to_owned()),
-        ]
-        .into_iter()
-        .collect();
-        let cellular: HashSet<String> = ["192.0.0.4".to_owned()].into_iter().collect();
-        assert_eq!(
-            cellular_path_indexes(&desired, &cellular),
-            [1].into_iter().collect::<HashSet<usize>>()
-        );
-        assert!(
-            cellular_path_indexes(&desired, &HashSet::new()).is_empty(),
-            "no cellular addresses means no cellular path"
-        );
     }
 }

@@ -59,7 +59,9 @@ pub mod mint_invite;
 pub mod peer_discovery;
 pub mod peer_listener;
 pub mod peer_runtime;
+pub mod path_supervisor;
 pub mod platform;
+pub mod session_runtime;
 
 #[cfg(test)]
 mod client_integration;
