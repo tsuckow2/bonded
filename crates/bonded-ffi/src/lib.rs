@@ -96,54 +96,165 @@ fn set_traffic_mode_engine(json: &str) {
     }
 }
 
-/// Live per-transport grades from the Dart grader (4.50), in snapshot
-/// paths-list order (one entry per transport vec index, `null` when a
-/// path has no grade yet). The Dart UI pushes the current grades on
-/// its existing 1 s poll tick; the worker reads them on the packet
-/// path, so the best-transport mode ranks on the grades the user sees
-/// on the Paths card. Not `#[cfg(android)]`-gated: the session tests
-/// exercise it on Linux too.
-static PATH_GRADES: std::sync::RwLock<Vec<Option<u8>>> =
-    std::sync::RwLock::new(Vec::new());
-
-/// Replace the live grades from the JSON array the UI hands over.
-/// Malformed JSON clears the grades rather than keeping stale ones —
-/// best transport then ranks on RTT/loss until the next good push.
-fn set_path_grades(json: &str) {
-    let grades: Vec<Option<u8>> = serde_json::from_str(json).unwrap_or_default();
-    if let Ok(mut guard) = PATH_GRADES.write() {
-        *guard = grades.clone();
-    }
-    // Dual-run (4.117 slice 1): compare the pushed Dart grades
-    // against the core grades from the same samples. Log only —
-    // Dart stays authoritative.
-    dual_run_compare(&grades);
+/// Per-session grade ownership (4.117 slice 2).
+///
+/// Grades live on the session handle ([`AndroidSessionHandle::grades`]),
+/// never in a process global: two concurrent sessions can never share
+/// grades, and a new session starts ungraded. The core grade function
+/// (`bonded_core::grade::PathGradeTracker`, slice 1) is the single
+/// producer — Dart stopped pushing grades (the `set_path_grades`
+/// push path and the slice-1 dual-run comparison are gone with it),
+/// and the UI reads grades from the snapshot JSON instead.
+///
+/// Keys are path identities, not vec positions (the vec-position
+/// confusion that put the wrong leg's grade on a renewed leg, v371):
+/// direct paths by supervisor path index (stable across re-dial —
+/// the supervisor re-dials in place and the index is reused when the
+/// interface returns), peer-relay legs by the stable per-leg id
+/// (4.114, `ClientTransport::peer_leg_id`) — a renewed leg gets a
+/// NEW id, so it starts ungraded instead of inheriting the old
+/// leg's grade. The 4.86 exploration prior (insufficient data
+/// grades 99) is preserved exactly: it lives in the core tracker.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum GradeKey {
+    /// Direct path, keyed by supervisor path index.
+    Direct(usize),
+    /// Peer-relay leg, keyed by its stable per-leg id (4.114).
+    PeerRelay(u64),
 }
 
-/// Snapshot the live grades for one packet's pin decision. Cloned
-/// under a read lock so the worker never holds the lock while
-/// ordering; grade pushes are once a second and the table is tiny.
-fn path_grades_snapshot() -> Vec<Option<u8>> {
-    PATH_GRADES
-        .read()
-        .map(|guard| guard.clone())
-        .unwrap_or_default()
+/// Identity key for one path stat's grade tracker, or `None` when
+/// the stat carries neither a path index nor a leg id (never
+/// happens for a live transport: direct paths always have an
+/// index, peer relays always have a leg id).
+fn grade_key_for_stat(stat: &AndroidPathStat) -> Option<GradeKey> {
+    match (stat.path_index, stat.leg_id) {
+        (Some(index), _) => Some(GradeKey::Direct(index)),
+        (None, Some(leg_id)) => Some(GradeKey::PeerRelay(leg_id)),
+        (None, None) => None,
+    }
+}
+
+/// One session's grade trackers: one [`PathGradeTracker`] per path
+/// identity, fed from the snapshot stream on the poll tick (see
+/// [`get_session_snapshot_json`]). A fresh store is created per
+/// session start, so no grade state carries across sessions.
+/// Not `#[cfg(android)]`-gated: the session tests exercise it on
+/// Linux too.
+#[derive(Default)]
+struct SessionGrades {
+    trackers: std::collections::HashMap<GradeKey, bonded_core::grade::PathGradeTracker>,
+    last_poll: Option<Instant>,
+    last_connected_at_ms: u64,
+}
+
+impl SessionGrades {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    /// Feed one snapshot into the per-path trackers. Only
+    /// connected snapshots are graded — Dart's tracker ignored the
+    /// rest too. The interval is the time since the previous
+    /// snapshot fetch (the home-screen poll cadence, ~1 s),
+    /// matching the cadence the core function was validated
+    /// against in slice 1.
+    fn feed(&mut self, snapshot: &AndroidSessionSnapshot) {
+        let now = Instant::now();
+        let dt_ms = match self.last_poll {
+            Some(prev) => now.saturating_duration_since(prev).as_millis() as u64,
+            None => 0,
+        };
+        self.last_poll = Some(now);
+        self.feed_with_dt(snapshot, dt_ms);
+    }
+
+    /// [`feed`] with an explicit interval (tests: deterministic
+    /// 1 s cadence without sleeping between snapshots).
+    fn feed_with_dt(&mut self, snapshot: &AndroidSessionSnapshot, dt_ms: u64) {
+        if snapshot.state != "connected" {
+            return;
+        }
+        if snapshot.connected_at_ms != self.last_connected_at_ms {
+            self.trackers.clear();
+            self.last_connected_at_ms = snapshot.connected_at_ms;
+        }
+        let keys: Vec<Option<GradeKey>> = snapshot
+            .path_stats
+            .iter()
+            .map(grade_key_for_stat)
+            .collect();
+        let present: std::collections::HashSet<GradeKey> =
+            keys.iter().flatten().copied().collect();
+        for (key, tracker) in self.trackers.iter_mut() {
+            if !present.contains(key) {
+                tracker.mark_absent();
+            }
+        }
+        for (key, stat) in keys.iter().zip(snapshot.path_stats.iter()) {
+            let Some(key) = key else {
+                continue;
+            };
+            let tracker = self.trackers.entry(*key).or_default();
+            tracker.record(&bonded_core::grade::PathSample {
+                dt_ms,
+                rtt_ms: stat.last_rtt_ms,
+                active: stat.active,
+                quic_ping_frames: stat.quic_ping_frames,
+                quic_lost_packets: stat.quic_lost_packets,
+                quic_sent_packets: stat.quic_sent_packets,
+                inbound_bytes: stat.inbound_bytes,
+                outbound_bytes: stat.outbound_bytes,
+            });
+        }
+    }
+
+    /// The grade for one path stat's identity, or `None` when the
+    /// path has no samples yet (a leg that just appeared — a
+    /// renewed leg included — has no grade until its first fed
+    /// sample; it never inherits another leg's grade).
+    fn grade_for_stat(&self, stat: &AndroidPathStat) -> Option<bonded_core::grade::Grade> {
+        let key = grade_key_for_stat(stat)?;
+        self.trackers.get(&key).and_then(|tracker| tracker.grade())
+    }
+
+    /// Grades in snapshot path order, for serialization
+    /// ([`snapshot_json`]) and the packet path ([`path_signals`]).
+    fn grades_in_order(
+        &self,
+        path_stats: &[AndroidPathStat],
+    ) -> Vec<Option<bonded_core::grade::Grade>> {
+        path_stats
+            .iter()
+            .map(|stat| self.grade_for_stat(stat))
+            .collect()
+    }
+
+    /// Grade totals in snapshot path order, for the packet path.
+    fn totals_in_order(&self, path_stats: &[AndroidPathStat]) -> Vec<Option<u8>> {
+        self.grades_in_order(path_stats)
+            .iter()
+            .map(|grade| grade.map(|grade| grade.total))
+            .collect()
+    }
 }
 
 /// Build the per-transport signals for one packet's pin decision
 /// (4.52): RTT from the last heartbeat pong (0 = none measured yet),
 /// QUIC loss rate from the cumulative counters (none while sent is
-/// zero, or for transports that cannot observe loss), and the live
-/// Dart grade by vec index. The snapshot's `path_stats` are in
-/// transport vec-index order (see `publish_path_stats`), so index
-/// `i` is transport `i`; a snapshot shorter than the transport set
-/// pads with the all-unknown signal.
+/// zero, or for transports that cannot observe loss), and the
+/// session's live grade by vec index (fed from the snapshot stream
+/// into the session's [`SessionGrades`]; see [`path_signals`] call
+/// sites). The snapshot's `path_stats` are in transport vec-index
+/// order (see `publish_path_stats`), so index `i` is transport `i`;
+/// a snapshot shorter than the transport set pads with the
+/// all-unknown signal.
 fn path_signals(
     snapshot: &Arc<Mutex<AndroidSessionSnapshot>>,
+    grades: &[Option<u8>],
     count: usize,
 ) -> Vec<bonded_core::traffic_mode::PathSignal> {
     use bonded_core::traffic_mode::PathSignal;
-    let grades = path_grades_snapshot();
     let snapshot = snapshot
         .lock()
         .expect("android session snapshot lock poisoned");
@@ -439,175 +550,6 @@ macro_rules! alog_warn  { ($($arg:tt)*) => { eprintln!("[bonded-ffi] WARN: {}", 
 #[allow(unused_macros)]
 macro_rules! alog_error { ($($arg:tt)*) => { eprintln!("[bonded-ffi] ERROR: {}", format!($($arg)*)); } }
 
-/// Dual-run grade comparison (4.117 slice 1).
-///
-/// The core grade function (`bonded_core::grade`) is proven against
-/// the Dart grader by running both on the same snapshot stream and
-/// logging any disagreement. Dart stays authoritative: a mismatch
-/// is a log line only — it never crashes, never overrides the Dart
-/// grades in `PATH_GRADES`, and never changes best-transport
-/// ranking. `grade_scoring.dart` / `transport_grade.dart` are the
-/// dual-run reference source; this module ports their rules
-/// exactly (including the 4.86 exploration prior: insufficient
-/// data grades 99).
-///
-/// How the two runs stay aligned: Dart's home screen fetches the
-/// snapshot, records it into its tracker, then pushes the grades
-/// computed from that same snapshot. The FFI mirrors that order:
-/// `get_session_snapshot_json` feeds the snapshot into the core
-/// trackers ([`dual_run_feed`]), and `set_path_grades` compares
-/// the pushed Dart grades against the core grades from those same
-/// samples ([`dual_run_compare`]).
-///
-/// The core trackers are keyed exactly like Dart's
-/// `gradeKeysForPaths` (`session_status.dart`): direct paths by
-/// supervisor index (`d{index}`), peer-relay legs by peer id +
-/// kind + 1-based leg number within the peer
-/// (`r{peer}:{kind}:{leg}`). A new `connected_at_ms` resets them,
-/// like Dart's `beginSession`; a path absent from a snapshot loses
-/// its baseline, like Dart's gap branch. A push whose length does
-/// not match the last snapshot's path list (e.g. the session-start
-/// clear) is skipped, not compared: it carries no grade for the
-/// current snapshot shape.
-#[derive(Default)]
-struct DualRunGrades {
-    trackers: std::collections::HashMap<String, bonded_core::grade::PathGradeTracker>,
-    last_keys: Vec<String>,
-    last_poll: Option<Instant>,
-    last_connected_at_ms: u64,
-}
-
-static DUAL_RUN_GRADES: OnceLock<Mutex<DualRunGrades>> = OnceLock::new();
-
-fn dual_run_grades() -> &'static Mutex<DualRunGrades> {
-    DUAL_RUN_GRADES.get_or_init(|| Mutex::new(DualRunGrades::default()))
-}
-
-/// Grade keys for a snapshot's paths, mirroring Dart's
-/// `gradeKeysForPaths`: direct paths by supervisor index, peer
-/// legs numbered per peer in snapshot order (matching the leg
-/// numbers the Peer connections card shows).
-fn dual_run_grade_keys(path_stats: &[AndroidPathStat]) -> Vec<String> {
-    let mut leg_number: std::collections::HashMap<String, usize> =
-        std::collections::HashMap::new();
-    path_stats
-        .iter()
-        .map(|stat| match stat.path_index {
-            Some(index) => format!("d{index}"),
-            None => {
-                let peer = stat.peer_id.clone().unwrap_or_default();
-                let leg = {
-                    let count = leg_number.entry(peer).or_insert(0);
-                    *count += 1;
-                    *count
-                };
-                format!(
-                    "r{}:{}:{}",
-                    stat.peer_id.as_deref().unwrap_or("?"),
-                    stat.kind,
-                    leg
-                )
-            }
-        })
-        .collect()
-}
-
-/// Feed one snapshot into the core dual-run trackers. Only
-/// connected snapshots are graded — Dart's tracker ignores the
-/// rest too. The interval is the time since the previous snapshot
-/// fetch (the home-screen poll cadence, ~1 s), matching Dart's
-/// wall-clock `dt` between `record` calls.
-fn dual_run_feed(snapshot: &AndroidSessionSnapshot) {
-    if snapshot.state != "connected" {
-        return;
-    }
-    let Ok(mut state) = dual_run_grades().lock() else {
-        return;
-    };
-    let now = Instant::now();
-    let dt_ms = match state.last_poll {
-        Some(prev) => now.saturating_duration_since(prev).as_millis() as u64,
-        None => 0,
-    };
-    state.last_poll = Some(now);
-    if snapshot.connected_at_ms != state.last_connected_at_ms {
-        state.trackers.clear();
-        state.last_connected_at_ms = snapshot.connected_at_ms;
-    }
-    let keys = dual_run_grade_keys(&snapshot.path_stats);
-    let absent: Vec<String> = state
-        .trackers
-        .keys()
-        .filter(|key| !keys.contains(key))
-        .cloned()
-        .collect();
-    for key in absent {
-        if let Some(tracker) = state.trackers.get_mut(&key) {
-            tracker.mark_absent();
-        }
-    }
-    for (key, stat) in keys.iter().zip(snapshot.path_stats.iter()) {
-        let tracker = state.trackers.entry(key.clone()).or_default();
-        tracker.record(&bonded_core::grade::PathSample {
-            dt_ms,
-            rtt_ms: stat.last_rtt_ms,
-            active: stat.active,
-            quic_ping_frames: stat.quic_ping_frames,
-            quic_lost_packets: stat.quic_lost_packets,
-            quic_sent_packets: stat.quic_sent_packets,
-            inbound_bytes: stat.inbound_bytes,
-            outbound_bytes: stat.outbound_bytes,
-        });
-    }
-    state.last_keys = keys;
-}
-
-/// Compare the Dart grades just pushed against the core grades
-/// from the same samples. Logs every mismatch (never crashes,
-/// never overrides). Skipped when the push does not match the
-/// last snapshot's path list.
-fn dual_run_compare(dart_grades: &[Option<u8>]) {
-    let Ok(state) = dual_run_grades().lock() else {
-        return;
-    };
-    if dart_grades.len() != state.last_keys.len() {
-        return;
-    }
-    for (index, key) in state.last_keys.iter().enumerate() {
-        let core = state.trackers.get(key).and_then(|tracker| tracker.grade());
-        let dart = dart_grades[index];
-        match (core, dart) {
-            (Some(core), Some(dart)) if core.total != dart => {
-                alog_warn!(
-                    "dual-run grade mismatch (4.117 slice 1): path {} key {} core={} dart={} is_prior={}",
-                    index,
-                    key,
-                    core.total,
-                    dart,
-                    core.is_prior
-                );
-            }
-            (Some(core), None) => {
-                alog_warn!(
-                    "dual-run grade mismatch (4.117 slice 1): path {} key {} core={} dart=none is_prior={}",
-                    index,
-                    key,
-                    core.total,
-                    core.is_prior
-                );
-            }
-            (None, Some(dart)) => {
-                alog_warn!(
-                    "dual-run grade mismatch (4.117 slice 1): path {} key {} core=none dart={}",
-                    index,
-                    key,
-                    dart
-                );
-            }
-            _ => {}
-        }
-    }
-}
 
 /// Ask the stored VpnService to protect `fd` so the socket bypasses the VPN.
 #[cfg(target_os = "android")]
@@ -747,6 +689,11 @@ struct AndroidSessionHandle {
     outbound_tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
     inbound_queue: Arc<Mutex<VecDeque<Vec<u8>>>>,
     snapshot: Arc<Mutex<AndroidSessionSnapshot>>,
+    /// Per-session grade store (4.117 slice 2): the core trackers
+    /// for this session's paths, owned here so two concurrent
+    /// sessions can never share grades. Created fresh per session
+    /// start; the worker holds a second clone for the packet path.
+    grades: Arc<Mutex<SessionGrades>>,
     path_control_tx: tokio::sync::mpsc::UnboundedSender<PathControl>,
     cancel_token: CancellationToken,
     worker: Option<JoinHandle<()>>,
@@ -1022,7 +969,46 @@ fn escape_json(value: &str) -> String {
         .replace('\r', "\\r")
 }
 
-fn snapshot_json(snapshot: &AndroidSessionSnapshot) -> String {
+/// Serialize one path's grade (4.117 slice 2) for the snapshot
+/// JSON. The sub-scores and the measurements behind them ride
+/// along so the UI's grade detail view stays explainable without
+/// computing grades itself. Scores are JSON numbers or `null`
+/// when the component has no data yet — never a fabricated 0.
+fn grade_json(grade: &bonded_core::grade::Grade) -> String {
+    fn score(value: Option<f64>) -> String {
+        value
+            .map(|score| score.to_string())
+            .unwrap_or_else(|| "null".to_owned())
+    }
+    fn bucket(value: Option<usize>) -> String {
+        value
+            .map(|bucket| bucket.to_string())
+            .unwrap_or_else(|| "null".to_owned())
+    }
+    format!(
+        "{{\"total\":{},\"letter\":\"{}\",\"latencyScore\":{},\"stabilityScore\":{},\"lossScore\":{},\"bandwidthScore\":{},\"isPrior\":{},\"sampledMs\":{},\"sampleCount\":{},\"rttBucket\":{},\"flapEvents\":{},\"lostPackets\":{},\"sentPackets\":{},\"activeWindows\":{},\"saturatedWindows\":{}}}",
+        grade.total,
+        grade.letter,
+        score(grade.latency_score),
+        score(grade.stability_score),
+        score(grade.loss_score),
+        score(grade.bandwidth_score),
+        grade.is_prior,
+        grade.sampled_ms,
+        grade.sample_count,
+        bucket(grade.rtt_bucket),
+        grade.flap_events,
+        grade.lost_total,
+        grade.sent_total,
+        grade.active_intervals,
+        grade.saturated_intervals,
+    )
+}
+
+fn snapshot_json(
+    snapshot: &AndroidSessionSnapshot,
+    grades: &[Option<bonded_core::grade::Grade>],
+) -> String {
     let last_error = snapshot
         .last_error
         .as_ref()
@@ -1052,7 +1038,8 @@ fn snapshot_json(snapshot: &AndroidSessionSnapshot) -> String {
     let paths = snapshot
         .path_stats
         .iter()
-        .map(|stat| {
+        .enumerate()
+        .map(|(index, stat)| {
             let path_index = stat
                 .path_index
                 .map(|index| index.to_string())
@@ -1106,8 +1093,18 @@ fn snapshot_json(snapshot: &AndroidSessionSnapshot) -> String {
                 .quic_sent_packets
                 .map(|packets| packets.to_string())
                 .unwrap_or_else(|| "null".to_owned());
+            // The session's core-computed grade for this path
+            // (4.117 slice 2), or `null` when the path has no
+            // samples yet. New field — existing fields are
+            // untouched. A grade list shorter than the path list
+            // (a caller that did not feed) reads as ungraded.
+            let grade = grades
+                .get(index)
+                .and_then(|grade| grade.as_ref())
+                .map(grade_json)
+                .unwrap_or_else(|| "null".to_owned());
             format!(
-                "{{\"pathIndex\":{},\"kind\":\"{}\",\"active\":{},\"paused\":{},\"outboundBytes\":{},\"inboundBytes\":{},\"wireTxBytes\":{},\"wireRxBytes\":{},\"quicPingFrames\":{},\"quicLostPackets\":{},\"quicLostBytes\":{},\"quicSentPackets\":{},\"lastRttMs\":{},\"serverSeenAddress\":{},\"networkAsnOrg\":{},\"networkPtr\":{},\"peerId\":{},\"peerDeviceName\":{}}}",
+                "{{\"pathIndex\":{},\"kind\":\"{}\",\"active\":{},\"paused\":{},\"outboundBytes\":{},\"inboundBytes\":{},\"wireTxBytes\":{},\"wireRxBytes\":{},\"quicPingFrames\":{},\"quicLostPackets\":{},\"quicLostBytes\":{},\"quicSentPackets\":{},\"lastRttMs\":{},\"serverSeenAddress\":{},\"networkAsnOrg\":{},\"networkPtr\":{},\"peerId\":{},\"peerDeviceName\":{},\"grade\":{}}}",
                 path_index,
                 escape_json(&stat.kind),
                 stat.active,
@@ -1126,6 +1123,7 @@ fn snapshot_json(snapshot: &AndroidSessionSnapshot) -> String {
                 network_ptr,
                 peer_id,
                 peer_device_name,
+                grade,
             )
         })
         .collect::<Vec<_>>()
@@ -2025,10 +2023,12 @@ fn start_android_session(
     // pinned under a stale or empty engine.
     set_traffic_mode_engine(traffic_rules_json);
 
-    // Grades (4.52): a new session starts with no grades — the
-    // previous session's grades must not rank this session's paths
-    // before the UI's first poll-tick push lands.
-    set_path_grades("[]");
+    // Grades (4.117 slice 2): a new session starts with no grades —
+    // the per-session store below is created fresh, so the previous
+    // session's grades can never rank this session's paths. The
+    // core trackers are the single producer; nothing is pushed.
+    let grades = Arc::new(Mutex::new(SessionGrades::new()));
+    let worker_grades = Arc::clone(&grades);
 
     let (outbound_tx, mut outbound_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
     let inbound_queue = Arc::new(Mutex::new(VecDeque::new()));
@@ -3380,8 +3380,10 @@ fn start_android_session(
                                 //
                                 // Signals (4.52): the live per-path
                                 // signals — heartbeat RTT, QUIC loss,
-                                // and the Dart grades pushed on the
-                                // 1 s poll tick — so best-transport and
+                                // and the session's core-computed
+                                // grades (4.117 slice 2: fed from the
+                                // snapshot stream into the session's
+                                // grade store) — so best-transport and
                                 // lowest-latency have something to rank
                                 // on. The default mode ignores them.
                                 //
@@ -3407,12 +3409,32 @@ fn start_android_session(
                                 // another mode never reaches the
                                 // table — the engine's order stands.
                                 let engine = traffic_mode_engine_snapshot();
+                                // Grade totals for this packet's pin
+                                // decision, from the session's grade
+                                // store (no locks held into the pin
+                                // call: the snapshot guard is dropped
+                                // before the store is read).
+                                let grade_totals = {
+                                    let stats = worker_snapshot
+                                        .lock()
+                                        .expect("android session snapshot lock poisoned")
+                                        .path_stats
+                                        .clone();
+                                    worker_grades
+                                        .lock()
+                                        .map(|store| store.totals_in_order(&stats))
+                                        .unwrap_or_default()
+                                };
                                 let pin = adaptive_flows.pin_for_packet(
                                     &engine,
                                     &packet,
                                     transports.len(),
                                     active_index,
-                                    &path_signals(&worker_snapshot, transports.len()),
+                                    &path_signals(
+                                        &worker_snapshot,
+                                        &grade_totals,
+                                        transports.len(),
+                                    ),
                                     adaptive_epoch.elapsed().as_millis() as u64,
                                 );
                                 // Redundant (4.54): a flow in this mode
@@ -4334,6 +4356,7 @@ fn start_android_session(
         outbound_tx,
         inbound_queue,
         snapshot,
+        grades,
         path_control_tx,
         cancel_token,
         worker: Some(worker),
@@ -4358,12 +4381,19 @@ fn get_session_snapshot_json() -> Option<String> {
                 .lock()
                 .expect("android session snapshot lock poisoned")
                 .clone();
-            // Dual-run (4.117 slice 1): feed the snapshot into the
-            // core grade trackers so `set_path_grades` can compare
-            // the Dart grades against the core grades from the same
-            // samples. Log only; Dart stays authoritative.
-            dual_run_feed(&snapshot);
-            snapshot_json(&snapshot)
+            // Per-session grades (4.117 slice 2): feed this snapshot
+            // into the session's core trackers, then serialize the
+            // grades with it. The core function is the single
+            // producer; the UI reads grades from the snapshot.
+            let grades = handle
+                .grades
+                .lock()
+                .map(|mut store| {
+                    store.feed(&snapshot);
+                    store.grades_in_order(&snapshot.path_stats)
+                })
+                .unwrap_or_default();
+            snapshot_json(&snapshot, &grades)
         })
 }
 
@@ -5023,29 +5053,6 @@ pub extern "system" fn Java_com_bonded_bonded_1app_BondedVpnService_nativeUpdate
     1
 }
 
-/// Live per-transport grades update (4.52): hands the running worker
-/// the Dart grader's current grades (JSON array, one entry per
-/// transport vec index, `null` when a path has no grade yet) without
-/// restarting the session. The worker picks the snapshot up on its
-/// next packet. Always returns true — malformed JSON clears the
-/// grades inside `set_path_grades`, so there is no failure to
-/// report; best transport then ranks on RTT/loss until the next
-/// good push.
-#[cfg(target_os = "android")]
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_bonded_bonded_1app_BondedVpnService_nativeUpdatePathGrades(
-    mut env: jni::JNIEnv,
-    _obj: jni::objects::JObject,
-    path_grades_json: jni::objects::JString,
-) -> jni::sys::jboolean {
-    let path_grades_json: String = match env.get_string(&path_grades_json) {
-        Ok(value) => value.into(),
-        Err(_) => return 0,
-    };
-    set_path_grades(&path_grades_json);
-    1
-}
-
 /// In-app QUIC handshake probe (diagnostics): dials one production-shaped
 /// QUIC session connection using the same protect / network-bind
 /// callbacks as a live session, from a dedicated thread + runtime (the
@@ -5316,7 +5323,7 @@ mod tests {
             ],
             interception: None,
         };
-        let json = super::snapshot_json(&snapshot);
+        let json = super::snapshot_json(&snapshot, &[]);
         assert!(
             json.contains("\"heartbeatPingsSent\":42"),
             "heartbeat pings missing: {json}"
@@ -5436,7 +5443,7 @@ mod tests {
             ],
             interception: None,
         };
-        let json = super::snapshot_json(&snapshot);
+        let json = super::snapshot_json(&snapshot, &[]);
         assert!(
             json.contains("\"networkAsnOrg\":\"GOOGLE - Google LLC\""),
             "path should carry its ASN org name: {json}"
@@ -5512,7 +5519,7 @@ mod tests {
             }],
             interception: None,
         };
-        let json = super::snapshot_json(&snapshot);
+        let json = super::snapshot_json(&snapshot, &[]);
         assert!(
             json.contains("\"peerDeviceName\":\"Pixel 7a\""),
             "relay path should carry its provider name: {json}"
@@ -5680,95 +5687,56 @@ mod tests {
         );
     }
 
-    #[test]
-    fn dual_run_grade_keys_match_dart() {
-        // 4.117 slice 1: the dual-run comparison is only meaningful
-        // if the FFI keys its core trackers exactly like Dart's
-        // `gradeKeysForPaths` (session_status.dart). Direct paths
-        // by supervisor index; peer legs by peer id + kind + the
-        // 1-based leg number within the peer (4.108: two legs to
-        // one peer must not share one grade state).
-        use super::AndroidPathStat;
-        fn stat(path_index: Option<usize>, kind: &str, peer_id: Option<&str>) -> AndroidPathStat {
-            AndroidPathStat {
-                path_index,
-                kind: kind.to_owned(),
-                active: true,
-                paused: false,
-                outbound_bytes: 0,
-                inbound_bytes: 0,
-                wire_tx_bytes: None,
-                wire_rx_bytes: None,
-                quic_ping_frames: None,
-                quic_lost_packets: None,
-                quic_lost_bytes: None,
-                quic_sent_packets: None,
-                last_rtt_ms: 0,
-                server_seen_address: None,
-                network_asn_org: None,
-                network_ptr_hostname: None,
-                peer_id: peer_id.map(str::to_owned),
-                leg_id: None,
-                peer_device_name: None,
-            }
+    use super::AndroidPathStat;
+    use super::AndroidSessionSnapshot;
+    use super::PeerShareRelayStats;
+    use super::SessionGrades;
+    use super::SessionWakeupStats;
+    use std::sync::Arc;
+
+    /// Shared builders for the per-session grade tests below: a
+    /// path stat carrying only the fields grading reads, and a
+    /// connected snapshot holding a list of them.
+    fn grade_test_stat(
+        path_index: Option<usize>,
+        leg_id: Option<u64>,
+        peer_id: Option<&str>,
+        rtt_ms: u64,
+        in_bytes: u64,
+    ) -> AndroidPathStat {
+        AndroidPathStat {
+            path_index,
+            kind: if peer_id.is_some() {
+                "PeerRelay".to_owned()
+            } else {
+                "QUIC".to_owned()
+            },
+            active: true,
+            paused: false,
+            outbound_bytes: 0,
+            inbound_bytes: in_bytes,
+            wire_tx_bytes: None,
+            wire_rx_bytes: None,
+            quic_ping_frames: None,
+            quic_lost_packets: None,
+            quic_lost_bytes: None,
+            quic_sent_packets: None,
+            last_rtt_ms: rtt_ms,
+            server_seen_address: None,
+            network_asn_org: None,
+            network_ptr_hostname: None,
+            peer_id: peer_id.map(str::to_owned),
+            leg_id,
+            peer_device_name: None,
         }
-        let keys = super::dual_run_grade_keys(&[
-            stat(Some(0), "h3", None),
-            stat(Some(3), "ws", None),
-            stat(None, "PeerRelay", Some("abcdef12")),
-            stat(None, "PeerRelay", Some("abcdef12")),
-            stat(None, "h3", Some("abcdef12")),
-        ]);
-        // Leg numbers count per peer, not per kind (Dart's
-        // `gradeKeysForPaths` keys its counter by peer id only):
-        // the h3 leg to the same peer is leg 3, not leg 1.
-        assert_eq!(
-            keys,
-            vec![
-                "d0",
-                "d3",
-                "rabcdef12:PeerRelay:1",
-                "rabcdef12:PeerRelay:2",
-                "rabcdef12:h3:3",
-            ]
-        );
     }
 
-    #[test]
-    fn path_grades_parse_and_signal_build() {
-        use super::AndroidPathStat;
-        use super::AndroidSessionSnapshot;
-        use super::PeerShareRelayStats;
-        use super::SessionWakeupStats;
-        use std::sync::Arc;
-
-        // Serialize with the session tests (4.101): they clear the
-        // process-global PATH_GRADES through start_android_session,
-        // and one of them clearing the grades between this test's
-        // set and assert failed it intermittently. See
-        // SESSION_TEST_LOCK.
-        let _guard = session_test_lock();
-
-        // Grade JSON is a bare array in snapshot paths-list order:
-        // one grade total (0–100) per transport vec index, null
-        // when the path has no grade yet.
-        super::set_path_grades("[84,null,71]");
-        assert_eq!(
-            super::path_grades_snapshot(),
-            vec![Some(84), None, Some(71)]
-        );
-        // Malformed JSON clears the grades instead of keeping stale
-        // ones — best transport then ranks on RTT/loss.
-        super::set_path_grades("{not json");
-        assert!(super::path_grades_snapshot().is_empty());
-        super::set_path_grades("[84,null]");
-        assert_eq!(super::path_grades_snapshot(), vec![Some(84), None]);
-
-        let snapshot = Arc::new(std::sync::Mutex::new(AndroidSessionSnapshot {
+    fn grade_test_snapshot(path_stats: Vec<AndroidPathStat>) -> AndroidSessionSnapshot {
+        AndroidSessionSnapshot {
             state: "connected".to_owned(),
             server_address: "example.test:443".to_owned(),
             active_transport: "QUIC".to_owned(),
-            transport_count: 2,
+            transport_count: path_stats.len() as u32,
             peer_relay_count: 0,
             accepted_peer_relay_count: 0,
             outbound_packets: 10,
@@ -5780,73 +5748,271 @@ mod tests {
             connected_at_ms: 1_700_000_000_000,
             last_error: None,
             peer_share_error: None,
-            path_stats: vec![
-                AndroidPathStat {
-                    path_index: Some(0),
-                    kind: "QUIC".to_owned(),
-                    active: true,
-                    paused: false,
-                    outbound_bytes: 100,
-                    inbound_bytes: 90,
-                    wire_tx_bytes: Some(120),
-                    wire_rx_bytes: Some(110),
-                    quic_ping_frames: Some(7),
-                    quic_lost_packets: Some(3),
-                    quic_lost_bytes: Some(3600),
-                    quic_sent_packets: Some(100),
-                    last_rtt_ms: 12,
-                    server_seen_address: None,
-                    network_asn_org: None,
-                    network_ptr_hostname: None,
-                    peer_id: None,
-                    leg_id: None,
-                    peer_device_name: None,
-                },
-                AndroidPathStat {
-                    path_index: Some(1),
-                    kind: "WebSocketTls".to_owned(),
-                    active: false,
-                    paused: false,
-                    outbound_bytes: 0,
-                    inbound_bytes: 0,
-                    wire_tx_bytes: None,
-                    wire_rx_bytes: None,
-                    quic_ping_frames: None,
-                    quic_lost_packets: None,
-                    quic_lost_bytes: None,
-                    quic_sent_packets: None,
-                    last_rtt_ms: 0,
-                    server_seen_address: None,
-                    network_asn_org: None,
-                    network_ptr_hostname: None,
-                    peer_id: None,
-                    leg_id: None,
-                    peer_device_name: None,
-                },
-            ],
+            path_stats,
             interception: None,
-        }));
-        let signals = super::path_signals(&snapshot, 2);
+        }
+    }
+
+    /// Feed `n` snapshots at a 1 s cadence: sample 0 re-baselines,
+    /// the rest count. `make` builds the path list for sample `i`
+    /// (cumulative counters must grow with `i`, like the live
+    /// stream).
+    fn feed_grade_series(
+        store: &mut SessionGrades,
+        n: usize,
+        make: impl Fn(usize) -> Vec<AndroidPathStat>,
+    ) {
+        for i in 0..n {
+            let snapshot = grade_test_snapshot(make(i));
+            store.feed_with_dt(&snapshot, if i == 0 { 0 } else { 1_000 });
+        }
+    }
+
+    #[test]
+    fn session_grade_keys_are_path_identities() {
+        // 4.117 slice 2: grade trackers are keyed by path identity,
+        // not vec position — direct paths by supervisor index, peer
+        // legs by the stable per-leg id (4.114). Two legs to one
+        // peer must not share one grade state, and a renewed leg
+        // (new id) must not share the old leg's.
+        use super::{grade_key_for_stat, GradeKey};
+        assert_eq!(
+            grade_key_for_stat(&grade_test_stat(Some(0), None, None, 0, 0)),
+            Some(GradeKey::Direct(0))
+        );
+        assert_eq!(
+            grade_key_for_stat(&grade_test_stat(Some(3), None, None, 0, 0)),
+            Some(GradeKey::Direct(3))
+        );
+        // Two legs to the same peer, different leg ids: different
+        // keys — the old ordinal key (`r{peer}:{kind}:{leg}`)
+        // would have merged them by position.
+        let leg_a = grade_test_stat(None, Some(7), Some("abcdef12"), 0, 0);
+        let leg_b = grade_test_stat(None, Some(8), Some("abcdef12"), 0, 0);
+        assert_eq!(grade_key_for_stat(&leg_a), Some(GradeKey::PeerRelay(7)));
+        assert_ne!(grade_key_for_stat(&leg_a), grade_key_for_stat(&leg_b));
+        // The same leg republished keeps its key.
+        assert_eq!(
+            grade_key_for_stat(&grade_test_stat(None, Some(7), Some("abcdef12"), 0, 0)),
+            Some(GradeKey::PeerRelay(7))
+        );
+        // No identity at all: no key, no grade.
+        assert_eq!(
+            grade_key_for_stat(&grade_test_stat(None, None, None, 0, 0)),
+            None
+        );
+    }
+
+    #[test]
+    fn session_grades_feed_and_signal_build() {
+        // A fresh store starts ungraded: no grade for any path
+        // until its first fed sample.
+        let mut store = SessionGrades::new();
+        let stats = vec![
+            grade_test_stat(Some(0), None, None, 40, 0),
+            grade_test_stat(None, Some(7), Some("abcdef12"), 300, 0),
+        ];
+        assert_eq!(
+            store.grades_in_order(&stats),
+            vec![None, None]
+        );
+
+        // 12 samples at a 1 s cadence: the direct path (40 ms,
+        // bytes moving every interval) earns a measured 100;
+        // the peer leg (300 ms, no traffic) stays on the 99 prior.
+        feed_grade_series(&mut store, 12, |i| {
+            vec![
+                grade_test_stat(Some(0), None, None, 40, 1_250_000 * i as u64),
+                grade_test_stat(None, Some(7), Some("abcdef12"), 300, 0),
+            ]
+        });
+        let grades = store.grades_in_order(&stats);
+        assert_eq!(grades[0].map(|grade| grade.total), Some(100));
+        assert!(!grades[0].unwrap().is_prior);
+        assert_eq!(grades[1].map(|grade| grade.total), Some(99));
+        assert!(grades[1].unwrap().is_prior);
+        assert_eq!(grades[1].unwrap().latency_score, Some(50.0));
+
+        // The packet path ranks on the session's grades: build the
+        // signals from the same snapshot the store was fed, with
+        // QUIC counters on the direct path for the loss signal.
+        let mut signal_stats = stats.clone();
+        signal_stats[0].quic_lost_packets = Some(3);
+        signal_stats[0].quic_sent_packets = Some(100);
+        let snapshot = Arc::new(std::sync::Mutex::new(grade_test_snapshot(
+            signal_stats,
+        )));
+        let totals = store.totals_in_order(
+            &snapshot
+                .lock()
+                .expect("snapshot lock poisoned")
+                .path_stats
+                .clone(),
+        );
+        assert_eq!(totals, vec![Some(100), Some(99)]);
+        let signals = super::path_signals(&snapshot, &totals, 2);
         assert_eq!(signals.len(), 2);
-        // Path 0: grade 84 from the push, RTT 12 ms from the last
-        // heartbeat pong, loss 3/100 from the QUIC counters.
-        assert_eq!(signals[0].grade, Some(84));
-        assert_eq!(signals[0].rtt_ms, Some(12));
+        // Path 0: grade 100 from the session store, RTT 40 ms from
+        // the last heartbeat pong, loss 3/100 from the QUIC
+        // counters.
+        assert_eq!(signals[0].grade, Some(100));
+        assert_eq!(signals[0].rtt_ms, Some(40));
         assert_eq!(signals[0].loss_rate, Some(0.03));
-        // Path 1: no grade pushed, no pong yet (RTT 0 = unmeasured),
-        // no loss counters — all unknown, never a fabricated 0.
-        assert_eq!(signals[1].grade, None);
-        assert_eq!(signals[1].rtt_ms, None);
+        // Path 1: grade 99 (the prior), RTT 300 ms, no loss
+        // counters — unknown, never a fabricated 0.
+        assert_eq!(signals[1].grade, Some(99));
+        assert_eq!(signals[1].rtt_ms, Some(300));
         assert_eq!(signals[1].loss_rate, None);
         // A snapshot shorter than the transport set pads with the
         // all-unknown signal.
-        let padded = super::path_signals(&snapshot, 3);
+        let padded = super::path_signals(&snapshot, &totals, 3);
         assert_eq!(padded.len(), 3);
         assert_eq!(padded[2].grade, None);
         assert_eq!(padded[2].rtt_ms, None);
         assert_eq!(padded[2].loss_rate, None);
-        // Leave the global clean for the next test run.
-        super::set_path_grades("[]");
+    }
+
+    #[test]
+    fn session_grades_isolated_across_sessions() {
+        // 4.117 slice 2: grades live on the session handle, so a
+        // grade computed on session A must never appear on session
+        // B — the two stores are independent by construction (no
+        // process global). One store per session, fed the same
+        // path identities with different samples.
+        let mut session_a = SessionGrades::new();
+        let mut session_b = SessionGrades::new();
+        let direct = |rtt_ms: u64, bytes: u64| {
+            grade_test_stat(Some(0), None, None, rtt_ms, bytes)
+        };
+        feed_grade_series(&mut session_a, 12, |i| {
+            vec![direct(40, 1_250_000 * i as u64)]
+        });
+        feed_grade_series(&mut session_b, 12, |_i| {
+            vec![
+                direct(400, 0),
+                grade_test_stat(None, Some(7), Some("abcdef12"), 300, 0),
+            ]
+        });
+        // A: healthy direct path, measured 100. B: the same path
+        // index, but high RTT and no traffic — the 99 prior, with
+        // the honest thin latency (~16.7) underneath.
+        let grade_a = session_a
+            .grade_for_stat(&direct(40, 0))
+            .expect("session A direct path should be graded");
+        assert_eq!(grade_a.total, 100);
+        assert!(!grade_a.is_prior);
+        let grade_b = session_b
+            .grade_for_stat(&direct(400, 0))
+            .expect("session B direct path should be graded");
+        assert_eq!(grade_b.total, 99);
+        assert!(grade_b.is_prior);
+        assert!(grade_b.latency_score.unwrap() < 17.0);
+        // B's peer leg never appears on A.
+        let peer = grade_test_stat(None, Some(7), Some("abcdef12"), 300, 0);
+        assert!(session_b.grade_for_stat(&peer).is_some());
+        assert!(session_a.grade_for_stat(&peer).is_none());
+    }
+
+    #[test]
+    fn renewed_peer_leg_starts_ungraded() {
+        // 4.114 extended to grades (4.117 slice 2): a renewed leg
+        // gets a NEW leg id, so it starts ungraded — it never
+        // inherits the old leg's grade, even when it lands on the
+        // same vec position (the v371 finding: a renewed Wi-Fi leg
+        // must not show the cellular leg's grade).
+        let mut store = SessionGrades::new();
+        let direct = |i: usize| {
+            grade_test_stat(Some(0), None, None, 40, 1_250_000 * i as u64)
+        };
+        let leg = |leg_id: u64, i: usize| {
+            grade_test_stat(None, Some(leg_id), Some("abcdef12"), 300, 1_250_000 * i as u64)
+        };
+        // 12 samples: the old leg (id 7, 300 ms + traffic) earns a
+        // measured 70 — latency 50, bandwidth 100 — and the direct
+        // path a measured 100.
+        feed_grade_series(&mut store, 12, |i| vec![direct(i), leg(7, i)]);
+        let old_leg = leg(7, 11);
+        let old_grade = store
+            .grade_for_stat(&old_leg)
+            .expect("old leg should be graded");
+        assert_eq!(old_grade.total, 70);
+        assert!(!old_grade.is_prior);
+        assert_eq!(
+            store
+                .grade_for_stat(&direct(11))
+                .map(|grade| grade.total),
+            Some(100)
+        );
+
+        // Renewal: leg 7 is replaced by leg 8 on the same vec
+        // position. Before its first fed sample it has no grade.
+        let new_leg = leg(8, 0);
+        assert!(store.grade_for_stat(&new_leg).is_none());
+        let renewed = grade_test_snapshot(vec![direct(12), new_leg]);
+        store.feed_with_dt(&renewed, 1_000);
+        // One sample only re-baselines: the new leg grades the 99
+        // prior, not the old leg's measured 70.
+        let new_grade = store
+            .grade_for_stat(&renewed.path_stats[1])
+            .expect("renewed leg should grade after one sample");
+        assert_eq!(new_grade.total, 99);
+        assert!(new_grade.is_prior);
+        // The renewed snapshot's grades carry the new leg's prior
+        // and the direct path's unchanged 100 — the old 70 appears
+        // nowhere in the live path list.
+        assert_eq!(
+            store
+                .grades_in_order(&renewed.path_stats)
+                .iter()
+                .map(|grade| grade.map(|grade| grade.total))
+                .collect::<Vec<_>>(),
+            vec![Some(100), Some(99)]
+        );
+    }
+
+    #[test]
+    fn snapshot_json_carries_per_path_grades() {
+        use bonded_core::grade::PathSample;
+        // A measured grade from the core function: 12 samples at
+        // 40 ms with bytes moving every interval — latency 100,
+        // bandwidth 100, total 100.
+        let samples: Vec<PathSample> = (0..12)
+            .map(|i| PathSample {
+                dt_ms: if i == 0 { 0 } else { 1_000 },
+                rtt_ms: 40,
+                active: true,
+                quic_ping_frames: None,
+                quic_lost_packets: None,
+                quic_sent_packets: None,
+                inbound_bytes: 1_250_000 * i,
+                outbound_bytes: 0,
+            })
+            .collect();
+        let grade = bonded_core::grade::grade_path_detailed(&samples)
+            .expect("samples should grade");
+        assert_eq!(grade.total, 100);
+        let snapshot = grade_test_snapshot(vec![
+            grade_test_stat(Some(0), None, None, 40, 0),
+            grade_test_stat(None, Some(7), Some("abcdef12"), 300, 0),
+        ]);
+        let json = super::snapshot_json(&snapshot, &[Some(grade), None]);
+        assert!(
+            json.contains(
+                "\"grade\":{\"total\":100,\"letter\":\"A\",\"latencyScore\":100,\
+                \"stabilityScore\":null,\"lossScore\":null,\"bandwidthScore\":100,\
+                \"isPrior\":false,\"sampledMs\":11000,\"sampleCount\":11"
+            ),
+            "grade object missing or wrong: {json}"
+        );
+        assert!(
+            json.contains("\"grade\":null"),
+            "ungraded path should carry a null grade: {json}"
+        );
+        // Existing fields are untouched.
+        assert!(
+            json.contains("\"peerDeviceName\":null"),
+            "existing path fields missing: {json}"
+        );
     }
 
     #[test]
@@ -6111,14 +6277,10 @@ mod tests {
     }
 
     /// The session tests drive a process-global session slot; serialize
-    /// them so they cannot interleave workers and snapshots. The grade
-    /// test takes it too (4.101): the session tests clear the
-    /// process-global PATH_GRADES through `start_android_session`,
-    /// which raced the grade test's set-then-assert and failed it
-    /// intermittently (left: `[]` vs right: `[Some(84), None,
-    /// Some(71)]`). Production `set_path_grades` /
-    /// `path_grades_snapshot` behaviour is unchanged — only the
-    /// tests serialize.
+    /// them so they cannot interleave workers and snapshots. (The
+    /// grade tests no longer need it: since 4.117 slice 2 the grades
+    /// live on the session handle, so the per-session grade tests
+    /// use local `SessionGrades` stores with nothing shared to race.)
     static SESSION_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     pub(crate) fn session_test_lock() -> std::sync::MutexGuard<'static, ()> {

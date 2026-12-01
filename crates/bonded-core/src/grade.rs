@@ -248,6 +248,22 @@ pub struct Grade {
     pub sampled_ms: u64,
     /// How many snapshot intervals contributed.
     pub sample_count: u64,
+    /// Measurements behind the sub-scores, for the explainable
+    /// grade card (4.117 slice 2: the snapshot carries them so the
+    /// UI can show the detail without computing grades itself):
+    /// the median RTT bucket index behind `latency_score`
+    /// (`None` when no RTT sample yet).
+    pub rtt_bucket: Option<usize>,
+    /// Flap events counted (the stability measurement): QUIC PING
+    /// counter drops and rejoins after inactivity.
+    pub flap_events: u64,
+    /// Accumulated QUIC loss deltas (the loss measurement).
+    pub lost_total: u64,
+    pub sent_total: u64,
+    /// Active windows and how many showed saturation (the
+    /// bandwidth measurement).
+    pub active_intervals: u64,
+    pub saturated_intervals: u64,
 }
 
 /// Accumulation state for one path — the Rust port of Dart's
@@ -302,11 +318,14 @@ impl PathGradeTracker {
             return None;
         }
 
-        let latency_score = if self.rtt_samples > 0 {
+        let (latency_score, rtt_bucket) = if self.rtt_samples > 0 {
             let bucket = median_bucket_index(&self.rtt_buckets);
-            Some(latency_score_from_median_rtt(RTT_MIDPOINTS[bucket]))
+            (
+                Some(latency_score_from_median_rtt(RTT_MIDPOINTS[bucket])),
+                Some(bucket),
+            )
         } else {
-            None
+            (None, None)
         };
 
         let stability_score = if self.sampled_ms >= MIN_STABILITY_MS {
@@ -348,6 +367,12 @@ impl PathGradeTracker {
                 is_prior: true,
                 sampled_ms: self.sampled_ms,
                 sample_count: self.samples,
+                rtt_bucket,
+                flap_events: self.flap_events,
+                lost_total: self.lost_total,
+                sent_total: self.sent_total,
+                active_intervals: self.active_intervals,
+                saturated_intervals: self.saturated_intervals,
             });
         }
 
@@ -367,6 +392,12 @@ impl PathGradeTracker {
             is_prior: false,
             sampled_ms: self.sampled_ms,
             sample_count: self.samples,
+            rtt_bucket,
+            flap_events: self.flap_events,
+            lost_total: self.lost_total,
+            sent_total: self.sent_total,
+            active_intervals: self.active_intervals,
+            saturated_intervals: self.saturated_intervals,
         })
     }
 
@@ -693,6 +724,13 @@ mod tests {
         assert_eq!(grade.bandwidth_score, None);
         assert_eq!(grade.sample_count, 0);
         assert_eq!(grade.sampled_ms, 0);
+        // No measurements yet behind any sub-score.
+        assert_eq!(grade.rtt_bucket, None);
+        assert_eq!(grade.flap_events, 0);
+        assert_eq!(grade.lost_total, 0);
+        assert_eq!(grade.sent_total, 0);
+        assert_eq!(grade.active_intervals, 0);
+        assert_eq!(grade.saturated_intervals, 0);
     }
 
     #[test]
@@ -710,6 +748,14 @@ mod tests {
         assert_eq!(grade.letter, 'A');
         assert!(grade.is_prior);
         assert_eq!(grade.sample_count, 11);
+        // 40 ms RTT lands in bucket 0; no counters, no bytes, no
+        // flaps — the measurements behind the (null) sub-scores.
+        assert_eq!(grade.rtt_bucket, Some(0));
+        assert_eq!(grade.flap_events, 0);
+        assert_eq!(grade.lost_total, 0);
+        assert_eq!(grade.sent_total, 0);
+        assert_eq!(grade.active_intervals, 0);
+        assert_eq!(grade.saturated_intervals, 0);
     }
 
     #[test]
@@ -763,6 +809,9 @@ mod tests {
         assert_eq!(grade.total, 96);
         assert_eq!(grade.letter, 'A');
         assert!(!grade.is_prior);
+        // 11 counted intervals × (10 lost / 1000 sent) each.
+        assert_eq!(grade.lost_total, 110);
+        assert_eq!(grade.sent_total, 11_000);
     }
 
     #[test]
@@ -812,6 +861,9 @@ mod tests {
         assert_eq!(grade.stability_score, Some(0.0));
         assert_eq!(grade.total, 99);
         assert!(grade.is_prior);
+        // Exactly one flap event: the PING counter drop at the
+        // re-dial.
+        assert_eq!(grade.flap_events, 1);
     }
 
     #[test]
@@ -826,6 +878,8 @@ mod tests {
         assert_eq!(grade.stability_score, Some(0.0));
         assert_eq!(grade.total, 99);
         assert!(grade.is_prior);
+        // Exactly one flap event: the rejoin at sample 31.
+        assert_eq!(grade.flap_events, 1);
     }
 
     #[test]
@@ -871,6 +925,9 @@ mod tests {
         assert_eq!(grade.total, 80);
         assert_eq!(grade.letter, 'B');
         assert!(!grade.is_prior);
+        // 12 active windows, 6 saturated (the 200 ms intervals).
+        assert_eq!(grade.active_intervals, 12);
+        assert_eq!(grade.saturated_intervals, 6);
     }
 
     #[test]

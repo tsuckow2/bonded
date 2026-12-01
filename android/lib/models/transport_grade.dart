@@ -3,6 +3,14 @@ import 'session_status.dart';
 
 /// Per-transport grading (plan 4.50).
 ///
+/// 4.117 slice 2: the Rust core (`bonded_core::grade`) is now the
+/// single producer — grades arrive per path in the snapshot JSON
+/// and are parsed here ([TransportGrade.fromMap]). The Dart
+/// [TransportGradeTracker] below is retained only until slice 7
+/// deletes it; nothing records into it anymore, and nothing pushes
+/// grades to Rust. The sub-score rules below are unchanged (the
+/// core port mirrors them exactly, including the 4.86 prior).
+///
 /// The user corrected 4.47: grades belong on the TRANSPORTS
 /// (per path), not the session. The session-grade card was removed
 /// (2026-11-17); each path gets its own grade from its OWN
@@ -118,6 +126,72 @@ class TransportGrade {
     required this.sampleCount,
     this.isPrior = false,
   });
+
+  /// Parse a grade from the snapshot's per-path `grade` object
+  /// (4.117 slice 2): the core producer's total, letter,
+  /// sub-scores, and the measurements behind them. The detail
+  /// strings are formatted here from the measurements, exactly as
+  /// the tracker formatted them — the detail view is unchanged.
+  /// Returns null when the map is null (the path has no samples
+  /// yet — a leg that just appeared, a renewal included).
+  static TransportGrade? fromMap(Map<dynamic, dynamic>? map) {
+    if (map == null) return null;
+    final total = (map['total'] as num?)?.toInt() ?? 0;
+    final latencyScore = (map['latencyScore'] as num?)?.toDouble();
+    final stabilityScore = (map['stabilityScore'] as num?)?.toDouble();
+    final lossScore = (map['lossScore'] as num?)?.toDouble();
+    final bandwidthScore = (map['bandwidthScore'] as num?)?.toDouble();
+    final sampledMs = (map['sampledMs'] as num?)?.toInt() ?? 0;
+    final sampleCount = (map['sampleCount'] as num?)?.toInt() ?? 0;
+    final rttBucket = (map['rttBucket'] as num?)?.toInt();
+    final flapEvents = (map['flapEvents'] as num?)?.toInt() ?? 0;
+    final lostPackets = (map['lostPackets'] as num?)?.toInt() ?? 0;
+    final sentPackets = (map['sentPackets'] as num?)?.toInt() ?? 0;
+    final activeWindows = (map['activeWindows'] as num?)?.toInt() ?? 0;
+    final saturatedWindows =
+        (map['saturatedWindows'] as num?)?.toInt() ?? 0;
+
+    final latencyDetail =
+        rttBucket == null ? null : rttBandLabel(rttBucket);
+    String? stabilityDetail;
+    if (stabilityScore != null) {
+      final hours = sampledMs / 3600000;
+      final rate = hours > 0 ? flapEvents / hours : 0.0;
+      stabilityDetail =
+          '$flapEvents flap${flapEvents == 1 ? '' : 's'} · '
+          '${rate.toStringAsFixed(1)}/h';
+    }
+    String? lossDetail;
+    if (lossScore != null) {
+      final rate = sentPackets > 0 ? lostPackets / sentPackets : 0.0;
+      lossDetail =
+          '${(rate * 100).toStringAsFixed(1)}% lost · '
+          '$lostPackets/$sentPackets packets';
+    }
+    String? bandwidthDetail;
+    if (bandwidthScore != null) {
+      bandwidthDetail = saturatedWindows > 0
+          ? '$saturatedWindows of $activeWindows '
+              'active windows saturated'
+          : 'no saturation in $activeWindows active windows';
+    }
+
+    return TransportGrade(
+      total: total,
+      letter: (map['letter'] as String?) ?? letterForScore(total),
+      latencyScore: latencyScore,
+      stabilityScore: stabilityScore,
+      lossScore: lossScore,
+      bandwidthScore: bandwidthScore,
+      latencyDetail: latencyDetail,
+      stabilityDetail: stabilityDetail,
+      lossDetail: lossDetail,
+      bandwidthDetail: bandwidthDetail,
+      sampledFor: Duration(milliseconds: sampledMs),
+      sampleCount: sampleCount,
+      isPrior: map['isPrior'] == true,
+    );
+  }
 }
 
 /// Pure scoring functions, one per component new to this slice.

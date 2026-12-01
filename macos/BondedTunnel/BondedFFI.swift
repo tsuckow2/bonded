@@ -239,12 +239,6 @@ enum BondedFFI {
         _ = trafficRulesJSON.withCString { bonded_traffic_rules_update($0) }
     }
 
-    /// Hand the running worker the current per-transport grades
-    /// (JSON array, one entry per transport vec index). Never fails.
-    static func updatePathGrades(_ pathGradesJSON: String) {
-        _ = pathGradesJSON.withCString { bonded_path_grades_update($0) }
-    }
-
     /// Tell the worker whether the display is interactive.
     static func setDisplayInteractive(_ interactive: Bool) -> Bool {
         bonded_display_interactive(interactive ? 1 : 0) == 0

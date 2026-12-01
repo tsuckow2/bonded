@@ -72,9 +72,9 @@
 //! for that flow (created at the same point the mode is resolved
 //! today) with the flow's cumulative bytes and the current
 //! per-transport signals (built the same way the FFI's
-//! `path_signals` builds them — grades from
-//! `path_grades_snapshot`, RTT from the last heartbeat pong, loss
-//! from the QUIC counters), and applies the returned
+//! `path_signals` builds them — grades from the session's
+//! per-session grade store (4.117 slice 2), RTT from the last
+//! heartbeat pong, loss from the QUIC counters), and applies the returned
 //! [`AdaptiveDecision`]. Times are milliseconds on a monotonic
 //! clock supplied by the caller, so the policy is testable without
 //! wall time. `decide` runs on every packet of an adaptive flow,

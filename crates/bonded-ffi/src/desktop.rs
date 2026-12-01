@@ -594,20 +594,6 @@ pub extern "C" fn bonded_traffic_rules_update(traffic_rules_json: *const c_char)
     BONDED_OK
 }
 
-/// Hand the running worker the current per-transport grades (JSON
-/// array, one entry per transport vec index). Always returns
-/// `BONDED_OK` — malformed JSON clears the grades, so there is no
-/// failure to report.
-#[unsafe(no_mangle)]
-pub extern "C" fn bonded_path_grades_update(path_grades_json: *const c_char) -> c_int {
-    let path_grades_json = match cstr_to_str(path_grades_json) {
-        Ok(value) => value,
-        Err(code) => return code,
-    };
-    super::set_path_grades(path_grades_json);
-    BONDED_OK
-}
-
 /// Tell the worker whether the display is interactive (screen
 /// on/off). Returns `BONDED_OK` or `BONDED_ERR_NO_SESSION`.
 #[unsafe(no_mangle)]
@@ -711,10 +697,11 @@ mod tests {
         );
         assert_eq!(bonded_display_interactive(1), BONDED_ERR_NO_SESSION);
         assert_eq!(bonded_device_idle_mode(1), BONDED_ERR_NO_SESSION);
-        // Traffic rules and path grades never fail (they apply to
-        // the global engine, not the session).
+        // Traffic rules never fail (they apply to the global
+        // engine, not the session). The grades push
+        // (`bonded_path_grades_update`) is gone in 4.117 slice 2:
+        // the core grade function is the single producer.
         assert_eq!(bonded_traffic_rules_update(c"{}".as_ptr()), BONDED_OK);
-        assert_eq!(bonded_path_grades_update(c"[]".as_ptr()), BONDED_OK);
     }
 
     #[test]

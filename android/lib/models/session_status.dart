@@ -1,6 +1,14 @@
+import 'transport_grade.dart';
+
 /// Parsed view of the native session snapshot map
 /// (BondedVpnService.getSessionSnapshot), shared by the main screen and
 /// the read-only details page.
+//
+// NOTE (4.117 slice 2): this import is one half of a cycle —
+// `transport_grade.dart` imports this file for `PathStat` (its
+// tracker records snapshots), and this file imports it for
+// `TransportGrade` (the snapshot's per-path grade). The cycle goes
+// away in slice 7, which deletes the Dart tracker.
 class PathStat {
   /// Supervisor path index; null for peer-relay transports.
   final int? pathIndex;
@@ -63,6 +71,12 @@ class PathStat {
   /// transports and when the server's charter holds no name.
   final String? deviceName;
 
+  /// This path's grade (4.117 slice 2), computed by the Rust core
+  /// from the snapshot stream and carried in the snapshot itself;
+  /// null until the path has samples. The single source the UI
+  /// reads — no Dart-side grading anymore.
+  final TransportGrade? grade;
+
   const PathStat({
     required this.pathIndex,
     required this.kind,
@@ -82,6 +96,7 @@ class PathStat {
     this.quicLostPackets,
     this.quicLostBytes,
     this.quicSentPackets,
+    this.grade,
   });
 
   factory PathStat.fromMap(Map<dynamic, dynamic> map) {
@@ -117,6 +132,9 @@ class PathStat {
           (map['deviceName'] as String?)?.trim().isNotEmpty == true
           ? map['deviceName'] as String
           : null,
+      grade: TransportGrade.fromMap(
+        map['grade'] as Map<dynamic, dynamic>?,
+      ),
     );
   }
 
@@ -151,14 +169,16 @@ class PathStat {
     return '${(rate * 100).toStringAsFixed(1)}%';
   }
 
-  /// Stable key for one transport across snapshots, shared with
-  /// the per-transport grader: direct paths by supervisor index,
+  /// Stable key for one transport across snapshots, for the
+  /// per-transport grader: direct paths by supervisor index,
   /// peer-relay legs by peer id + kind + leg number within the
   /// peer. The leg number matters (4.108): a peer with several legs
   /// would otherwise share one key and one grade state, so legs
   /// with different latencies would show identical scores. [peerLeg]
   /// is the 1-based leg number the Peer connections card shows
   /// (leg 1, leg 2, ...); it defaults to 1 for a single leg.
+  /// Retained for the Dart tracker until 4.117 slice 7 deletes it —
+  /// the display reads [grade] from the snapshot now, not this key.
   String gradeKey({int peerLeg = 1}) =>
       isDirect ? 'd$pathIndex' : 'r${peerId ?? '?'}:$kind:$peerLeg';
 
@@ -201,8 +221,9 @@ class PathStat {
 }
 
 /// Grade keys for a snapshot's paths, in order: the same key the
-/// tracker records under and the display looks up, so a leg's grade
-/// state follows it across ticks. Peer legs are numbered per peer in
+/// (retained) Dart tracker records under. The display no longer
+/// looks grades up by key — it reads [PathStat.grade] from the
+/// snapshot (4.117 slice 2). Peer legs are numbered per peer in
 /// snapshot order, matching the leg numbers the Peer connections
 /// card shows (leg 1, leg 2, ...); direct paths use their supervisor
 /// index and are unaffected by position.

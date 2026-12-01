@@ -8,7 +8,6 @@ import '../models/transport_grade.dart';
 import '../services/app_settings_service.dart';
 import '../services/background_service.dart';
 import '../services/pairing_service.dart';
-import '../services/path_grades_service.dart';
 import '../services/traffic_rules_service.dart';
 import '../widgets/app_update_checker.dart';
 import '../widgets/focusable_row.dart';
@@ -66,12 +65,6 @@ class _HomeScreenState extends State<HomeScreen> {
   // a peer that leaves the snapshot drops out of both maps.
   final Map<String, ({int up, int down})> _lastRelayedPeerBytes = {};
   final Map<String, ({double up, double down})> _relayedPeerRates = {};
-
-  // Per-transport grades (4.50): one grade per path, accumulated
-  // from the same snapshot samples. No last-session retention —
-  // grades belong to the live paths.
-  final TransportGradeTracker _transportGradeTracker =
-      TransportGradeTracker();
 
   @override
   void initState() {
@@ -186,27 +179,11 @@ class _HomeScreenState extends State<HomeScreen> {
       _relayedDownRate = 0;
       _lastRelayedPeerBytes.clear();
       _relayedPeerRates.clear();
-      // New session: the transport tracker resets.
-      _transportGradeTracker.beginSession(status.connectedAtMs);
     }
     final now = DateTime.now();
-    _transportGradeTracker.record(status, now);
-    // Per-transport grades (4.52): push the live grades to Rust on
-    // the existing poll tick so the best-transport mode ranks on the
-    // grades the Paths card shows. Best-effort and unawaited — a
-    // failed push leaves the previous grades in place and best
-    // transport ranks on RTT/loss until the next tick. The list is in
-    // snapshot paths order, so the Rust side indexes it by transport.
-    // Keys come from gradeKeysForPaths so peer legs are looked up
-    // under the same ordinal-aware key the tracker records under.
-    final gradeKeys = gradeKeysForPaths(status.paths);
-    unawaited(
-      PathGradesService.pushLive(
-        gradeKeys
-            .map((key) => _transportGradeTracker.gradeFor(key)?.total)
-            .toList(),
-      ),
-    );
+    // Per-transport grades (4.117 slice 2) arrive in the snapshot
+    // itself, computed by the Rust core — nothing to record or push
+    // here; the path rows below read `path.grade`.
     if (_lastInBytes != null && _lastSampleAt != null) {
       final dt = now.difference(_lastSampleAt!).inMilliseconds / 1000.0;
       if (dt > 0) {
@@ -789,7 +766,7 @@ class _HomeScreenState extends State<HomeScreen> {
               _PathRow(
                 status: _status,
                 path: path,
-                grade: _transportGradeTracker.gradeFor(path.gradeKey()),
+                grade: path.grade,
                 showPtrHostname: _settings.showPtrHostname,
               ),
           ],
@@ -920,18 +897,17 @@ class _HomeScreenState extends State<HomeScreen> {
             ),
             const SizedBox(height: 8),
             ...peers.map((path) {
-              // Leg number within this peer, in snapshot order — the
-              // same ordinal the grader keys the leg under (4.108),
-              // so the row shows this leg's own grade, not its
-              // sibling's.
+              // Leg number within this peer, in snapshot order —
+              // the display ordinal the Peer connections card shows.
+              // The grade rides on the path itself (4.117 slice 2),
+              // keyed by leg identity in Rust, so the row shows
+              // this leg's own grade, not its sibling's.
               final leg = legNumber[path.peerId ?? ''] =
                   (legNumber[path.peerId ?? ''] ?? 0) + 1;
               return _PeerRow(
                 path: path,
                 leg: leg,
-                grade: _transportGradeTracker.gradeFor(
-                  path.gradeKey(peerLeg: leg),
-                ),
+                grade: path.grade,
                 showPtrHostname: _settings.showPtrHostname,
               );
             }),

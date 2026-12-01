@@ -193,11 +193,6 @@ int bonded_paths_update(const char *bind_addresses_json,
  * malformed table falls back to the default engine. */
 int bonded_traffic_rules_update(const char *traffic_rules_json);
 
-/* Hand the running worker the current per-transport grades (JSON
- * array, one entry per transport vec index). Always returns
- * BONDED_OK — malformed JSON clears the grades. */
-int bonded_path_grades_update(const char *path_grades_json);
-
 /* Tell the worker whether the display is interactive (screen
  * on/off). Returns BONDED_OK or BONDED_ERR_NO_SESSION. */
 int bonded_display_interactive(int interactive);

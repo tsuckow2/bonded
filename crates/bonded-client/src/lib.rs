@@ -134,6 +134,10 @@ impl ClientTransport {
 
     /// Stable per-leg identity for a peer relay (4.114); `None`
     /// for direct transports, which are matched by path index.
+    /// Also the per-session grade key (4.117 slice 2): the FFI
+    /// keys a peer leg's grade tracker by this id, so a renewed
+    /// leg (new id) starts ungraded instead of inheriting the old
+    /// leg's grade.
     pub fn peer_leg_id(&self) -> Option<u64> {
         match self {
             ClientTransport::PeerRelay { leg_id, .. } => Some(*leg_id),

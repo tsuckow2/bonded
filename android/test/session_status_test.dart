@@ -282,4 +282,108 @@ void main() {
     expect(blank.relayedPeers[0].deviceName, isNull);
     expect(blank.relayedPeers[0].displayName, 'Peer eNaeK60n');
   });
+
+  test('PathStat reads its grade from the snapshot (4.117 slice 2)', () {
+    // The core producer's per-path grade object, as the snapshot
+    // JSON carries it: total + letter + sub-scores + the
+    // measurements behind them. A path with no samples yet carries
+    // a null grade — never a fabricated number.
+    final status = SessionStatus.fromMap(<String, dynamic>{
+      'state': 'connected',
+      'paths': <Map<String, dynamic>>[
+        <String, dynamic>{
+          'pathIndex': 0,
+          'kind': 'QUIC',
+          'active': true,
+          'outboundBytes': 100,
+          'inboundBytes': 90,
+          'lastRttMs': 40,
+          'grade': <String, dynamic>{
+            'total': 80,
+            'letter': 'B',
+            'latencyScore': 100.0,
+            'stabilityScore': null,
+            'lossScore': 90.9090909090909,
+            'bandwidthScore': 50.0,
+            'isPrior': false,
+            'sampledMs': 11000,
+            'sampleCount': 11,
+            'rttBucket': 0,
+            'flapEvents': 0,
+            'lostPackets': 110,
+            'sentPackets': 11000,
+            'activeWindows': 12,
+            'saturatedWindows': 6,
+          },
+        },
+        <String, dynamic>{
+          'kind': 'PeerRelay',
+          'active': true,
+          'outboundBytes': 0,
+          'inboundBytes': 0,
+          'lastRttMs': 300,
+          'peerId': 'providerKey12345678',
+          'grade': null,
+        },
+      ],
+    });
+    final graded = status.paths[0].grade!;
+    expect(graded.total, 80);
+    expect(graded.letter, 'B');
+    expect(graded.latencyScore, 100.0);
+    expect(graded.stabilityScore, isNull);
+    expect(graded.latencyDetail, 'median ≤ 50 ms');
+    expect(graded.stabilityDetail, isNull);
+    // 110 lost / 11000 sent = 1.0% lost.
+    expect(graded.lossDetail, '1.0% lost · 110/11000 packets');
+    expect(graded.bandwidthDetail, '6 of 12 active windows saturated');
+    expect(graded.isPrior, isFalse);
+    expect(graded.sampleCount, 11);
+    expect(graded.sampledFor.inSeconds, 11);
+    // No samples yet: no grade, no chip.
+    expect(status.paths[1].grade, isNull);
+  });
+
+  test('PathStat reads the 99 prior grade with its measurements', () {
+    final status = SessionStatus.fromMap(<String, dynamic>{
+      'state': 'connected',
+      'paths': <Map<String, dynamic>>[
+        <String, dynamic>{
+          'kind': 'PeerRelay',
+          'active': true,
+          'outboundBytes': 0,
+          'inboundBytes': 0,
+          'lastRttMs': 300,
+          'peerId': 'providerKey12345678',
+          'grade': <String, dynamic>{
+            'total': 99,
+            'letter': 'A',
+            'latencyScore': 50.0,
+            'stabilityScore': null,
+            'lossScore': null,
+            'bandwidthScore': null,
+            'isPrior': true,
+            'sampledMs': 11000,
+            'sampleCount': 11,
+            'rttBucket': 3,
+            'flapEvents': 0,
+            'lostPackets': 0,
+            'sentPackets': 0,
+            'activeWindows': 0,
+            'saturatedWindows': 0,
+          },
+        },
+      ],
+    });
+    final grade = status.paths[0].grade!;
+    expect(grade.total, 99);
+    expect(grade.isPrior, isTrue);
+    expect(grade.latencyScore, 50.0);
+    // Bucket 3 is the 200–350 ms band.
+    expect(grade.latencyDetail, 'median 200–350 ms');
+    expect(grade.lossScore, isNull);
+    expect(grade.lossDetail, isNull);
+    expect(grade.bandwidthScore, isNull);
+    expect(grade.bandwidthDetail, isNull);
+  });
 }
