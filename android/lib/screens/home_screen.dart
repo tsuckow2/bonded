@@ -1045,22 +1045,11 @@ class _PathRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final summary = status.summaryFor(path.pathIndex);
-    String networkLabel = 'Path ${path.pathIndex}';
-    String? bindAddress;
-    if (summary != null) {
-      final split = summary.indexOf(':');
-      if (split > 0) {
-        final kind = summary.substring(0, split);
-        networkLabel = switch (kind.toLowerCase()) {
-          'wifi' => 'Wi-Fi',
-          'cellular' => 'Cellular',
-          'ethernet' => 'Ethernet',
-          _ => kind,
-        };
-        bindAddress = summary.substring(split + 1);
-      }
-    }
+    // Label by the row's own bind address, never by vec position
+    // (regression 3): the platform's summary list is sorted by
+    // transport priority, so the index join crossed the labels
+    // on a cellular-only start with Wi-Fi added late.
+    final (networkLabel, bindAddress) = status.describePathFor(path);
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 6),
       child: InkWell(

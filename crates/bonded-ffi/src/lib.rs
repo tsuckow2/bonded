@@ -13,7 +13,7 @@ use bonded_core::config::ClientConfig;
 use bonded_core::config::SocketNetworkBindFn;
 use bonded_core::config::SocketProtectFn;
 use bonded_core::session::SessionFrame;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 #[cfg(unix)]
 use std::fs::File;
 #[cfg(unix)]
@@ -684,8 +684,15 @@ impl SessionLoopSink for AndroidSessionSink {
         transports: &[ClientTransport],
         path_index_of: &[Option<usize>],
         active_index: usize,
+        bind_addresses: &HashMap<usize, String>,
     ) {
-        publish_path_stats(&self.snapshot, transports, path_index_of, active_index);
+        publish_path_stats(
+            &self.snapshot,
+            transports,
+            path_index_of,
+            active_index,
+            bind_addresses,
+        );
     }
 
     fn sync_transport_snapshot(
@@ -1055,6 +1062,16 @@ struct AndroidPathStat {
     /// Supervisor path index of this transport; `None` for peer relays,
     /// which have no path index.
     path_index: Option<usize>,
+    /// Desired local bind address for this path, from the worker's
+    /// desired-address map keyed by path index (regression 3):
+    /// the row's own label key. The UI joins the row to its
+    /// network by this address, never by vec position — the
+    /// platform's summary list is sorted by transport priority,
+    /// so a late-added path's summary sits at a different
+    /// position than its path index. `None` for peer relays (no
+    /// path index) and for unbound paths (default-network dials,
+    /// no map entry); the UI falls back to the index join there.
+    bind_address: Option<String>,
     kind: String,
     active: bool,
     /// Debug-paused via long-press (see [`PathControl`]): still
@@ -1275,6 +1292,13 @@ fn snapshot_json(
                 .as_ref()
                 .map(|addr| format!("\"{}\"", escape_json(addr)))
                 .unwrap_or_else(|| "null".to_owned());
+            // The row's own bind address (regression 3): the UI's
+            // label key. Null for peer relays and unbound paths.
+            let bind_address = stat
+                .bind_address
+                .as_ref()
+                .map(|addr| format!("\"{}\"", escape_json(addr)))
+                .unwrap_or_else(|| "null".to_owned());
             let network_asn_org = stat
                 .network_asn_org
                 .as_ref()
@@ -1330,7 +1354,7 @@ fn snapshot_json(
                 .map(grade_json)
                 .unwrap_or_else(|| "null".to_owned());
             format!(
-                "{{\"pathIndex\":{},\"kind\":\"{}\",\"active\":{},\"paused\":{},\"outboundBytes\":{},\"inboundBytes\":{},\"wireTxBytes\":{},\"wireRxBytes\":{},\"quicPingFrames\":{},\"quicLostPackets\":{},\"quicLostBytes\":{},\"quicSentPackets\":{},\"lastRttMs\":{},\"serverSeenAddress\":{},\"networkAsnOrg\":{},\"networkPtr\":{},\"peerId\":{},\"peerDeviceName\":{},\"grade\":{}}}",
+                "{{\"pathIndex\":{},\"kind\":\"{}\",\"active\":{},\"paused\":{},\"outboundBytes\":{},\"inboundBytes\":{},\"wireTxBytes\":{},\"wireRxBytes\":{},\"quicPingFrames\":{},\"quicLostPackets\":{},\"quicLostBytes\":{},\"quicSentPackets\":{},\"lastRttMs\":{},\"serverSeenAddress\":{},\"bindAddress\":{},\"networkAsnOrg\":{},\"networkPtr\":{},\"peerId\":{},\"peerDeviceName\":{},\"grade\":{}}}",
                 path_index,
                 escape_json(&stat.kind),
                 stat.active,
@@ -1345,6 +1369,7 @@ fn snapshot_json(
                 quic_sent_packets,
                 stat.last_rtt_ms,
                 server_seen,
+                bind_address,
                 network_asn_org,
                 network_ptr,
                 peer_id,
@@ -1606,6 +1631,7 @@ fn publish_path_stats(
     transports: &[ClientTransport],
     path_index_of: &[Option<usize>],
     active_index: usize,
+    bind_addresses: &HashMap<usize, String>,
 ) {
     update_snapshot(snapshot, |session_snapshot| {
         let previous = std::mem::take(&mut session_snapshot.path_stats);
@@ -1680,6 +1706,16 @@ fn publish_path_stats(
                     );
                 AndroidPathStat {
                     path_index,
+                    // The row's own bind address (regression 3):
+                    // looked up by path index in the worker's
+                    // desired-address map, so a late-added path
+                    // carries the address it was dialed on even
+                    // when its vec position differs from the
+                    // platform's priority-sorted summary order.
+                    // Peer relays (no path index) and unbound
+                    // paths (no map entry) carry None.
+                    bind_address: path_index
+                        .and_then(|index| bind_addresses.get(&index).cloned()),
                     kind: client_transport_kind(transport).to_owned(),
                     active: index == active_index,
                     paused: prior.map(|stat| stat.paused).unwrap_or(false),
@@ -2661,6 +2697,7 @@ mod tests {
             path_stats: vec![
                 AndroidPathStat {
                     path_index: Some(0),
+                    bind_address: None,
                     kind: "QUIC".to_owned(),
                     active: true,
                     paused: false,
@@ -2682,6 +2719,7 @@ mod tests {
                 },
                 AndroidPathStat {
                     path_index: Some(1),
+                    bind_address: None,
                     kind: "WebSocketTls".to_owned(),
                     active: false,
                     paused: false,
@@ -2781,6 +2819,7 @@ mod tests {
             path_stats: vec![
                 AndroidPathStat {
                     path_index: Some(0),
+                    bind_address: None,
                     kind: "QUIC".to_owned(),
                     active: true,
                     paused: false,
@@ -2802,6 +2841,7 @@ mod tests {
                 },
                 AndroidPathStat {
                     path_index: Some(1),
+                    bind_address: None,
                     kind: "WebSocketTls".to_owned(),
                     active: false,
                     paused: false,
@@ -2848,6 +2888,72 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_json_carries_bind_address_and_null_when_unknown() {
+        use super::AndroidPathStat;
+        use super::AndroidSessionSnapshot;
+        use super::PeerShareRelayStats;
+        use super::SessionWakeupStats;
+        use std::sync::Arc;
+
+        // Regression 3 (v419): each snapshot row carries its own
+        // desired bind address — the UI's label key — so a row is
+        // labelled by its own address even when the platform's
+        // priority-sorted summary list orders it differently (a
+        // cellular-only start with Wi-Fi added late: path 1 is
+        // Wi-Fi, but summaries[0] is the Wi-Fi summary). A path
+        // with no bind address (peer relay, unbound dial) carries
+        // an explicit null, never an invented address.
+        let snapshot = AndroidSessionSnapshot {
+            state: "connected".to_owned(),
+            server_address: "example.test:443".to_owned(),
+            active_transport: "QUIC".to_owned(),
+            transport_count: 2,
+            peer_relay_count: 0,
+            accepted_peer_relay_count: 0,
+            outbound_packets: 10,
+            inbound_packets: 9,
+            outbound_bytes: 100,
+            inbound_bytes: 90,
+            relay_stats: Arc::new(PeerShareRelayStats::default()),
+            wakeup_stats: Arc::new(SessionWakeupStats::default()),
+            connected_at_ms: 1_700_000_000_000,
+            last_error: None,
+            peer_share_error: None,
+            path_stats: vec![
+                AndroidPathStat {
+                    path_index: Some(0),
+                    bind_address: Some("192.0.0.4".to_owned()),
+                    ..Default::default()
+                },
+                AndroidPathStat {
+                    path_index: Some(1),
+                    bind_address: Some("192.168.1.140".to_owned()),
+                    ..Default::default()
+                },
+                AndroidPathStat {
+                    path_index: None,
+                    bind_address: None,
+                    ..Default::default()
+                },
+            ],
+            interception: None,
+        };
+        let json = super::snapshot_json(&snapshot, &[]);
+        assert!(
+            json.contains("\"bindAddress\":\"192.0.0.4\""),
+            "cellular row should carry its bind address: {json}"
+        );
+        assert!(
+            json.contains("\"bindAddress\":\"192.168.1.140\""),
+            "late-added Wi-Fi row should carry its bind address: {json}"
+        );
+        assert!(
+            json.contains("\"bindAddress\":null"),
+            "address-less row should carry an explicit null bind address: {json}"
+        );
+    }
+
+    #[test]
     fn snapshot_json_carries_peer_device_names_and_null_when_unknown() {
         use super::AndroidPathStat;
         use super::AndroidSessionSnapshot;
@@ -2879,6 +2985,7 @@ mod tests {
             peer_share_error: None,
             path_stats: vec![AndroidPathStat {
                 path_index: None,
+                bind_address: None,
                 kind: "PeerRelay".to_owned(),
                 active: true,
                 paused: false,
@@ -3087,6 +3194,7 @@ mod tests {
     ) -> AndroidPathStat {
         AndroidPathStat {
             path_index,
+            bind_address: None,
             kind: if peer_id.is_some() {
                 "PeerRelay".to_owned()
             } else {

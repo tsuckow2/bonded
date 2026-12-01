@@ -204,6 +204,75 @@ class SessionSnapshotTest {
     }
 
     @Test
+    fun parseSessionPaths_readsBindAddress() {
+        // Regression 3 (v419): the row's own bind address must
+        // survive the Kotlin hop — Dart joins the row to its
+        // network by this address, and Kotlin dropping it (as it
+        // once dropped the wire bytes) would silently unfix the
+        // label swap.
+        val paths =
+                parseSessionPaths(
+                        JSONArray(
+                                """[
+                                    {"pathIndex": 0, "kind": "QUIC", "active": true,
+                                     "outboundBytes": 100, "inboundBytes": 90,
+                                     "lastRttMs": 12,
+                                     "bindAddress": "192.0.0.4"},
+                                    {"pathIndex": 1, "kind": "QUIC", "active": false,
+                                     "outboundBytes": 0, "inboundBytes": 0,
+                                     "lastRttMs": 0,
+                                     "bindAddress": "192.168.1.140"},
+                                    {"pathIndex": null, "kind": "PeerRelay", "active": true,
+                                     "outboundBytes": 0, "inboundBytes": 0,
+                                     "lastRttMs": 0}
+                                ]"""
+                        )
+                )
+        assertEquals(3, paths.size)
+        assertEquals("192.0.0.4", paths[0].bindAddress)
+        assertEquals("192.168.1.140", paths[1].bindAddress)
+        assertNull(paths[2].bindAddress)
+    }
+
+    @Test
+    fun parseSessionPaths_bindAddress_missingKey_readsNull() {
+        val paths = parseSessionPaths(JSONArray("""[{"kind": "QUIC"}]"""))
+        assertEquals(1, paths.size)
+        assertNull(paths[0].bindAddress)
+    }
+
+    @Test
+    fun sessionPathStatToMap_forwardsBindAddress() {
+        val map =
+                sessionPathStatToMap(
+                        SessionPathStat(
+                                pathIndex = 1,
+                                kind = "QUIC",
+                                active = true,
+                                outboundBytes = 100,
+                                inboundBytes = 90,
+                                lastRttMs = 12,
+                                serverSeenAddress = null,
+                                bindAddress = "192.168.1.140",
+                        )
+                )
+        assertEquals("192.168.1.140", map["bindAddress"])
+        val nullMap =
+                sessionPathStatToMap(
+                        SessionPathStat(
+                                pathIndex = null,
+                                kind = "PeerRelay",
+                                active = false,
+                                outboundBytes = 0,
+                                inboundBytes = 0,
+                                lastRttMs = 0,
+                                serverSeenAddress = null,
+                        )
+                )
+        assertNull(nullMap["bindAddress"])
+    }
+
+    @Test
     fun parseRelayedPeers_readsEntries() {
         val peers =
                 parseRelayedPeers(
