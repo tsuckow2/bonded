@@ -1,0 +1,20 @@
+// BondedVpnPlugin.idl — the UWP VPN plugin runtime class (4.104, issue #1).
+//
+// The Windows VPN framework activates this class when the user
+// connects the Bonded VPN profile. It implements
+// Windows.Networking.Vpn.IVpnPlugIn (Connect / Disconnect /
+// Encapsulate / Decapsulate / GetKeepAlivePayload); the
+// implementation in BondedVpnPlugin.cpp/h drives the Rust core
+// through the plain C-ABI FFI (4.95) and moves packets between
+// the framework's VpnPacketBuffer lists and the FFI's packet
+// queues. C++/WinRT generates the projection headers and the
+// .winmd from this file at build time (Microsoft.Windows.CppWinRT
+// NuGet package, see the .vcxproj).
+
+namespace BondedVpnPlugin
+{
+    runtimeclass BondedVpnPlugin : Windows.Networking.Vpn.IVpnPlugIn
+    {
+        BondedVpnPlugin();
+    }
+}

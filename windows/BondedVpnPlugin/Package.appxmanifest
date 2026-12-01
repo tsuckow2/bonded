@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Package.appxmanifest — Bonded UWP VPN plugin package (4.104).
+  Identity is a placeholder: Store submission needs a Partner
+  Center app identity (Name + Publisher) reserved by Tom; the
+  networkingVpnProvider restricted capability needs Microsoft's
+  review before the Store will accept the package. Sideloading
+  needs the .msix signed with a cert trusted on the target machine.
+  The CI job packs this manifest unsigned (build check only).
+-->
+<Package
+  xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+  xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+  xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+  IgnorableNamespaces="uap rescap">
+  <Identity
+    Name="Codingwell.BondedVpnPlugin"
+    Publisher="CN=Bonded"
+    Version="0.1.0.0"
+    ProcessorArchitecture="x64" />
+  <Properties>
+    <DisplayName>Bonded VPN</DisplayName>
+    <PublisherDisplayName>Bonded</PublisherDisplayName>
+    <Logo>Assets\Logo.png</Logo>
+  </Properties>
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Universal" MinVersion="10.0.17763.0" MaxVersionTested="10.0.26100.0" />
+  </Dependencies>
+  <Resources>
+    <Resource Language="en-US" />
+  </Resources>
+  <Applications>
+    <Application Id="App" Executable="$targetnametoken$.exe" EntryPoint="BondedVpnPlugin.App">
+      <uap:VisualElements
+        DisplayName="Bonded VPN"
+        Description="Bonded multipath VPN"
+        BackgroundColor="transparent"
+        Square150x150Logo="Assets\Square150x150Logo.png"
+        Square44x44Logo="Assets\Square44x44Logo.png" />
+      <Extensions>
+        <!-- The VPN framework activates this background task when
+             the user connects the Bonded VPN profile; the task's
+             entry point is the IVpnPlugIn runtime class. -->
+        <Extension Category="windows.backgroundTasks" EntryPoint="BondedVpnPlugin.BondedVpnPlugin">
+          <BackgroundTasks>
+            <Task Type="vpnClient" />
+          </BackgroundTasks>
+        </Extension>
+      </Extensions>
+    </Application>
+  </Applications>
+  <Capabilities>
+    <Capability Name="internetClient" />
+    <Capability Name="privateNetworkClientServer" />
+    <rescap:Capability Name="networkingVpnProvider" />
+  </Capabilities>
+</Package>
