@@ -3,6 +3,7 @@ pub mod auth;
 pub mod config;
 pub mod diagnostics;
 pub mod flow;
+pub mod grade;
 pub mod heartbeat;
 pub mod traffic_mode;
 pub mod overhead;

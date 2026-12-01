@@ -112,8 +112,12 @@ static PATH_GRADES: std::sync::RwLock<Vec<Option<u8>>> =
 fn set_path_grades(json: &str) {
     let grades: Vec<Option<u8>> = serde_json::from_str(json).unwrap_or_default();
     if let Ok(mut guard) = PATH_GRADES.write() {
-        *guard = grades;
+        *guard = grades.clone();
     }
+    // Dual-run (4.117 slice 1): compare the pushed Dart grades
+    // against the core grades from the same samples. Log only —
+    // Dart stays authoritative.
+    dual_run_compare(&grades);
 }
 
 /// Snapshot the live grades for one packet's pin decision. Cloned
@@ -434,6 +438,176 @@ macro_rules! alog_warn  { ($($arg:tt)*) => { eprintln!("[bonded-ffi] WARN: {}", 
 #[cfg(not(target_os = "android"))]
 #[allow(unused_macros)]
 macro_rules! alog_error { ($($arg:tt)*) => { eprintln!("[bonded-ffi] ERROR: {}", format!($($arg)*)); } }
+
+/// Dual-run grade comparison (4.117 slice 1).
+///
+/// The core grade function (`bonded_core::grade`) is proven against
+/// the Dart grader by running both on the same snapshot stream and
+/// logging any disagreement. Dart stays authoritative: a mismatch
+/// is a log line only — it never crashes, never overrides the Dart
+/// grades in `PATH_GRADES`, and never changes best-transport
+/// ranking. `grade_scoring.dart` / `transport_grade.dart` are the
+/// dual-run reference source; this module ports their rules
+/// exactly (including the 4.86 exploration prior: insufficient
+/// data grades 99).
+///
+/// How the two runs stay aligned: Dart's home screen fetches the
+/// snapshot, records it into its tracker, then pushes the grades
+/// computed from that same snapshot. The FFI mirrors that order:
+/// `get_session_snapshot_json` feeds the snapshot into the core
+/// trackers ([`dual_run_feed`]), and `set_path_grades` compares
+/// the pushed Dart grades against the core grades from those same
+/// samples ([`dual_run_compare`]).
+///
+/// The core trackers are keyed exactly like Dart's
+/// `gradeKeysForPaths` (`session_status.dart`): direct paths by
+/// supervisor index (`d{index}`), peer-relay legs by peer id +
+/// kind + 1-based leg number within the peer
+/// (`r{peer}:{kind}:{leg}`). A new `connected_at_ms` resets them,
+/// like Dart's `beginSession`; a path absent from a snapshot loses
+/// its baseline, like Dart's gap branch. A push whose length does
+/// not match the last snapshot's path list (e.g. the session-start
+/// clear) is skipped, not compared: it carries no grade for the
+/// current snapshot shape.
+#[derive(Default)]
+struct DualRunGrades {
+    trackers: std::collections::HashMap<String, bonded_core::grade::PathGradeTracker>,
+    last_keys: Vec<String>,
+    last_poll: Option<Instant>,
+    last_connected_at_ms: u64,
+}
+
+static DUAL_RUN_GRADES: OnceLock<Mutex<DualRunGrades>> = OnceLock::new();
+
+fn dual_run_grades() -> &'static Mutex<DualRunGrades> {
+    DUAL_RUN_GRADES.get_or_init(|| Mutex::new(DualRunGrades::default()))
+}
+
+/// Grade keys for a snapshot's paths, mirroring Dart's
+/// `gradeKeysForPaths`: direct paths by supervisor index, peer
+/// legs numbered per peer in snapshot order (matching the leg
+/// numbers the Peer connections card shows).
+fn dual_run_grade_keys(path_stats: &[AndroidPathStat]) -> Vec<String> {
+    let mut leg_number: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    path_stats
+        .iter()
+        .map(|stat| match stat.path_index {
+            Some(index) => format!("d{index}"),
+            None => {
+                let peer = stat.peer_id.clone().unwrap_or_default();
+                let leg = {
+                    let count = leg_number.entry(peer).or_insert(0);
+                    *count += 1;
+                    *count
+                };
+                format!(
+                    "r{}:{}:{}",
+                    stat.peer_id.as_deref().unwrap_or("?"),
+                    stat.kind,
+                    leg
+                )
+            }
+        })
+        .collect()
+}
+
+/// Feed one snapshot into the core dual-run trackers. Only
+/// connected snapshots are graded — Dart's tracker ignores the
+/// rest too. The interval is the time since the previous snapshot
+/// fetch (the home-screen poll cadence, ~1 s), matching Dart's
+/// wall-clock `dt` between `record` calls.
+fn dual_run_feed(snapshot: &AndroidSessionSnapshot) {
+    if snapshot.state != "connected" {
+        return;
+    }
+    let Ok(mut state) = dual_run_grades().lock() else {
+        return;
+    };
+    let now = Instant::now();
+    let dt_ms = match state.last_poll {
+        Some(prev) => now.saturating_duration_since(prev).as_millis() as u64,
+        None => 0,
+    };
+    state.last_poll = Some(now);
+    if snapshot.connected_at_ms != state.last_connected_at_ms {
+        state.trackers.clear();
+        state.last_connected_at_ms = snapshot.connected_at_ms;
+    }
+    let keys = dual_run_grade_keys(&snapshot.path_stats);
+    let absent: Vec<String> = state
+        .trackers
+        .keys()
+        .filter(|key| !keys.contains(key))
+        .cloned()
+        .collect();
+    for key in absent {
+        if let Some(tracker) = state.trackers.get_mut(&key) {
+            tracker.mark_absent();
+        }
+    }
+    for (key, stat) in keys.iter().zip(snapshot.path_stats.iter()) {
+        let tracker = state.trackers.entry(key.clone()).or_default();
+        tracker.record(&bonded_core::grade::PathSample {
+            dt_ms,
+            rtt_ms: stat.last_rtt_ms,
+            active: stat.active,
+            quic_ping_frames: stat.quic_ping_frames,
+            quic_lost_packets: stat.quic_lost_packets,
+            quic_sent_packets: stat.quic_sent_packets,
+            inbound_bytes: stat.inbound_bytes,
+            outbound_bytes: stat.outbound_bytes,
+        });
+    }
+    state.last_keys = keys;
+}
+
+/// Compare the Dart grades just pushed against the core grades
+/// from the same samples. Logs every mismatch (never crashes,
+/// never overrides). Skipped when the push does not match the
+/// last snapshot's path list.
+fn dual_run_compare(dart_grades: &[Option<u8>]) {
+    let Ok(state) = dual_run_grades().lock() else {
+        return;
+    };
+    if dart_grades.len() != state.last_keys.len() {
+        return;
+    }
+    for (index, key) in state.last_keys.iter().enumerate() {
+        let core = state.trackers.get(key).and_then(|tracker| tracker.grade());
+        let dart = dart_grades[index];
+        match (core, dart) {
+            (Some(core), Some(dart)) if core.total != dart => {
+                alog_warn!(
+                    "dual-run grade mismatch (4.117 slice 1): path {} key {} core={} dart={} is_prior={}",
+                    index,
+                    key,
+                    core.total,
+                    dart,
+                    core.is_prior
+                );
+            }
+            (Some(core), None) => {
+                alog_warn!(
+                    "dual-run grade mismatch (4.117 slice 1): path {} key {} core={} dart=none is_prior={}",
+                    index,
+                    key,
+                    core.total,
+                    core.is_prior
+                );
+            }
+            (None, Some(dart)) => {
+                alog_warn!(
+                    "dual-run grade mismatch (4.117 slice 1): path {} key {} core=none dart={}",
+                    index,
+                    key,
+                    dart
+                );
+            }
+            _ => {}
+        }
+    }
+}
 
 /// Ask the stored VpnService to protect `fd` so the socket bypasses the VPN.
 #[cfg(target_os = "android")]
@@ -4184,6 +4358,11 @@ fn get_session_snapshot_json() -> Option<String> {
                 .lock()
                 .expect("android session snapshot lock poisoned")
                 .clone();
+            // Dual-run (4.117 slice 1): feed the snapshot into the
+            // core grade trackers so `set_path_grades` can compare
+            // the Dart grades against the core grades from the same
+            // samples. Log only; Dart stays authoritative.
+            dual_run_feed(&snapshot);
             snapshot_json(&snapshot)
         })
 }
@@ -5498,6 +5677,60 @@ mod tests {
         assert!(
             observed_ip_changed(Some("not-an-address"), new_ip),
             "an unparseable stored address counts as changed"
+        );
+    }
+
+    #[test]
+    fn dual_run_grade_keys_match_dart() {
+        // 4.117 slice 1: the dual-run comparison is only meaningful
+        // if the FFI keys its core trackers exactly like Dart's
+        // `gradeKeysForPaths` (session_status.dart). Direct paths
+        // by supervisor index; peer legs by peer id + kind + the
+        // 1-based leg number within the peer (4.108: two legs to
+        // one peer must not share one grade state).
+        use super::AndroidPathStat;
+        fn stat(path_index: Option<usize>, kind: &str, peer_id: Option<&str>) -> AndroidPathStat {
+            AndroidPathStat {
+                path_index,
+                kind: kind.to_owned(),
+                active: true,
+                paused: false,
+                outbound_bytes: 0,
+                inbound_bytes: 0,
+                wire_tx_bytes: None,
+                wire_rx_bytes: None,
+                quic_ping_frames: None,
+                quic_lost_packets: None,
+                quic_lost_bytes: None,
+                quic_sent_packets: None,
+                last_rtt_ms: 0,
+                server_seen_address: None,
+                network_asn_org: None,
+                network_ptr_hostname: None,
+                peer_id: peer_id.map(str::to_owned),
+                leg_id: None,
+                peer_device_name: None,
+            }
+        }
+        let keys = super::dual_run_grade_keys(&[
+            stat(Some(0), "h3", None),
+            stat(Some(3), "ws", None),
+            stat(None, "PeerRelay", Some("abcdef12")),
+            stat(None, "PeerRelay", Some("abcdef12")),
+            stat(None, "h3", Some("abcdef12")),
+        ]);
+        // Leg numbers count per peer, not per kind (Dart's
+        // `gradeKeysForPaths` keys its counter by peer id only):
+        // the h3 leg to the same peer is leg 3, not leg 1.
+        assert_eq!(
+            keys,
+            vec![
+                "d0",
+                "d3",
+                "rabcdef12:PeerRelay:1",
+                "rabcdef12:PeerRelay:2",
+                "rabcdef12:h3:3",
+            ]
         );
     }
 

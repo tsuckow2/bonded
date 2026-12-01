@@ -1,6 +1,17 @@
 /// Shared grading primitives, used by the per-transport grader
 /// (plan 4.50).
 ///
+/// DUAL-RUN REFERENCE SOURCE (plan 4.117 slice 1): this file, with
+/// `transport_grade.dart`, is the reference implementation the
+/// Rust core grade function (`crates/bonded-core/src/grade.rs`)
+/// ports exactly. The FFI compares the core grade against the Dart
+/// grade on every snapshot and logs a mismatch (never crashes,
+/// never overrides); Dart stays authoritative until the core
+/// function is proven equal on recorded snapshots. Do not change
+/// any scoring rule here without changing the core port to match
+/// (and vice versa) — a silent drift between the two is exactly
+/// what the dual-run harness is for.
+///
 /// These were originally written for the 4.47 session-grade card,
 /// which Tom removed (2026-11-17): grades belong on the transports,
 /// not the session. The session-only code (SessionGrade,
