@@ -1,9 +1,14 @@
-//! Session runtime (4.117 slices 4–5): one owner for the per-session
+//! Session runtime (4.117 slices 4–6): one owner for the per-session
 //! decisions the FFI worker loop used to implement inline — the
 //! supervisor state, the heartbeat / idle logic, the battery-saver
 //! (standby ping + cellular parking), and the adaptive pinning —
 //! and, since slice 5, the worker loop itself
-//! ([`SessionRuntime::run`]).
+//! ([`SessionRuntime::run`]); and, since slice 6, the shared
+//! session entry point both platform surfaces call
+//! ([`SessionHandle`] + [`SessionStartConfig`]): one handle, one
+//! control enum ([`PathControl`]). The FFI is thin translation
+//! over this entry point plus the snapshot JSON — it owns no
+//! runtime state of its own.
 //!
 //! The loop polls transports, publishes snapshots through a
 //! [`SessionLoopSink`], and drives the supervisor; it calls
@@ -80,12 +85,13 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bonded_core::adaptive::{AdaptiveFlowTable, AdaptivePin};
-use bonded_core::config::ClientConfig;
+use bonded_core::config::{ClientConfig, SocketNetworkBindFn, SocketProtectFn};
 use bonded_core::heartbeat::{
     is_idle, next_heartbeat_idle, standby_ping_due, IDLE_INTERVAL, STANDBY_PING_INTERVAL,
 };
@@ -449,6 +455,15 @@ pub struct SessionRuntime<H: PlatformHooks> {
     /// (defaults match the loop's: screen on, not dozing).
     display_interactive: bool,
     device_idle_mode: bool,
+    /// Traffic-mode engine for this session (4.51, 4.117 slice
+    /// 6): the rule table the UI handed over at session start,
+    /// replaceable live via [`PathControl::TrafficRules`]. Owned
+    /// per session by the runtime — the FFI process-global engine
+    /// this replaces could outlive a session and be read by the
+    /// next one before its start table was installed. The loop
+    /// reads it for every packet's pin decision; the sink no
+    /// longer provides it.
+    traffic_mode_engine: TrafficModeEngine,
     /// Adaptive pinning: the per-flow table and the session's
     /// monotonic clock for `decide`'s `now_ms`.
     adaptive_flows: AdaptiveFlowTable,
@@ -510,6 +525,7 @@ impl<H: PlatformHooks> SessionRuntime<H> {
             cellular_bind_addresses,
             display_interactive: true,
             device_idle_mode: false,
+            traffic_mode_engine: TrafficModeEngine::default(),
             adaptive_flows: AdaptiveFlowTable::new(),
             adaptive_epoch: now,
         }
@@ -801,6 +817,25 @@ impl<H: PlatformHooks> SessionRuntime<H> {
         self.device_idle_mode = idle;
     }
 
+    /// Replace the session's traffic-mode engine from the JSON
+    /// the UI hands over (4.51, 4.117 slice 6): session start /
+    /// live update via [`PathControl::TrafficRules`]. Malformed
+    /// JSON falls back to the default engine instead of breaking
+    /// the session — the same rule the FFI global applied — so
+    /// there is no failure to report.
+    pub fn set_traffic_mode_engine(&mut self, rules_json: &str) {
+        self.traffic_mode_engine =
+            TrafficModeEngine::from_json_or_default(rules_json);
+    }
+
+    /// Snapshot the session's traffic-mode engine for one
+    /// packet's pin decision. Cloned so the loop never holds a
+    /// borrow across the pin; rule updates are rare and the
+    /// table is small.
+    pub fn traffic_mode_engine(&self) -> TrafficModeEngine {
+        self.traffic_mode_engine.clone()
+    }
+
     /// Pin one outbound packet through the adaptive table
     /// (4.100): the single entry point the pin points use, so
     /// the runtime owns the per-flow state and a restart starts
@@ -1088,6 +1123,19 @@ pub enum PathControl {
     /// attempts deferred while dozing). No path is touched.
     /// `idle = true` means the device is dozing.
     DeviceIdleMode { idle: bool },
+    /// A new traffic-rules table (JSON) from the platform layer
+    /// (4.51), replacing the session's traffic-mode engine live
+    /// without restarting the session. This is the one control
+    /// message slice 6 had to ADD to the enum: every other
+    /// surface operation already had a variant, but the traffic
+    /// rules used to mutate an FFI process-global engine
+    /// (`TRAFFIC_MODE_ENGINE`) the sink read behind the loop's
+    /// back. The engine is per-session state now, owned by the
+    /// runtime (see [`SessionRuntime::set_traffic_mode_engine`]);
+    /// a malformed table falls back to the default engine, so
+    /// there is no failure to report and the send always
+    /// succeeds when a session is running.
+    TrafficRules { rules_json: String },
 }
 
 /// The seam between the session worker loop ([`SessionRuntime::run`])
@@ -1095,14 +1143,19 @@ pub enum PathControl {
 ///
 /// The loop needs to mutate the session snapshot (structure,
 /// counters, pong-derived names, grades), queue inbound packets the
-/// TUN sink could not take, read the traffic-mode engine and the
-/// per-path pin signals, and spawn the diagnostics uploader — and
-/// all of that state lives in `bonded-ffi` next to the snapshot JSON
-/// serialisation, which this slice does NOT move. So the loop calls
-/// these methods and the FFI implements them over its
-/// `AndroidSessionSnapshot` / `SessionGrades` / inbound queue, using
-/// the helpers that already lived there (`publish_path_stats`,
-/// `sync_transport_snapshot`, `path_signals`, …) unchanged.
+/// TUN sink could not take, read the per-path pin signals, and spawn
+/// the diagnostics uploader — and all of that state lives in
+/// `bonded-ffi` next to the snapshot JSON serialisation, which this
+/// slice does NOT move. So the loop calls these methods and the FFI
+/// implements them over its `AndroidSessionSnapshot` /
+/// `SessionGrades` / inbound queue, using the helpers that already
+/// lived there (`publish_path_stats`, `sync_transport_snapshot`,
+/// `path_signals`, …) unchanged.
+/// (4.117 slice 6 narrowed the seam by one method: the traffic-mode
+/// engine used to be read from the sink — behind it sat an FFI
+/// process-global — and is now owned per session by the runtime
+/// itself, installed at start and replaced live by
+/// [`PathControl::TrafficRules`].)
 ///
 /// The trait is deliberately wide and shallow: one method per
 /// snapshot operation the loop performed, so the move is a
@@ -1181,9 +1234,6 @@ pub trait SessionLoopSink: Send + Sync {
     /// by vec index. A list shorter than the transport set pads
     /// with the all-unknown signal.
     fn path_signals(&self, count: usize) -> Vec<PathSignal>;
-    /// Snapshot the session's traffic-mode engine for one packet's
-    /// pin decision.
-    fn traffic_mode_engine(&self) -> TrafficModeEngine;
     /// Queue an inbound packet the TUN sink could not take (the
     /// platform layer drains the queue).
     fn queue_inbound(&self, payload: Vec<u8>);
@@ -1407,6 +1457,12 @@ pub struct SessionRunParams<H: PlatformHooks> {
     pub establish_timeout: Duration,
     /// Per-transport close timeout (100 ms on Android).
     pub transport_close_timeout: Duration,
+    /// The session's traffic-mode rule table (JSON, 4.51): the
+    /// runtime installs it as its engine right after
+    /// construction, before any packet is pinned, so no packet
+    /// is ever pinned under a stale or empty engine. Live
+    /// updates arrive as [`PathControl::TrafficRules`].
+    pub traffic_rules_json: String,
     /// Transports already established by the caller (test seam):
     /// when `Some`, `run` skips establishment and uses these.
     /// Production passes `None`.
@@ -1668,6 +1724,7 @@ impl<H: PlatformHooks> SessionRuntime<H> {
             shutdown_slot,
             establish_timeout,
             transport_close_timeout,
+            traffic_rules_json,
             pre_established,
         } = params;
         // Doze flag (4.77), shared with the diagnostics uploader
@@ -1988,6 +2045,12 @@ impl<H: PlatformHooks> SessionRuntime<H> {
             transports.len(),
             Instant::now(),
         );
+        // Traffic modes (4.51, 4.117 slice 6): install the rule
+        // table the UI handed over before the loop starts pinning,
+        // so no packet is ever pinned under a stale or empty
+        // engine. The runtime owns the engine from here on; live
+        // updates arrive as PathControl::TrafficRules.
+        runtime.set_traffic_mode_engine(&traffic_rules_json);
         // Publish the shutdown handle so the stopping thread can
         // abort the supervisor task before joining this worker.
         if let Ok(mut slot) = shutdown_slot.lock() {
@@ -2085,6 +2148,20 @@ impl<H: PlatformHooks> SessionRuntime<H> {
                             device_idle_mode_flag
                                 .store(idle, Ordering::Relaxed);
                             tracing::info!("Worker: device idle mode={idle}");
+                        }
+                        Some(PathControl::TrafficRules { rules_json }) => {
+                            // Live traffic-rules update (4.51,
+                            // 4.117 slice 6): replace the
+                            // session's engine; the next packet
+                            // pins under the new table. A
+                            // malformed table falls back to the
+                            // default engine inside
+                            // `set_traffic_mode_engine`, so there
+                            // is no failure to report.
+                            runtime.set_traffic_mode_engine(&rules_json);
+                            tracing::info!(
+                                "Worker: traffic rules updated"
+                            );
                         }
                         Some(PathControl::Reset { path_index }) => {
                             if let Some(vec_index) =
@@ -2663,7 +2740,7 @@ impl<H: PlatformHooks> SessionRuntime<H> {
                             // way). A flow pinned by a rule to
                             // another mode never reaches the
                             // table — the engine's order stands.
-                            let engine = sink.traffic_mode_engine();
+                            let engine = runtime.traffic_mode_engine();
                             let pin = runtime.pin_for_packet(
                                 &engine,
                                 &packet,
@@ -3380,6 +3457,413 @@ impl<H: PlatformHooks> SessionRuntime<H> {
         // path relies on the tokio runtime drop, as before.
         runtime.shutdown();
         tracing::info!("Worker thread: exiting main loop");
+    }
+}
+
+/// Outer establishment timeout for a session start (30 s — was
+/// `ANDROID_PATH_ESTABLISH_TIMEOUT` in the FFI, Android and
+/// desktop alike: with two paths and a bind-aware attempt first,
+/// path 0 can take close to 16 s before the inner layer reports a
+/// failure, so the outer wrapper never races the inner per-attempt
+/// timeouts).
+pub const DEFAULT_ESTABLISH_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Per-transport close timeout (100 ms — was
+/// `ANDROID_TRANSPORT_CLOSE_TIMEOUT` in the FFI).
+pub const DEFAULT_TRANSPORT_CLOSE_TIMEOUT: Duration = Duration::from_millis(100);
+
+/// Install the rustls crypto provider (ring) once. Moved verbatim
+/// from `bonded-ffi` (4.117 slice 6): a session opens TLS
+/// connections (QUIC / WSS transports), so the provider must be
+/// installed before the worker spawns — on desktop there is no
+/// `JNI_OnLoad` to do it. Called by [`SessionHandle::start`] and
+/// by the pairing entry points, which dial on their own. Public
+/// because the FFI also calls it from `JNI_OnLoad`, to install the
+/// provider at library load time (before any session or pairing
+/// call).
+pub fn ensure_crypto_provider() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
+/// Move WireGuard to the front of the transport preference list for
+/// battery saver (it is the cheapest transport per byte: kernel
+/// crypto, no TLS/QUIC framing). No-op when WireGuard is absent or
+/// already first; the remaining order is unchanged. Moved verbatim
+/// from `bonded-ffi` (4.117 slice 6): it is session-start config
+/// assembly, applied to the effective list whether it came from
+/// the server record or the default.
+pub(crate) fn prefer_wireguard_first(protocols: &mut Vec<String>) {
+    if let Some(position) = protocols
+        .iter()
+        .position(|protocol| protocol.eq_ignore_ascii_case("wireguard"))
+    {
+        let wireguard = protocols.remove(position);
+        protocols.insert(0, wireguard);
+    }
+}
+
+/// Typed session-start parameters — the shared entry point's start
+/// contract (4.117 slice 6).
+///
+/// Both platform surfaces translate their wire format into this
+/// one struct (JNI: eighteen scalar args; C-ABI: one JSON object)
+/// and the client owns all config assembly from here on: the base
+/// client config, the protocol list, battery-saver ordering,
+/// peer-share normalisation, and the socket callbacks. The FFI
+/// translates wire formats into this struct; it decides nothing.
+pub struct SessionStartConfig {
+    /// Server address as configured ("host:port" or a hostname).
+    pub server_address: String,
+    /// Pre-resolved server address ("ip:port", "" = resolve).
+    pub resolved_server_address: String,
+    /// Base64 server identity public key.
+    pub server_public_key: String,
+    /// Preferred protocols, in order (already split from the
+    /// platform's CSV / JSON form; empty = the default list
+    /// `h3,wireguard,wss`).
+    pub protocols: Vec<String>,
+    /// Requested direct-path count (clamped to >= 1).
+    pub requested_paths: usize,
+    /// Direct-path bind addresses.
+    pub bind_addresses: Vec<String>,
+    /// Cellular bind addresses.
+    pub cellular_bind_addresses: Vec<String>,
+    /// Peer sharing enabled (provide uplinks to peers).
+    pub peer_share_enabled: bool,
+    /// Bind address for the peer listener (None = any).
+    pub peer_share_bind_address: Option<String>,
+    /// IP to advertise to peers (None = auto).
+    pub peer_share_advertise_ip: Option<String>,
+    /// Max peer-share consumers.
+    pub peer_share_max_consumers: u32,
+    /// Peer-share relay bandwidth cap in kbps (0 = unlimited).
+    pub peer_share_relay_bandwidth_kbps: u64,
+    /// Periodic diagnostics upload enabled.
+    pub diagnostics_upload_enabled: bool,
+    /// Diagnostics upload period in seconds.
+    pub diagnostics_upload_period_secs: u64,
+    /// Writable dir for keys/state.
+    pub storage_dir: PathBuf,
+    /// Battery saver on.
+    pub battery_saver: bool,
+    /// The traffic-mode rule table (JSON) the UI handed over at
+    /// session start; the runtime installs it before pinning.
+    pub traffic_rules_json: String,
+    /// Platform socket callbacks (Android `VpnService.protect` /
+    /// bindSocket, installed by the FFI; `None` on desktop).
+    /// Carried here so the client config the transports dial
+    /// with has them, and the platform hooks the FFI builds from
+    /// the same closures agree with it.
+    pub socket_protect: Option<SocketProtectFn>,
+    pub socket_network_bind: Option<SocketNetworkBindFn>,
+    /// Outer establishment timeout.
+    pub establish_timeout: Duration,
+    /// Per-transport close timeout.
+    pub transport_close_timeout: Duration,
+}
+
+impl Default for SessionStartConfig {
+    fn default() -> Self {
+        Self {
+            server_address: String::new(),
+            resolved_server_address: String::new(),
+            server_public_key: String::new(),
+            protocols: Vec::new(),
+            requested_paths: 1,
+            bind_addresses: Vec::new(),
+            cellular_bind_addresses: Vec::new(),
+            peer_share_enabled: false,
+            peer_share_bind_address: None,
+            peer_share_advertise_ip: None,
+            peer_share_max_consumers: 1,
+            peer_share_relay_bandwidth_kbps: 0,
+            diagnostics_upload_enabled: false,
+            diagnostics_upload_period_secs: 900,
+            storage_dir: PathBuf::new(),
+            battery_saver: false,
+            traffic_rules_json: "{}".to_owned(),
+            socket_protect: None,
+            socket_network_bind: None,
+            establish_timeout: DEFAULT_ESTABLISH_TIMEOUT,
+            transport_close_timeout: DEFAULT_TRANSPORT_CLOSE_TIMEOUT,
+        }
+    }
+}
+
+impl SessionStartConfig {
+    /// The base [`ClientConfig`] for a storage dir + server
+    /// identity: device name, server addresses/key, the default
+    /// protocol list, and the device key paths. The session start
+    /// builds on this ([`SessionStartConfig::into_client_config`]);
+    /// the pairing entry points use it directly (they dial
+    /// without a session). Moved verbatim from `bonded-ffi`'s
+    /// `android_client_config` (4.117 slice 6) — including the
+    /// `android-client` device name, which the desktop surface
+    /// has always used too and the server already sees.
+    pub fn base_client_config(
+        server_address: &str,
+        resolved_server_address: &str,
+        server_public_key: &str,
+        storage_dir: &Path,
+    ) -> ClientConfig {
+        let mut config = ClientConfig::default();
+        config.client.device_name = "android-client".to_owned();
+        config.client.server_public_address = server_address.to_owned();
+        config.client.server_websocket_address = server_address.to_owned();
+        config.client.server_resolved_address = resolved_server_address.to_owned();
+        config.client.server_public_key = server_public_key.to_owned();
+        config.client.preferred_protocols =
+            vec!["h3".to_owned(), "wireguard".to_owned(), "wss".to_owned()];
+        config.client.allow_insecure_debug_transports = false;
+        config.client.private_key_path = storage_dir
+            .join("bonded-device-key.pem")
+            .display()
+            .to_string();
+        config.client.public_key_path = storage_dir
+            .join("bonded-device-key.pub")
+            .display()
+            .to_string();
+        config
+    }
+
+    /// Assemble the full session [`ClientConfig`] from this start
+    /// config. Moved verbatim from `bonded-ffi`'s
+    /// `start_android_session` config block (4.117 slice 6):
+    /// protocol gating, battery-saver ordering, bind addresses,
+    /// peer-share settings, and the socket callbacks.
+    pub fn into_client_config(self) -> ClientConfig {
+        let mut config = Self::base_client_config(
+            &self.server_address,
+            &self.resolved_server_address,
+            &self.server_public_key,
+            &self.storage_dir,
+        );
+        if !self.protocols.is_empty() {
+            config.client.allow_insecure_debug_transports = self
+                .protocols
+                .iter()
+                .any(|protocol| protocol.eq_ignore_ascii_case("naive_tcp"));
+            config.client.preferred_protocols = self.protocols;
+        }
+        // Battery saver: WireGuard first (cheapest transport per
+        // byte), applied to the effective list whether it came
+        // from the server record or the default. When off, the
+        // order is untouched.
+        config.client.battery_saver = self.battery_saver;
+        config.client.cellular_bind_addresses = self.cellular_bind_addresses;
+        if self.battery_saver {
+            prefer_wireguard_first(&mut config.client.preferred_protocols);
+        }
+        if !self.bind_addresses.is_empty() {
+            config.client.path_bind_addresses = self.bind_addresses;
+        }
+        config.client.peer_share_enabled = self.peer_share_enabled;
+        config.client.peer_share_max_consumers = self.peer_share_max_consumers.max(1);
+        config.client.peer_share_relay_bandwidth_kbps = self.peer_share_relay_bandwidth_kbps;
+        config.client.diagnostics_upload_enabled = self.diagnostics_upload_enabled;
+        config.client.diagnostics_upload_period_secs = self.diagnostics_upload_period_secs;
+        if let Some(bind_address) = self.peer_share_bind_address {
+            config.client.peer_share_bind_address = bind_address;
+        }
+        if let Some(advertise_ip) = self.peer_share_advertise_ip {
+            config.client.peer_share_advertise_ip = advertise_ip;
+        }
+        config.socket_protect = self.socket_protect;
+        config.socket_network_bind = self.socket_network_bind;
+        config
+    }
+}
+
+/// One live session: the shared entry point both platform surfaces
+/// call (4.117 slice 6) — one handle, one control enum
+/// ([`PathControl`]).
+///
+/// The FFI keeps the process's current-session slot and the
+/// snapshot the UI reads; this handle owns the worker thread, its
+/// channels, and the cancel token. Starting a session is
+/// [`SessionHandle::start`]; every live control is
+/// [`SessionHandle::send_control`]; stopping is
+/// [`SessionHandle::stop`], which joins the worker — the
+/// stop/start-during-connect double-worker hole stays closed
+/// because a new start cannot return until the old worker is
+/// gone (the FFI stops the current session first, as before).
+pub struct SessionHandle {
+    outbound_tx: mpsc::UnboundedSender<Vec<u8>>,
+    path_control_tx: mpsc::UnboundedSender<PathControl>,
+    cancel_token: CancellationToken,
+    /// The running session's supervisor shutdown handle,
+    /// published by [`SessionRuntime::run`] once the runtime
+    /// exists (4.117 slice 5). `stop` aborts the supervisor
+    /// through it before joining the worker, so no re-dial from
+    /// the stopped session can run after its replacement starts.
+    /// `None` until the worker publishes it (a stop before then
+    /// only cancels the token — the worker never got far enough
+    /// to spawn a supervisor).
+    shutdown_slot: Arc<Mutex<Option<RuntimeShutdownHandle>>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl SessionHandle {
+    /// Start a session: the shared entry point. Builds the
+    /// session config from `start`, wires the channels, and
+    /// spawns the worker thread running [`SessionRuntime::run`].
+    /// The worker owns its tokio runtime and reports a
+    /// runtime-build failure or a panic through the sink's
+    /// `set_error` (the snapshot reads "error", as the FFI's
+    /// worker did before this slice). Returns an error only
+    /// when the worker thread itself cannot be spawned — the
+    /// caller (FFI) records that on the snapshot.
+    pub fn start<H: PlatformHooks + 'static>(
+        hooks: Arc<H>,
+        sink: Arc<dyn SessionLoopSink>,
+        start: SessionStartConfig,
+    ) -> anyhow::Result<Self> {
+        // A session opens TLS connections (QUIC / WSS
+        // transports), so make sure the crypto provider is
+        // installed before the worker spawns — on desktop there
+        // is no JNI_OnLoad to do it.
+        ensure_crypto_provider();
+        let traffic_rules_json = start.traffic_rules_json.clone();
+        let establish_timeout = start.establish_timeout;
+        let transport_close_timeout = start.transport_close_timeout;
+        let requested_paths = start.requested_paths.max(1);
+        let config = start.into_client_config();
+
+        let (outbound_tx, outbound_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (path_control_tx, path_control_rx) = mpsc::unbounded_channel::<PathControl>();
+        let cancel_token = CancellationToken::new();
+        let shutdown_slot = Arc::new(Mutex::new(None));
+
+        let params = SessionRunParams {
+            hooks,
+            config,
+            requested_paths,
+            cancel_token: cancel_token.clone(),
+            sink: Arc::clone(&sink),
+            outbound_rx,
+            path_control_rx,
+            shutdown_slot: Arc::clone(&shutdown_slot),
+            establish_timeout,
+            transport_close_timeout,
+            traffic_rules_json,
+            pre_established: None,
+        };
+
+        // The worker thread is named so a lifecycle test (and a
+        // debugger) can tell a live session worker from any other
+        // thread: after `stop` returns, no thread by this name may
+        // remain — that is the observable proof the old worker is
+        // gone and the next start cannot run two workers at once.
+        // (13 chars, so Linux's 15-char /proc comm limit keeps it
+        // whole.)
+        let sink_for_errors = Arc::clone(&sink);
+        let worker = std::thread::Builder::new()
+            .name("bonded-worker".to_owned())
+            .spawn(move || {
+                let runtime = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(runtime) => runtime,
+                    Err(err) => {
+                        tracing::error!("Failed to create tokio runtime: {}", err);
+                        sink_for_errors.set_error(format!(
+                            "failed to create tokio runtime: {err}"
+                        ));
+                        return;
+                    }
+                };
+
+                // The session worker loop (4.117 slice 5): the
+                // whole loop — establishment, discovery, the main
+                // select, teardown — lives in
+                // `SessionRuntime::run`. This thread only owns the
+                // tokio runtime and the panic translation, as
+                // before.
+                let catch_result =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        runtime.block_on(SessionRuntime::run(params));
+                    }));
+                if let Err(panic_val) = catch_result {
+                    let msg = panic_val
+                        .downcast_ref::<String>()
+                        .map(String::as_str)
+                        .or_else(|| panic_val.downcast_ref::<&str>().copied())
+                        .unwrap_or("(non-string panic payload)");
+                    tracing::error!("Worker panicked: {}", msg);
+                    sink_for_errors.set_error(format!("worker panicked: {msg}"));
+                }
+            });
+        let worker = match worker {
+            Ok(worker) => worker,
+            Err(err) => {
+                tracing::error!("Failed to spawn session worker thread: {}", err);
+                return Err(anyhow::anyhow!(
+                    "failed to spawn session worker thread: {err}"
+                ));
+            }
+        };
+
+        Ok(Self {
+            outbound_tx,
+            path_control_tx,
+            cancel_token,
+            shutdown_slot,
+            worker: Some(worker),
+        })
+    }
+
+    /// Send one control message to the running session worker.
+    /// Shared by the JNI wrappers and the desktop C-ABI through
+    /// the FFI slot: both are thin translation layers over this.
+    /// Returns false when no worker is running (the caller
+    /// re-pushes the current state at session start).
+    pub fn send_control(&self, control: PathControl) -> bool {
+        self.path_control_tx.send(control).is_ok()
+    }
+
+    /// Queue one outbound packet (as read from the platform
+    /// tunnel) for the worker. Returns false when the worker is
+    /// gone (or its channel is closed) — the caller records the
+    /// session error.
+    pub fn queue_outbound(&self, packet: Vec<u8>) -> bool {
+        self.outbound_tx.send(packet).is_ok()
+    }
+
+    /// Stop the session (4.117 slice 5): cancel the token (the
+    /// worker selects on it in establishment, discovery and the
+    /// main loop, so it exits promptly from every phase), wake
+    /// the loop with an empty outbound packet if it is parked on
+    /// the outbound channel, abort the supervisor through the
+    /// shutdown handle the worker published, then JOIN the worker
+    /// — no timeout, no abandon. The old 250 ms abandon-and-leak
+    /// let a stop/start during connect run two workers
+    /// concurrently (whole-codebase review finding): the next
+    /// start stops the current session first, so it cannot spawn
+    /// until the old worker is gone. Idempotent: stopping an
+    /// already-stopped handle is a no-op. The snapshot's
+    /// "stopped" marking stays with the FFI (it owns the
+    /// snapshot); this only stops the worker.
+    pub fn stop(&mut self) {
+        self.cancel_token.cancel();
+        let _ = self.outbound_tx.send(Vec::new());
+        // Abort the supervisor before joining the worker: the
+        // supervisor task outlives the loop's select (a dial
+        // deadline is 30 s), so the token alone cannot stop it,
+        // and a re-dial from the stopped session must never run
+        // after its replacement starts. No supervisor was ever
+        // spawned (stop before the runtime existed) — a no-op.
+        if let Ok(slot) = self.shutdown_slot.lock() {
+            if let Some(shutdown) = slot.as_ref() {
+                shutdown.shutdown();
+            }
+        }
+        if let Some(worker) = self.worker.take() {
+            // Join with no timeout: the worker exits promptly on
+            // the cancelled token from every phase, and abandoning
+            // it here would resurrect the double-worker hole.
+            let _ = worker.join();
+        }
     }
 }
 
@@ -4535,7 +5019,6 @@ mod tests {
         NoteInboundReceived { index: usize, len: u64 },
         ServerSeenAddress { path: usize },
         PathSignals { count: usize },
-        TrafficEngine,
         QueueInbound { len: usize },
         NoteHeartbeatPing,
         NotePeerRegistered,
@@ -4547,7 +5030,7 @@ mod tests {
     }
 
     /// Test sink: records every call in order; answers pin signals
-    /// with the all-unknown signal and the default traffic engine.
+    /// with the all-unknown signal.
     struct FakeSessionSink {
         calls: Mutex<Vec<SinkCall>>,
         redial_attempts: Arc<AtomicU64>,
@@ -4685,11 +5168,6 @@ mod tests {
             ]
         }
 
-        fn traffic_mode_engine(&self) -> TrafficModeEngine {
-            self.record(SinkCall::TrafficEngine);
-            TrafficModeEngine::default()
-        }
-
         fn queue_inbound(&self, payload: Vec<u8>) {
             self.record(SinkCall::QueueInbound {
                 len: payload.len(),
@@ -4821,6 +5299,7 @@ mod tests {
             shutdown_slot: Arc::clone(&shutdown_slot),
             establish_timeout: Duration::from_secs(30),
             transport_close_timeout: Duration::from_millis(100),
+            traffic_rules_json: "{}".to_owned(),
             pre_established: Some(transports),
         }));
         RunningSession {
@@ -5234,5 +5713,346 @@ mod tests {
             "the session must error when every path fails discovery, got {:?}",
             session.sink.calls()
         );
+    }
+
+    // Slice 6 — the shared entry point: config assembly, the
+    // runtime-owned traffic engine, the TrafficRules control
+    // through `run`, and the SessionHandle lifecycle.
+
+    #[test]
+    fn session_start_config_assembles_the_client_config() {
+        let start = SessionStartConfig {
+            server_address: "example.com:8443".to_owned(),
+            resolved_server_address: "192.0.2.1:8443".to_owned(),
+            server_public_key: "server-pub".to_owned(),
+            protocols: vec!["naive_tcp".to_owned(), "wss".to_owned()],
+            requested_paths: 2,
+            bind_addresses: vec!["192.0.2.10".to_owned()],
+            cellular_bind_addresses: vec!["192.0.2.20".to_owned()],
+            peer_share_enabled: true,
+            peer_share_bind_address: Some("192.0.2.10".to_owned()),
+            peer_share_advertise_ip: Some("192.0.2.30".to_owned()),
+            peer_share_max_consumers: 3,
+            peer_share_relay_bandwidth_kbps: 100,
+            diagnostics_upload_enabled: true,
+            diagnostics_upload_period_secs: 60,
+            storage_dir: PathBuf::from("/tmp/bonded-test"),
+            battery_saver: false,
+            traffic_rules_json: "{}".to_owned(),
+            socket_protect: None,
+            socket_network_bind: None,
+            ..Default::default()
+        };
+        let config = start.into_client_config();
+        assert_eq!(config.client.device_name, "android-client");
+        assert_eq!(config.client.server_public_address, "example.com:8443");
+        assert_eq!(config.client.server_websocket_address, "example.com:8443");
+        assert_eq!(config.client.server_resolved_address, "192.0.2.1:8443");
+        assert_eq!(config.client.server_public_key, "server-pub");
+        assert_eq!(
+            config.client.preferred_protocols,
+            vec!["naive_tcp", "wss"]
+        );
+        assert!(config.client.allow_insecure_debug_transports);
+        assert_eq!(
+            config.client.path_bind_addresses,
+            vec!["192.0.2.10"]
+        );
+        assert_eq!(
+            config.client.cellular_bind_addresses,
+            vec!["192.0.2.20"]
+        );
+        assert!(config.client.peer_share_enabled);
+        assert_eq!(config.client.peer_share_bind_address, "192.0.2.10");
+        assert_eq!(config.client.peer_share_advertise_ip, "192.0.2.30");
+        assert_eq!(config.client.peer_share_max_consumers, 3);
+        assert_eq!(config.client.peer_share_relay_bandwidth_kbps, 100);
+        assert!(config.client.diagnostics_upload_enabled);
+        assert_eq!(config.client.diagnostics_upload_period_secs, 60);
+        assert_eq!(
+            config.client.private_key_path,
+            "/tmp/bonded-test/bonded-device-key.pem"
+        );
+        assert_eq!(
+            config.client.public_key_path,
+            "/tmp/bonded-test/bonded-device-key.pub"
+        );
+        assert!(!config.client.battery_saver);
+        assert!(config.socket_protect.is_none());
+        assert!(config.socket_network_bind.is_none());
+    }
+
+    #[test]
+    fn session_start_config_battery_saver_moves_wireguard_first() {
+        let start = SessionStartConfig {
+            protocols: vec!["wss".to_owned(), "wireguard".to_owned(), "h3".to_owned()],
+            battery_saver: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            start.into_client_config().client.preferred_protocols,
+            vec!["wireguard", "wss", "h3"]
+        );
+        // Off: the order is untouched.
+        let start = SessionStartConfig {
+            protocols: vec!["wss".to_owned(), "wireguard".to_owned()],
+            battery_saver: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            start.into_client_config().client.preferred_protocols,
+            vec!["wss", "wireguard"]
+        );
+        // Empty protocols: the default list, wireguard moved first.
+        let start = SessionStartConfig {
+            battery_saver: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            start.into_client_config().client.preferred_protocols,
+            vec!["wireguard", "h3", "wss"]
+        );
+    }
+
+    #[test]
+    fn session_start_config_clamps_consumer_count() {
+        let start = SessionStartConfig {
+            peer_share_max_consumers: 0,
+            ..Default::default()
+        };
+        assert_eq!(
+            start.into_client_config().client.peer_share_max_consumers,
+            1
+        );
+    }
+
+    #[test]
+    fn prefer_wireguard_first_moves_wireguard_to_front() {
+        let mut protocols = vec!["wss".to_owned(), "wireguard".to_owned(), "h3".to_owned()];
+        prefer_wireguard_first(&mut protocols);
+        assert_eq!(protocols, vec!["wireguard", "wss", "h3"]);
+    }
+
+    #[test]
+    fn prefer_wireguard_first_is_noop_without_wireguard_or_when_first() {
+        let mut no_wireguard = vec!["wss".to_owned(), "h3".to_owned()];
+        prefer_wireguard_first(&mut no_wireguard);
+        assert_eq!(no_wireguard, vec!["wss", "h3"]);
+        let mut already_first = vec!["wireguard".to_owned(), "wss".to_owned()];
+        prefer_wireguard_first(&mut already_first);
+        assert_eq!(already_first, vec!["wireguard", "wss"]);
+    }
+
+    #[test]
+    fn runtime_traffic_engine_round_trips_and_falls_back_on_malformed_json() {
+        let mut runtime = test_runtime(t0());
+        // Default engine at construction.
+        assert_eq!(
+            runtime.traffic_mode_engine(),
+            bonded_core::traffic_mode::TrafficModeEngine::default()
+        );
+        runtime.set_traffic_mode_engine(
+            r#"{"defaultMode":"redundant","rules":[]}"#,
+        );
+        assert_eq!(
+            runtime.traffic_mode_engine().default_mode,
+            TrafficMode::Redundant
+        );
+        // Malformed JSON falls back to the default engine, never
+        // an error — the same rule the FFI global applied.
+        runtime.set_traffic_mode_engine("{not json");
+        assert_eq!(
+            runtime.traffic_mode_engine(),
+            bonded_core::traffic_mode::TrafficModeEngine::default()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn run_traffic_rules_control_fans_out_and_falls_back() {
+        // Two pre-established transports, both peers echoing: a
+        // redundant rule for the packet's destination must fan
+        // the packet out to both, and a malformed replacement
+        // table must drop it back to a single pin — the
+        // PathControl::TrafficRules arm applying the new engine
+        // live, through the same channel the JNI and C-ABI
+        // surfaces feed.
+        let (transport0, server_stream0) = test_transport_pair().await;
+        let (transport1, server_stream1) = test_transport_pair().await;
+        tokio::spawn(run_test_peer(server_stream0));
+        tokio::spawn(run_test_peer(server_stream1));
+        let session =
+            start_test_run(vec![(0, transport0), (1, transport1)], 2, run_test_config())
+                .await;
+        assert!(
+            poll_until_advance(|| session
+                .sink
+                .calls()
+                .contains(&SinkCall::SetConnected))
+            .await,
+            "run must reach connected"
+        );
+        let packet = udp_packet_between([192, 0, 2, 1], 1234, [192, 0, 2, 2], 443, 64);
+        // Baseline (default engine): one pin, one transport.
+        session
+            .outbound_tx
+            .send(packet.clone())
+            .expect("outbound channel should be open");
+        assert!(
+            poll_until_advance(|| {
+                session.sink.calls().iter().any(|call| matches!(
+                    call,
+                    SinkCall::NoteOutboundSent { indices, .. } if indices.len() == 1
+                ))
+            })
+            .await,
+            "the default engine must pin to one transport, got {:?}",
+            session.sink.calls()
+        );
+        // Live rule: 192.0.2.2 is redundant.
+        session
+            .control_tx
+            .send(PathControl::TrafficRules {
+                rules_json: r#"{"defaultMode":"default","rules":[{"id":"r","kind":"ip","target":"192.0.2.2","resolvedIps":[],"mode":"redundant"}]}"#.to_owned(),
+            })
+            .expect("control channel should be open");
+        // Let the run task apply the control before the packet
+        // is queued (the send wakes the select; yielding lets
+        // it run). The poll below retries the packet, so a
+        // lost race only costs a retry, never the test.
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        let mut fanned_out = false;
+        for _ in 0..5 {
+            session
+                .outbound_tx
+                .send(packet.clone())
+                .expect("outbound channel should be open");
+            if poll_until_advance(|| {
+                session.sink.calls().iter().any(|call| matches!(
+                    call,
+                    SinkCall::NoteOutboundSent { indices, .. } if indices == &[0, 1]
+                ))
+            })
+            .await
+            {
+                fanned_out = true;
+                break;
+            }
+        }
+        assert!(
+            fanned_out,
+            "the redundant rule must fan the packet out to both transports, got {:?}",
+            session.sink.calls()
+        );
+        // Malformed replacement table: back to the default
+        // engine, back to a single pin (a fresh flow, so no
+        // per-flow state from the redundant send can carry).
+        session
+            .control_tx
+            .send(PathControl::TrafficRules {
+                rules_json: "{not json".to_owned(),
+            })
+            .expect("control channel should be open");
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        let before = session.sink.calls().len();
+        let other_flow = udp_packet_between([192, 0, 2, 1], 4321, [192, 0, 2, 2], 443, 64);
+        session
+            .outbound_tx
+            .send(other_flow)
+            .expect("outbound channel should be open");
+        assert!(
+            poll_until_advance(|| {
+                session.sink.calls()[before..].iter().any(|call| matches!(
+                    call,
+                    SinkCall::NoteOutboundSent { indices, .. } if indices.len() == 1
+                ))
+            })
+            .await,
+            "a malformed table must fall back to a single pin, got {:?}",
+            session.sink.calls()
+        );
+        assert!(
+            !session.sink.calls()[before..].iter().any(|call| matches!(
+                call,
+                SinkCall::NoteOutboundSent { indices, .. } if indices.len() == 2
+            )),
+            "no packet after the malformed table may fan out, got {:?}",
+            session.sink.calls()
+        );
+
+        session.cancel_token.cancel();
+        session.task.await.expect("run must exit on shutdown");
+    }
+
+    #[test]
+    fn session_handle_start_stop_against_an_unreachable_server() {
+        // The handle owns the worker thread: start against a
+        // closed loopback port (establishment fails fast), watch
+        // the sink report the error, then stop joins the worker
+        // and the control/outbound channels close — a second
+        // stop is a no-op and a restart works.
+        let sink = Arc::new(FakeSessionSink::default());
+        let hooks = Arc::new(FakePlatformHooks::default());
+        let start = SessionStartConfig {
+            server_address: "127.0.0.1:9".to_owned(),
+            resolved_server_address: "127.0.0.1:9".to_owned(),
+            server_public_key: "server-pub".to_owned(),
+            protocols: vec!["naive_tcp".to_owned()],
+            requested_paths: 1,
+            storage_dir: std::env::temp_dir().join("bonded-handle-test"),
+            ..Default::default()
+        };
+        let mut handle = SessionHandle::start(
+            Arc::clone(&hooks),
+            Arc::clone(&sink) as Arc<dyn SessionLoopSink>,
+            start,
+        )
+        .expect("session handle should start");
+        let errored = (0..100).any(|_| {
+            std::thread::sleep(Duration::from_millis(50));
+            sink.calls()
+                .iter()
+                .any(|call| matches!(call, SinkCall::SetError(_)))
+        });
+        assert!(
+            errored,
+            "the worker must report the failed establishment, got {:?}",
+            sink.calls()
+        );
+        handle.stop();
+        // The worker is gone: control and outbound sends fail.
+        assert!(
+            !handle.send_control(PathControl::Pause {
+                path_index: 0,
+                paused: true,
+            }),
+            "control send must fail after stop"
+        );
+        assert!(
+            !handle.queue_outbound(vec![0u8; 8]),
+            "outbound queue must fail after stop"
+        );
+        // Double stop is a no-op, not a hang.
+        handle.stop();
+        // A restart works after the stop.
+        let start = SessionStartConfig {
+            server_address: "127.0.0.1:9".to_owned(),
+            resolved_server_address: "127.0.0.1:9".to_owned(),
+            server_public_key: "server-pub".to_owned(),
+            protocols: vec!["naive_tcp".to_owned()],
+            requested_paths: 1,
+            storage_dir: std::env::temp_dir().join("bonded-handle-test"),
+            ..Default::default()
+        };
+        let mut handle2 = SessionHandle::start(
+            Arc::clone(&hooks),
+            Arc::clone(&sink) as Arc<dyn SessionLoopSink>,
+            start,
+        )
+        .expect("a restart must start");
+        handle2.stop();
     }
 }

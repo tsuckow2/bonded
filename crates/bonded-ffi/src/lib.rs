@@ -1,6 +1,8 @@
-use bonded_client::{establish_transport_paths, peer_listener::PeerShareRelayStats, ClientTransport};
+use bonded_client::{peer_listener::PeerShareRelayStats, ClientTransport};
 use bonded_client::platform::CallbackPlatformHooks;
-use bonded_client::session_runtime::{SessionLoopSink, SessionRunParams, SessionRuntime};
+use bonded_client::session_runtime::{
+    client_transport_kind, SessionHandle, SessionLoopSink, SessionStartConfig,
+};
 /// The worker loop's control channel carries the client's
 /// [`PathControl`] (moved there verbatim in 4.117 slice 5): the
 /// FFI and the desktop C-ABI only translate into it.
@@ -8,12 +10,9 @@ pub(crate) use bonded_client::session_runtime::PathControl;
 #[cfg(test)]
 use bonded_client::establish_naive_tcp_session;
 use bonded_core::config::ClientConfig;
-#[cfg(target_os = "android")]
 use bonded_core::config::SocketNetworkBindFn;
-#[cfg(target_os = "android")]
 use bonded_core::config::SocketProtectFn;
-use bonded_core::session::{SessionFrame, SessionHeader, FLAG_PING, FLAG_PONG};
-use bytes::Bytes;
+use bonded_core::session::SessionFrame;
 use std::collections::VecDeque;
 #[cfg(unix)]
 use std::fs::File;
@@ -25,19 +24,9 @@ use std::path::PathBuf;
 use std::slice;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::thread::{self, JoinHandle};
-use std::time::Duration;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
-use tokio_util::sync::CancellationToken;
 
 mod desktop;
-
-// Per-path connect attempts inside establish_transport_paths each carry an 8s
-// timeout.  With two paths and a bind-aware attempt first, path 0 can take close
-// to 16s before the inner layer reports a failure.  Give the outer wrapper 30s so
-// it never races with the inner per-attempt timeouts and we always surface the
-// real error message rather than a generic outer-timeout.
-const ANDROID_PATH_ESTABLISH_TIMEOUT: Duration = Duration::from_secs(30);
 
 // ── JVM / VPN-service globals (Android only) ────────────────────────────────
 
@@ -57,36 +46,6 @@ static ANDROID_VPN_SERVICE: Mutex<Option<jni::objects::GlobalRef>> = Mutex::new(
 static TUN_WRITER: OnceLock<Mutex<Option<File>>> = OnceLock::new();
 
 static LAST_NATIVE_ERROR: Mutex<Option<String>> = Mutex::new(None);
-
-/// Traffic-mode engine for the running session (4.51): the rule table
-/// the UI handed over at session start, replaceable live via
-/// `nativeUpdateTrafficRules`. Not `#[cfg(android)]`-gated: the
-/// session tests exercise it on Linux too.
-static TRAFFIC_MODE_ENGINE: std::sync::RwLock<bonded_core::traffic_mode::TrafficModeEngine> =
-    std::sync::RwLock::new(bonded_core::traffic_mode::TrafficModeEngine {
-        default_mode: bonded_core::traffic_mode::TrafficMode::Default,
-        rules: Vec::new(),
-    });
-
-/// Snapshot the session's traffic-mode engine for one packet's pin
-/// decision. Cloned under a read lock so the worker never holds the
-/// lock while ordering; rule updates are rare and the table is small.
-fn traffic_mode_engine_snapshot() -> bonded_core::traffic_mode::TrafficModeEngine {
-    TRAFFIC_MODE_ENGINE
-        .read()
-        .map(|guard| guard.clone())
-        .unwrap_or_default()
-}
-
-/// Replace the session's traffic-mode engine from the JSON the UI
-/// hands over (session start / live update). Malformed JSON falls
-/// back to the default engine instead of breaking the session.
-fn set_traffic_mode_engine(json: &str) {
-    let engine = bonded_core::traffic_mode::TrafficModeEngine::from_json_or_default(json);
-    if let Ok(mut guard) = TRAFFIC_MODE_ENGINE.write() {
-        *guard = engine;
-    }
-}
 
 /// Per-session grade ownership (4.117 slice 2).
 ///
@@ -281,7 +240,7 @@ pub extern "system" fn JNI_OnLoad(vm: jni::JavaVM, _: *mut std::ffi::c_void) -> 
     let _ = ANDROID_JVM.set(vm);
 
     // Install the rustls crypto provider (ring) once at library load time.
-    ensure_crypto_provider();
+    bonded_client::session_runtime::ensure_crypto_provider();
 
     // Install a panic hook that writes the panic message to Android logcat so
     // panics in Rust worker threads are visible without a debugger.
@@ -677,34 +636,25 @@ fn write_inbound_packet_to_tun(payload: &[u8]) -> bool {
     }
 }
 
+/// The FFI's half of one session (4.117 slice 6): the client-owned
+/// [`SessionHandle`] (worker thread, channels, cancel token) plus
+/// the snapshot state the FFI owns and the UI reads — the
+/// [`AndroidSessionSnapshot`], the per-session [`SessionGrades`],
+/// and the inbound queue the platform layer drains. The worker
+/// lifecycle lives in the client handle now; this struct only pairs
+/// it with its snapshot.
 struct AndroidSessionHandle {
-    outbound_tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
-    inbound_queue: Arc<Mutex<VecDeque<Vec<u8>>>>,
+    session: SessionHandle,
     snapshot: Arc<Mutex<AndroidSessionSnapshot>>,
-    /// Per-session grade store (4.117 slice 2): the core trackers
-    /// for this session's paths, owned here so two concurrent
-    /// sessions can never share grades. Created fresh per session
-    /// start; the worker holds a second clone for the packet path.
     grades: Arc<Mutex<SessionGrades>>,
-    path_control_tx: tokio::sync::mpsc::UnboundedSender<PathControl>,
-    cancel_token: CancellationToken,
-    /// The running session's supervisor shutdown handle, published
-    /// by [`SessionRuntime::run`] once the runtime exists (4.117
-    /// slice 5). `stop_android_session` aborts the supervisor
-    /// through it before joining the worker, so no re-dial from the
-    /// stopped session can run after its replacement starts.
-    /// `None` until the worker publishes it (a stop before then
-    /// only cancels the token — the worker never got far enough
-    /// to spawn a supervisor).
-    shutdown_slot: Arc<Mutex<Option<bonded_client::session_runtime::RuntimeShutdownHandle>>>,
-    worker: Option<JoinHandle<()>>,
+    inbound_queue: Arc<Mutex<VecDeque<Vec<u8>>>>,
 }
 
 /// The FFI's [`SessionLoopSink`] (4.117 slice 5): the snapshot side
 /// of the moved worker loop.
 ///
 /// [`SessionRuntime::run`] drives the session; every snapshot
-/// mutation the old `start_android_session` worker performed inline
+/// mutation the old `start_session` worker performed inline
 /// goes through this sink, which applies it to the session's
 /// [`AndroidSessionSnapshot`] / [`SessionGrades`] / inbound queue
 /// with the existing FFI helpers unchanged — the snapshot JSON
@@ -928,10 +878,6 @@ impl SessionLoopSink for AndroidSessionSink {
                 .unwrap_or_default()
         };
         path_signals(&self.snapshot, &grade_totals, count)
-    }
-
-    fn traffic_mode_engine(&self) -> bonded_core::traffic_mode::TrafficModeEngine {
-        traffic_mode_engine_snapshot()
     }
 
     fn queue_inbound(&self, payload: Vec<u8>) {
@@ -1193,9 +1139,6 @@ const BONDED_FFI_OK: i32 = 0;
 const BONDED_FFI_ERR_NULL_POINTER: i32 = 1;
 const BONDED_FFI_ERR_DECODE: i32 = 2;
 
-
-const ANDROID_TRANSPORT_CLOSE_TIMEOUT: Duration = Duration::from_millis(100);
-
 #[repr(C)]
 pub struct BondedFrameMetadata {
     pub connection_id: u32,
@@ -1216,33 +1159,6 @@ fn decode_frame_metadata(raw: &[u8]) -> Result<BondedFrameMetadata, i32> {
 
 fn android_session_slot() -> &'static Mutex<Option<AndroidSessionHandle>> {
     ANDROID_SESSION.get_or_init(|| Mutex::new(None))
-}
-
-fn android_client_config(
-    server_address: &str,
-    resolved_server_address: &str,
-    server_public_key: &str,
-    storage_dir: &str,
-) -> ClientConfig {
-    let mut config = ClientConfig::default();
-    let storage_root = PathBuf::from(storage_dir);
-    config.client.device_name = "android-client".to_owned();
-    config.client.server_public_address = server_address.to_owned();
-    config.client.server_websocket_address = server_address.to_owned();
-    config.client.server_resolved_address = resolved_server_address.to_owned();
-    config.client.server_public_key = server_public_key.to_owned();
-    config.client.preferred_protocols =
-        vec!["h3".to_owned(), "wireguard".to_owned(), "wss".to_owned()];
-    config.client.allow_insecure_debug_transports = false;
-    config.client.private_key_path = storage_root
-        .join("bonded-device-key.pem")
-        .display()
-        .to_string();
-    config.client.public_key_path = storage_root
-        .join("bonded-device-key.pub")
-        .display()
-        .to_string();
-    config
 }
 
 fn normalize_optional_string(value: &str) -> Option<String> {
@@ -1520,41 +1436,19 @@ fn update_snapshot(
     update(&mut guard);
 }
 
-fn client_transport_kind(transport: &ClientTransport) -> &'static str {
-    match transport {
-        ClientTransport::NaiveTcp(_) => "NaiveTCP",
-        ClientTransport::WebSocket(_) => "WebSocketTLS",
-        ClientTransport::Quic(_) => "QUIC",
-        ClientTransport::PeerRelay { .. } => "PeerRelay",
-        ClientTransport::WireGuard(_) => "WireGuard",
-    }
-}
-
 /// Send one control message to the running session worker. Shared by
 /// the JNI wrappers and the desktop C-ABI: both are thin translation
-/// layers over this slot. Returns false when no session is running
-/// (the caller re-pushes the current state at session start).
+/// layers over the shared entry point
+/// ([`SessionHandle::send_control`]). Returns false when no session
+/// is running (the caller re-pushes the current state at session
+/// start).
 fn send_path_control(control: PathControl) -> bool {
     android_session_slot()
         .lock()
         .expect("android session slot lock poisoned")
         .as_ref()
-        .map(|handle| handle.path_control_tx.send(control).is_ok())
+        .map(|handle| handle.session.send_control(control))
         .unwrap_or(false)
-}
-
-/// Move WireGuard to the front of the transport preference list for
-/// battery saver (it is the cheapest transport per byte: kernel
-/// crypto, no TLS/QUIC framing). No-op when WireGuard is absent or
-/// already first; the remaining order is unchanged.
-fn prefer_wireguard_first(protocols: &mut Vec<String>) {
-    if let Some(position) = protocols
-        .iter()
-        .position(|protocol| protocol.eq_ignore_ascii_case("wireguard"))
-    {
-        let wireguard = protocols.remove(position);
-        protocols.insert(0, wireguard);
-    }
 }
 
 fn sync_transport_snapshot(
@@ -1828,31 +1722,15 @@ fn publish_path_stats(
     });
 }
 
-/// Install the rustls crypto provider (ring) once. On Android this
-/// is also done in JNI_OnLoad; on desktop there is no load hook, so
-/// every entry point that opens a TLS connection ensures it first
-/// (4.95 — without this the worker thread panics with "Could not
-/// automatically determine the process-level CryptoProvider" the
-/// first time it opens a TLS connection). `install_default` is
-/// idempotent: it errors if a provider is already installed, which
-/// we ignore.
-fn ensure_crypto_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-}
-/// Stop the running Android session (4.117 slice 5): a call into
-/// the runtime's shutdown.
-///
-/// The snapshot reads "stopped" first, then the cancel token is
-/// cancelled (the worker selects on it in establishment, discovery
-/// and the main loop, so it exits promptly from every phase) and an
-/// empty outbound packet wakes the loop if it is parked on the
-/// outbound channel. The supervisor is aborted through the shutdown
-/// handle the worker published, and the worker thread is then
-/// JOINED — no timeout, no abandon. The old 250 ms abandon-and-leak
-/// let a stop/start during connect run two workers concurrently
-/// (whole-codebase review finding): the next start calls this
-/// first, so it cannot spawn until the old worker is gone.
-fn stop_android_session() {
+/// Stop the running session (4.117 slice 6): the FFI's thin half
+/// is the snapshot's "stopped" marking; the worker stop itself is
+/// the shared entry point ([`SessionHandle::stop`]), which cancels,
+/// aborts the supervisor, and JOINS the worker — no timeout, no
+/// abandon. The old 250 ms abandon-and-leak let a stop/start
+/// during connect run two workers concurrently (whole-codebase
+/// review finding): the next start calls this first, so it cannot
+/// spawn until the old worker is gone.
+fn stop_session() {
     let handle = {
         let mut slot = android_session_slot()
             .lock()
@@ -1865,25 +1743,7 @@ fn stop_android_session() {
             snapshot.state = "stopped".to_owned();
             snapshot.last_error = None;
         });
-        handle.cancel_token.cancel();
-        let _ = handle.outbound_tx.send(Vec::new());
-        // Abort the supervisor before joining the worker: the
-        // supervisor task outlives the loop's select (a dial
-        // deadline is 30 s), so the token alone cannot stop it,
-        // and a re-dial from the stopped session must never run
-        // after its replacement starts. No supervisor was ever
-        // spawned (stop before the runtime existed) — a no-op.
-        if let Ok(slot) = handle.shutdown_slot.lock() {
-            if let Some(shutdown) = slot.as_ref() {
-                shutdown.shutdown();
-            }
-        }
-        if let Some(worker) = handle.worker.take() {
-            // Join with no timeout: the worker exits promptly on
-            // the cancelled token from every phase, and abandoning
-            // it here would resurrect the double-worker hole.
-            let _ = worker.join();
-        }
+        handle.session.stop();
     }
 
     // NOTE: the native TUN writer is deliberately NOT cleared here. It is
@@ -1897,7 +1757,17 @@ fn stop_android_session() {
     // until a manual VPN toggle (2026-10-18).
 }
 
-fn start_android_session(
+/// Start a session (4.117 slice 6): the FFI's thin half of the
+/// shared entry point. Both surfaces call this with their wire
+/// values (JNI: eighteen scalar args; C-ABI: the JSON config
+/// unpacked); it only assembles the FFI-owned pieces — the
+/// snapshot + grades + inbound queue, the snapshot sink, the
+/// platform hooks (socket protect/bind closures + the JNI-owned
+/// TUN writer), and the typed [`SessionStartConfig`] — and hands
+/// them to [`SessionHandle::start`], which owns the config
+/// assembly, the worker thread, and the run loop. Stops any
+/// running session first, like before.
+fn start_session(
     server_address: &str,
     resolved_server_address: &str,
     server_public_key: &str,
@@ -1911,22 +1781,18 @@ fn start_android_session(
     peer_share_relay_bandwidth_kbps: u64,
     diagnostics_upload_enabled: bool,
     diagnostics_upload_period_secs: u64,
-    _app_version_code: u64,
+    app_version_code: u64,
     storage_dir: &str,
     battery_saver: bool,
     cellular_bind_addresses_json: &str,
     traffic_rules_json: &str,
 ) -> anyhow::Result<()> {
-    // A session opens TLS connections (QUIC / WSS transports), so
-    // make sure the crypto provider is installed before the worker
-    // spawns — on desktop there is no JNI_OnLoad to do it.
-    ensure_crypto_provider();
     #[cfg(target_os = "android")]
     if diagnostics_upload_enabled {
         init_log_ring(storage_dir);
     }
     alog_info!(
-        "Starting Android session: server={} resolved={} protocols={} paths={} bind={}",
+        "Starting session: server={} resolved={} protocols={} paths={} bind={}",
         server_address,
         resolved_server_address,
         protocol_csv,
@@ -1934,12 +1800,7 @@ fn start_android_session(
         bind_addresses_json
     );
 
-    stop_android_session();
-
-    // Traffic modes (4.51): install the rule table the UI handed over
-    // before the worker starts pinning flows, so no packet is ever
-    // pinned under a stale or empty engine.
-    set_traffic_mode_engine(traffic_rules_json);
+    stop_session();
 
     // Grades (4.117 slice 2): a new session starts with no grades —
     // the per-session store below is created fresh, so the previous
@@ -1947,7 +1808,6 @@ fn start_android_session(
     // core trackers are the single producer; nothing is pushed.
     let grades = Arc::new(Mutex::new(SessionGrades::new()));
 
-    let (outbound_tx, outbound_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
     let inbound_queue = Arc::new(Mutex::new(VecDeque::new()));
     let wakeup_stats = Arc::new(SessionWakeupStats::default());
     let snapshot = Arc::new(Mutex::new(AndroidSessionSnapshot {
@@ -1969,56 +1829,47 @@ fn start_android_session(
         path_stats: Vec::new(),
         interception: None,
     }));
-    let cancel_token = CancellationToken::new();
-    let worker_snapshot_panic = Arc::clone(&snapshot);
-    let mut config = android_client_config(
-        server_address,
-        resolved_server_address,
-        server_public_key,
-        storage_dir,
-    );
-    let protocols = parse_protocol_list(protocol_csv);
-    let bind_addresses = parse_bind_address_list(bind_addresses_json);
-    if !protocols.is_empty() {
-        config.client.allow_insecure_debug_transports = protocols
-            .iter()
-            .any(|protocol| protocol.eq_ignore_ascii_case("naive_tcp"));
-        config.client.preferred_protocols = protocols;
-    }
-    // Battery saver: WireGuard first (cheapest transport per byte),
-    // applied to the effective list whether it came from the server
-    // record or the default. When off, the order is untouched.
-    config.client.battery_saver = battery_saver;
-    config.client.cellular_bind_addresses =
-        parse_bind_address_list(cellular_bind_addresses_json);
-    if battery_saver {
-        prefer_wireguard_first(&mut config.client.preferred_protocols);
-    }
-    if !bind_addresses.is_empty() {
-        config.client.path_bind_addresses = bind_addresses;
-    }
-    config.client.peer_share_enabled = peer_share_enabled;
-    config.client.peer_share_max_consumers = peer_share_max_consumers.max(1);
-    config.client.peer_share_relay_bandwidth_kbps = peer_share_relay_bandwidth_kbps;
-    config.client.diagnostics_upload_enabled = diagnostics_upload_enabled;
-    config.client.diagnostics_upload_period_secs = diagnostics_upload_period_secs;
-    if let Some(bind_address) = normalize_optional_string(peer_share_bind_address) {
-        config.client.peer_share_bind_address = bind_address;
-    }
-    if let Some(advertise_ip) = normalize_optional_string(peer_share_advertise_ip) {
-        config.client.peer_share_advertise_ip = advertise_ip;
-    }
-    // Wire in the socket protect callback so session sockets bypass the VPN.
-    #[cfg(target_os = "android")]
-    {
-        config.socket_protect = Some(SocketProtectFn(Arc::new(|fd| protect_fd(fd))));
-        config.socket_network_bind = Some(SocketNetworkBindFn(Arc::new(|fd, bind_address| {
-            bind_socket_to_network(fd, bind_address)
-        })));
-    }
 
-    let (path_control_tx, path_control_rx) =
-        tokio::sync::mpsc::unbounded_channel::<PathControl>();
+    // Socket protect/bind closures (Android only): the platform
+    // hooks and the client config the transports dial with are
+    // built from the same closures, so they agree.
+    #[cfg(target_os = "android")]
+    let socket_protect = Some(SocketProtectFn(Arc::new(|fd| protect_fd(fd))));
+    #[cfg(not(target_os = "android"))]
+    let socket_protect: Option<SocketProtectFn> = None;
+    #[cfg(target_os = "android")]
+    let socket_network_bind = Some(SocketNetworkBindFn(Arc::new(|fd, bind_address| {
+        bind_socket_to_network(fd, bind_address)
+    })));
+    #[cfg(not(target_os = "android"))]
+    let socket_network_bind: Option<SocketNetworkBindFn> = None;
+
+    // The typed start config: the client owns all assembly from
+    // here on (protocol gating, battery-saver ordering, peer-share
+    // normalisation). The path-count clamp mirrors what the old
+    // start did (the run loop clamps again).
+    let start = SessionStartConfig {
+        server_address: server_address.to_owned(),
+        resolved_server_address: resolved_server_address.to_owned(),
+        server_public_key: server_public_key.to_owned(),
+        protocols: parse_protocol_list(protocol_csv),
+        requested_paths: path_count.max(1),
+        bind_addresses: parse_bind_address_list(bind_addresses_json),
+        cellular_bind_addresses: parse_bind_address_list(cellular_bind_addresses_json),
+        peer_share_enabled,
+        peer_share_bind_address: normalize_optional_string(peer_share_bind_address),
+        peer_share_advertise_ip: normalize_optional_string(peer_share_advertise_ip),
+        peer_share_max_consumers,
+        peer_share_relay_bandwidth_kbps,
+        diagnostics_upload_enabled,
+        diagnostics_upload_period_secs,
+        storage_dir: PathBuf::from(storage_dir),
+        battery_saver,
+        traffic_rules_json: traffic_rules_json.to_owned(),
+        socket_protect: socket_protect.clone(),
+        socket_network_bind: socket_network_bind.clone(),
+        ..Default::default()
+    };
 
     // Platform hooks (4.117 slice 3): the session's platform
     // operations — socket protect/bind, TUN writes — go through
@@ -2027,9 +1878,9 @@ fn start_android_session(
     // a failed direct write queues the packet, exactly as the old
     // loop's `write_inbound_packet_to_tun` boolean did. The writer
     // slot itself is service-lifetime state (see the NOTE in
-    // `stop_android_session`); attaching it here only hands the
-    // current fd to this session's hooks.
-    let mut hooks = CallbackPlatformHooks::from_config(&config);
+    // `stop_session`); attaching it here only hands the current
+    // fd to this session's hooks.
+    let mut hooks = CallbackPlatformHooks::new(socket_protect, socket_network_bind);
     #[cfg(unix)]
     {
         hooks = hooks.with_tun_writer(Arc::new(|payload: &[u8]| {
@@ -2051,76 +1902,11 @@ fn start_android_session(
         inbound_queue: Arc::clone(&inbound_queue),
         wakeup_stats: Arc::clone(&wakeup_stats),
         #[cfg(target_os = "android")]
-        diagnostics_client_build: _app_version_code.to_string(),
+        diagnostics_client_build: app_version_code.to_string(),
     });
 
-    // Published by `run` once the runtime exists, so `stop` can
-    // abort the supervisor before joining this worker.
-    let shutdown_slot = Arc::new(Mutex::new(None));
-
-    let params = SessionRunParams {
-        hooks: Arc::new(hooks),
-        config,
-        requested_paths: path_count.max(1),
-        cancel_token: cancel_token.clone(),
-        sink: Arc::clone(&sink) as Arc<dyn SessionLoopSink>,
-        outbound_rx,
-        path_control_rx,
-        shutdown_slot: Arc::clone(&shutdown_slot),
-        establish_timeout: ANDROID_PATH_ESTABLISH_TIMEOUT,
-        transport_close_timeout: ANDROID_TRANSPORT_CLOSE_TIMEOUT,
-        pre_established: None,
-    };
-
-    // The worker thread is named so a lifecycle test (and a
-    // debugger) can tell a live session worker from any other
-    // thread: after `stop` returns, no thread by this name may
-    // remain — that is the observable proof the old worker is
-    // gone and the next start cannot run two workers at once.
-    // (13 chars, so Linux's 15-char /proc comm limit keeps it
-    // whole.)
-    let worker = thread::Builder::new()
-        .name("bonded-worker".to_owned())
-        .spawn(move || {
-            let runtime = match tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            {
-                Ok(runtime) => runtime,
-                Err(err) => {
-                    alog_error!("Failed to create tokio runtime: {}", err);
-                    update_snapshot(&worker_snapshot_panic, |session_snapshot| {
-                        session_snapshot.state = "error".to_owned();
-                        session_snapshot.last_error =
-                            Some(format!("failed to create tokio runtime: {err}"));
-                    });
-                    return;
-                }
-            };
-
-            // The session worker loop (4.117 slice 5): the whole
-            // loop — establishment, discovery, the main select,
-            // teardown — lives in `SessionRuntime::run` now. This
-            // thread only owns the tokio runtime and the panic
-            // translation, as before.
-            let catch_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                runtime.block_on(SessionRuntime::run(params));
-            }));
-            if let Err(panic_val) = catch_result {
-                let msg = panic_val
-                    .downcast_ref::<String>()
-                    .map(String::as_str)
-                    .or_else(|| panic_val.downcast_ref::<&str>().copied())
-                    .unwrap_or("(non-string panic payload)");
-                alog_error!("Worker panicked: {}", msg);
-                update_snapshot(&worker_snapshot_panic, |session_snapshot| {
-                    session_snapshot.state = "error".to_owned();
-                    session_snapshot.last_error = Some(format!("worker panicked: {msg}"));
-                });
-            }
-        });
-    let worker = match worker {
-        Ok(worker) => worker,
+    let session = match SessionHandle::start(Arc::new(hooks), sink, start) {
+        Ok(session) => session,
         Err(err) => {
             alog_error!("Failed to spawn session worker thread: {}", err);
             update_snapshot(&snapshot, |session_snapshot| {
@@ -2128,28 +1914,22 @@ fn start_android_session(
                 session_snapshot.last_error =
                     Some(format!("failed to spawn session worker thread: {err}"));
             });
-            return Err(anyhow::anyhow!(
-                "failed to spawn session worker thread: {err}"
-            ));
+            return Err(err);
         }
     };
 
     let handle = AndroidSessionHandle {
-        outbound_tx,
-        inbound_queue,
+        session,
         snapshot,
         grades,
-        path_control_tx,
-        cancel_token,
-        shutdown_slot,
-        worker: Some(worker),
+        inbound_queue,
     };
 
     let mut slot = android_session_slot()
         .lock()
         .expect("android session slot lock poisoned");
     *slot = Some(handle);
-    alog_info!("Android session started");
+    alog_info!("Session started");
     Ok(())
 }
 
@@ -2186,24 +1966,22 @@ fn queue_outbound_packet(packet: Vec<u8>) -> bool {
         .expect("android session slot lock poisoned")
         .as_ref()
     {
-        let result = handle.outbound_tx.send(packet);
-        if result.is_err() {
-            let message = "Failed to queue outbound packet: channel closed";
-            update_snapshot(&handle.snapshot, |session_snapshot| {
-                // Log before (and instead of) overwriting — helps surface the root cause.
-                if let Some(existing) = &session_snapshot.last_error {
-                    alog_warn!("Channel closed; existing last_error={}", existing);
-                } else {
-                    alog_error!("{}", message);
-                    session_snapshot.state = "error".to_owned();
-                    session_snapshot.last_error = Some(message.to_owned());
-                }
-                session_snapshot.state = "error".to_owned();
-            });
-            return false;
+        if handle.session.queue_outbound(packet) {
+            return true;
         }
-
-        return true;
+        let message = "Failed to queue outbound packet: channel closed";
+        update_snapshot(&handle.snapshot, |session_snapshot| {
+            // Log before (and instead of) overwriting — helps surface the root cause.
+            if let Some(existing) = &session_snapshot.last_error {
+                alog_warn!("Channel closed; existing last_error={}", existing);
+            } else {
+                alog_error!("{}", message);
+                session_snapshot.state = "error".to_owned();
+                session_snapshot.last_error = Some(message.to_owned());
+            }
+            session_snapshot.state = "error".to_owned();
+        });
+        return false;
     }
 
     alog_warn!("Cannot queue outbound packet: no active session");
@@ -2229,118 +2007,6 @@ fn poll_inbound_packet() -> Option<Vec<u8>> {
         });
 
     result
-}
-
-fn redeem_invite_token(
-    server_address: &str,
-    server_public_key: &str,
-    invite_token: &str,
-    storage_dir: &str,
-) -> anyhow::Result<()> {
-    // Redeem dials the server over TLS (wss first), so make sure the
-    // crypto provider is installed — on desktop there is no
-    // JNI_OnLoad to do it.
-    ensure_crypto_provider();
-    let mut config = android_client_config(server_address, "", server_public_key, storage_dir);
-    config.client.invite_token = invite_token.to_owned();
-
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-
-    runtime.block_on(async {
-        // Dial with the same transport machinery the session runtime uses,
-        // honoring the configured protocols (wss first against production
-        // servers). This used to open the plaintext naive-TCP handshake
-        // unconditionally, which a TLS bootstrap endpoint rejects while
-        // handshaking — the server logs a TLS "corrupt message" error and
-        // the redeem dies with "unexpected end of file" — so pairing
-        // against a production server could never succeed.
-        let mut paths = establish_transport_paths(&config, 1).await?;
-        let mut transport = paths.remove(0).1;
-        complete_pairing_session_binding(&mut transport).await?;
-        drop(transport);
-        Ok::<(), anyhow::Error>(())
-    })
-}
-
-/// Mint a bound invite for another device (QR-pairing flow), authenticated
-/// by this device's existing pairing with the server. Load-only on the
-/// keypair: minting requires a pairing, so a missing key is an error, not
-/// a reason to create a fresh (unauthorized) identity.
-fn mint_invite_token(
-    server_address: &str,
-    server_public_key: &str,
-    storage_dir: &str,
-    target_device_key: &str,
-) -> anyhow::Result<String> {
-    // Mint dials the server over TLS, so make sure the crypto
-    // provider is installed — on desktop there is no JNI_OnLoad
-    // to do it.
-    ensure_crypto_provider();
-    let config = android_client_config(server_address, "", server_public_key, storage_dir);
-    let public_key_path = std::path::Path::new(&config.client.public_key_path);
-    if !public_key_path.exists() {
-        anyhow::bail!("device is not paired to this server (no device key found)");
-    }
-    let keypair = bonded_client::load_or_create_device_keypair(
-        std::path::Path::new(&config.client.private_key_path),
-        public_key_path,
-    )?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    runtime.block_on(bonded_client::mint_invite::mint_invite_for_device(
-        &config,
-        &keypair,
-        target_device_key,
-    ))
-}
-
-/// This device's public key, creating the keypair if this is the first run.
-/// The keypair is global per storage dir (not per server), so a TV can
-/// display its identity in a pairing QR before it knows any server.
-fn device_public_key(storage_dir: &str) -> anyhow::Result<String> {
-    let config = android_client_config("", "", "", storage_dir);
-    let keypair = bonded_client::load_or_create_device_keypair(
-        std::path::Path::new(&config.client.private_key_path),
-        std::path::Path::new(&config.client.public_key_path),
-    )?;
-    Ok(keypair.public_key_b64)
-}
-
-/// Complete server-side session binding on an authenticated pairing
-/// connection with a PING/PONG discovery exchange. The server binds the
-/// session to the first frame it receives after authentication (see
-/// resolve_session_binding on the server), so a bare connect + auth +
-/// drop leaves it waiting for a frame that never comes and the
-/// connection is discarded when the stream closes.
-async fn complete_pairing_session_binding(
-    transport: &mut ClientTransport,
-) -> anyhow::Result<()> {
-    transport
-        .send(SessionFrame {
-            header: SessionHeader {
-                connection_id: 0,
-                sequence: 0,
-                flags: FLAG_PING,
-            },
-            payload: Bytes::new(),
-        })
-        .await?;
-    let pong = tokio::time::timeout(Duration::from_secs(10), transport.recv())
-        .await
-        .map_err(|_| {
-            anyhow::anyhow!(
-                "timed out waiting for the server to bind the pairing session"
-            )
-        })??;
-    anyhow::ensure!(
-        pong.header.flags & FLAG_PONG != 0,
-        "unexpected first frame from server while redeeming invite token: flags={}",
-        pong.header.flags
-    );
-    Ok(())
 }
 
 #[unsafe(no_mangle)]
@@ -2384,7 +2050,7 @@ pub extern "system" fn Java_com_bonded_bonded_1app_MainActivity_nativeRedeemInvi
         Err(_) => return 0,
     };
 
-    match redeem_invite_token(
+    match bonded_client::pairing::redeem_invite_token(
         &server_address,
         &server_public_key,
         &invite_token,
@@ -2437,7 +2103,7 @@ pub extern "system" fn Java_com_bonded_bonded_1app_MainActivity_nativeMintInvite
         Err(_) => return std::ptr::null_mut(),
     };
 
-    match mint_invite_token(
+    match bonded_client::pairing::mint_invite_token(
         &server_address,
         &server_public_key,
         &storage_dir,
@@ -2472,7 +2138,7 @@ pub extern "system" fn Java_com_bonded_bonded_1app_MainActivity_nativeDevicePubl
         Err(_) => return std::ptr::null_mut(),
     };
 
-    match device_public_key(&storage_dir) {
+    match bonded_client::pairing::device_public_key(&storage_dir) {
         Ok(key) => match env.new_string(key) {
             Ok(jstr) => jstr.into_raw(),
             Err(_) => std::ptr::null_mut(),
@@ -2579,7 +2245,7 @@ pub extern "system" fn Java_com_bonded_bonded_1app_BondedVpnService_nativeStartS
         Err(_) => return 0,
     };
 
-    if start_android_session(
+    if start_session(
         &server_address,
         &resolved_server_address,
         &server_public_key,
@@ -2613,7 +2279,7 @@ pub extern "system" fn Java_com_bonded_bonded_1app_BondedVpnService_nativeStopSe
     _env: jni::JNIEnv,
     _obj: jni::objects::JObject,
 ) {
-    stop_android_session();
+    stop_session();
     // Release the VPN service global ref now that the session is stopped.
     if let Ok(mut guard) = ANDROID_VPN_SERVICE.lock() {
         *guard = None;
@@ -2816,11 +2482,14 @@ pub extern "system" fn Java_com_bonded_bonded_1app_BondedVpnService_nativeUpdate
 }
 
 /// Live traffic-rules update (4.51): hands the running worker a new
-/// rule table (JSON) without restarting the session. The worker picks
-/// the snapshot up on its next packet. Always returns true — a
-/// malformed table falls back to the default engine inside
-/// `set_traffic_mode_engine`, so there is no failure to report; the
-/// rules take effect on the next connect at the latest.
+/// rule table (JSON) without restarting the session, as
+/// [`PathControl::TrafficRules`] (4.117 slice 6 — the traffic-mode
+/// engine is per-session state in the runtime now, not an
+/// FFI process-global). The worker picks the new table up on its
+/// next packet. Always returns true — a malformed table falls back
+/// to the default engine inside the runtime, so there is no failure
+/// to report; with no session running the stored table applies on
+/// the next connect at the latest.
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_bonded_bonded_1app_BondedVpnService_nativeUpdateTrafficRules(
@@ -2832,7 +2501,9 @@ pub extern "system" fn Java_com_bonded_bonded_1app_BondedVpnService_nativeUpdate
         Ok(value) => value.into(),
         Err(_) => return 0,
     };
-    set_traffic_mode_engine(&traffic_rules_json);
+    let _ = send_path_control(PathControl::TrafficRules {
+        rules_json: traffic_rules_json,
+    });
     1
 }
 
@@ -2945,8 +2616,6 @@ pub unsafe extern "C" fn bonded_ffi_decode_frame_metadata(
 
 #[cfg(test)]
 mod tests {
-    use super::prefer_wireguard_first;
-
     #[test]
     fn snapshot_json_carries_wakeup_counters() {
         use super::AndroidPathStat;
@@ -3728,12 +3397,13 @@ mod tests {
     }
 
     use super::{
-        android_client_config, bonded_ffi_api_version, complete_pairing_session_binding,
-        decode_frame_metadata, establish_naive_tcp_session, get_session_snapshot_json,
-        poll_inbound_packet, queue_outbound_packet, start_android_session,
-        stop_android_session,
+        bonded_ffi_api_version, decode_frame_metadata, establish_naive_tcp_session,
+        get_session_snapshot_json, poll_inbound_packet, queue_outbound_packet, start_session,
+        stop_session,
     };
     use bonded_client::ClientTransport;
+    use bonded_client::pairing::complete_pairing_session_binding;
+    use bonded_client::session_runtime::SessionStartConfig;
     use bonded_core::auth::{create_auth_challenge, verify_auth_challenge};
     use bonded_core::session::{
         SessionFrame, SessionHeader, FLAG_MULTIPATH_RECV, FLAG_PING, FLAG_PONG,
@@ -3951,11 +3621,11 @@ mod tests {
         // plaintext test server, dial the naive path directly and then run
         // the same pairing session-binding exchange the redeem performs
         // once its transport is up.
-        let mut pair_config = android_client_config(
+        let mut pair_config = SessionStartConfig::base_client_config(
             &addr.to_string(),
             "",
             "server-pub",
-            storage_dir.to_string_lossy().as_ref(),
+            &storage_dir,
         );
         pair_config.client.invite_token = "android-invite".to_owned();
         runtime
@@ -3970,7 +3640,7 @@ mod tests {
                     .expect("pairing session binding should complete");
             });
 
-        start_android_session(
+        start_session(
             &addr.to_string(),
             "",
             "server-pub",
@@ -4010,7 +3680,7 @@ mod tests {
             .expect("inbound packet should be echoed back");
         assert_eq!(echoed, b"android-smoke");
 
-        stop_android_session();
+        stop_session();
         runtime
             .block_on(server_task)
             .expect("server task should join");
@@ -4120,11 +3790,11 @@ mod tests {
             transport.send(frame).await.expect("echo should send");
         });
 
-        let mut pair_config = android_client_config(
+        let mut pair_config = SessionStartConfig::base_client_config(
             &addr.to_string(),
             "",
             "server-pub",
-            storage_dir.to_string_lossy().as_ref(),
+            &storage_dir,
         );
         pair_config.client.invite_token = "android-invite".to_owned();
         runtime
@@ -4239,6 +3909,263 @@ mod tests {
         let _ = fs::remove_dir_all(storage_dir);
     }
 
+    /// 4.117 slice 6: every C-ABI control message drives the same
+    /// runtime effect the JNI surface drives, through the shared
+    /// `SessionHandle` + `PathControl` entry point — pause/resume
+    /// flips the snapshot's paused flag, display/idle, traffic
+    /// rules (valid and malformed), refresh and paths updates
+    /// leave the session connected, and a single-path reset errors
+    /// the session (no other transport to fall back to). No
+    /// pairing redeem: the session handshake creates the device
+    /// keypair, and the harness answers discovery + heartbeat
+    /// PINGs with PONGs until the client closes the transport.
+    #[test]
+    fn c_abi_path_controls_drive_the_same_runtime_effects() {
+        use std::ffi::CString;
+
+        use super::desktop::BONDED_ERR_NO_SESSION;
+        use super::desktop::BONDED_OK;
+        use super::desktop::bonded_device_idle_mode;
+        use super::desktop::bonded_display_interactive;
+        use super::desktop::bonded_path_pause;
+        use super::desktop::bonded_path_reset;
+        use super::desktop::bonded_paths_update;
+        use super::desktop::bonded_refresh_server_address;
+        use super::desktop::bonded_session_snapshot;
+        use super::desktop::bonded_session_start;
+        use super::desktop::bonded_session_stop;
+        use super::desktop::bonded_traffic_rules_update;
+
+        let _guard = session_test_lock();
+        let runtime = tokio::runtime::Runtime::new().expect("runtime should build");
+        let storage_dir = temp_dir_path("c-abi-path-controls");
+        fs::create_dir_all(&storage_dir).expect("storage dir should be created");
+
+        let listener = runtime
+            .block_on(TcpListener::bind("127.0.0.1:0"))
+            .expect("listener should bind");
+        let addr = listener.local_addr().expect("local addr should resolve");
+
+        let server_task = runtime.spawn(async move {
+            // Identity gate: accept and drop; the gate fails with
+            // EOF and the worker continues with per-path
+            // verification (see the lifecycle test above).
+            let (gate_stream, _) = listener
+                .accept()
+                .await
+                .expect("identity gate accept should succeed");
+            drop(gate_stream);
+
+            let (session_stream, session_peer_addr) = listener
+                .accept()
+                .await
+                .expect("session accept should succeed");
+            assert_eq!(session_peer_addr.ip().to_string(), "127.0.0.2");
+            let (_, session_stream) =
+                handshake_server_connection(session_stream, None, "").await;
+            let mut transport = NaiveTcpTransport::from_stream(session_stream);
+            let discovery_ping = transport
+                .recv()
+                .await
+                .expect("session discovery ping should arrive");
+            assert!(
+                discovery_ping.header.flags & FLAG_PING != 0,
+                "expected PING as the session's first frame"
+            );
+            transport
+                .send(SessionFrame {
+                    header: SessionHeader {
+                        connection_id: 3,
+                        sequence: discovery_ping.header.sequence,
+                        flags: FLAG_PONG,
+                    },
+                    payload: Bytes::new(),
+                })
+                .await
+                .expect("session discovery pong should send");
+            // Answer heartbeat PINGs with PONGs until the client
+            // closes the transport (session stop / reset).
+            loop {
+                match transport.recv().await {
+                    Ok(frame) if frame.header.flags & FLAG_PING != 0 => {
+                        let pong = SessionFrame {
+                            header: SessionHeader {
+                                connection_id: 3,
+                                sequence: frame.header.sequence,
+                                flags: FLAG_PONG,
+                            },
+                            payload: Bytes::new(),
+                        };
+                        if transport.send(pong).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let config_json = format!(
+            r#"{{
+                "serverAddress": "{addr}",
+                "resolvedServerAddress": "",
+                "serverPublicKey": "server-pub",
+                "protocols": "naive_tcp",
+                "pathCount": 1,
+                "bindAddresses": ["127.0.0.2"],
+                "cellularBindAddresses": [],
+                "peerShareEnabled": false,
+                "peerShareBindAddress": "",
+                "peerShareAdvertiseIp": "",
+                "peerShareMaxConsumers": 1,
+                "peerShareRelayBandwidthKbps": 0,
+                "diagnosticsUploadEnabled": false,
+                "diagnosticsUploadPeriodSecs": 900,
+                "appVersionCode": 0,
+                "storageDir": "{}",
+                "batterySaver": false,
+                "trafficRules": {{}}
+            }}"#,
+            storage_dir.to_string_lossy(),
+        );
+        let config_c = CString::new(config_json).expect("config should be a CString");
+        assert_eq!(
+            bonded_session_start(config_c.as_ptr()),
+            BONDED_OK,
+            "C-ABI session start should succeed"
+        );
+
+        // Snapshot reader through the C-ABI.
+        let mut snapshot_buf = vec![0u8; 8192];
+        let read_snapshot = |snapshot_buf: &mut [u8]| -> String {
+            let len = bonded_session_snapshot(
+                snapshot_buf.as_mut_ptr() as *mut std::os::raw::c_char,
+                snapshot_buf.len(),
+            );
+            assert!(len > 0, "snapshot should be readable");
+            String::from_utf8(snapshot_buf[..len as usize].to_vec())
+                .expect("snapshot should be UTF-8")
+        };
+        let wait_for = |snapshot_buf: &mut [u8], needle: &str, what: &str| {
+            let found = (0..40).any(|_| {
+                std::thread::sleep(Duration::from_millis(100));
+                read_snapshot(snapshot_buf).contains(needle)
+            });
+            assert!(
+                found,
+                "snapshot should report {what} (looking for {needle})"
+            );
+        };
+
+        wait_for(&mut snapshot_buf, "\"state\":\"connected\"", "connected");
+        let snapshot = read_snapshot(&mut snapshot_buf);
+        assert!(
+            snapshot.contains("\"paused\":false"),
+            "path should start unpaused: {snapshot}"
+        );
+
+        // Pause flips the snapshot's paused flag; resume flips it
+        // back. This is the same `PathControl::Pause` the JNI
+        // `nativePausePath` sends.
+        assert_eq!(bonded_path_pause(0, 1), BONDED_OK);
+        wait_for(&mut snapshot_buf, "\"paused\":true", "paused");
+        assert_eq!(bonded_path_pause(0, 0), BONDED_OK);
+        wait_for(&mut snapshot_buf, "\"paused\":false", "resumed");
+
+        // Display interactive + device idle mode are accepted and
+        // leave the session connected.
+        assert_eq!(bonded_display_interactive(0), BONDED_OK);
+        assert_eq!(bonded_display_interactive(1), BONDED_OK);
+        assert_eq!(bonded_device_idle_mode(1), BONDED_OK);
+        assert_eq!(bonded_device_idle_mode(0), BONDED_OK);
+        assert!(
+            read_snapshot(&mut snapshot_buf).contains("\"state\":\"connected\""),
+            "session should stay connected after display/idle controls"
+        );
+
+        // Traffic rules: a valid table and a malformed one are both
+        // accepted (malformed falls back to the default engine)
+        // and the session stays connected.
+        let valid_rules =
+            CString::new(r#"{"defaultMode":"redundant","rules":[]}"#)
+                .expect("rules should be a CString");
+        assert_eq!(
+            bonded_traffic_rules_update(valid_rules.as_ptr()),
+            BONDED_OK
+        );
+        let malformed_rules = CString::new("{not json").expect("rules should be a CString");
+        assert_eq!(
+            bonded_traffic_rules_update(malformed_rules.as_ptr()),
+            BONDED_OK
+        );
+        assert!(
+            read_snapshot(&mut snapshot_buf).contains("\"state\":\"connected\""),
+            "session should stay connected after traffic-rules updates"
+        );
+
+        // Refresh: a different address is accepted, the same one
+        // again is ignored as unchanged, a malformed one is
+        // ignored — all leave the session connected.
+        let fresh_addr =
+            CString::new(addr.to_string()).expect("address should be a CString");
+        assert_eq!(
+            bonded_refresh_server_address(fresh_addr.as_ptr()),
+            BONDED_OK
+        );
+        assert_eq!(
+            bonded_refresh_server_address(fresh_addr.as_ptr()),
+            BONDED_OK,
+            "refreshing to the same address again should still report OK"
+        );
+        let bad_addr =
+            CString::new("not-an-address").expect("address should be a CString");
+        assert_eq!(
+            bonded_refresh_server_address(bad_addr.as_ptr()),
+            BONDED_OK,
+            "refreshing to a malformed address should still report OK"
+        );
+        assert!(
+            read_snapshot(&mut snapshot_buf).contains("\"state\":\"connected\""),
+            "session should stay connected after refresh attempts"
+        );
+
+        // Paths update with the same list is a no-op and leaves
+        // the session connected.
+        let bind_addrs =
+            CString::new("[\"127.0.0.2\"]").expect("addresses should be a CString");
+        let cellular_addrs = CString::new("[]").expect("addresses should be a CString");
+        assert_eq!(
+            bonded_paths_update(bind_addrs.as_ptr(), cellular_addrs.as_ptr()),
+            BONDED_OK
+        );
+        assert!(
+            read_snapshot(&mut snapshot_buf).contains("\"state\":\"connected\""),
+            "session should stay connected after a same-list paths update"
+        );
+
+        // A single-path reset has no other transport to fall back
+        // to, so the session errors — the same effect the JNI
+        // `nativeResetPath` has.
+        assert_eq!(bonded_path_reset(0), BONDED_OK);
+        wait_for(&mut snapshot_buf, "\"state\":\"error\"", "error after reset");
+
+        assert_eq!(bonded_session_stop(), BONDED_OK);
+        let mut stop_buf = vec![0u8; 8192];
+        assert_eq!(
+            bonded_session_snapshot(
+                stop_buf.as_mut_ptr() as *mut std::os::raw::c_char,
+                stop_buf.len(),
+            ),
+            BONDED_ERR_NO_SESSION,
+            "snapshot after stop should report no session"
+        );
+        runtime
+            .block_on(server_task)
+            .expect("server task should join");
+        let _ = fs::remove_dir_all(storage_dir);
+    }
+
     /// Count threads named `bonded-worker` in this process (Linux
     /// only, via /proc/self/task/*/comm). The worker thread is
     /// named at spawn so a lifecycle test can prove it is gone
@@ -4267,7 +4194,7 @@ mod tests {
         let _guard = session_test_lock();
         // No session ever started: stop is a silent no-op and
         // there is no snapshot to read.
-        stop_android_session();
+        stop_session();
         assert!(
             get_session_snapshot_json().is_none(),
             "no snapshot without a session"
@@ -4279,7 +4206,7 @@ mod tests {
         // still readable until the stop clears it).
         let storage_dir = temp_dir_path("ffi-lifecycle-failed-start");
         fs::create_dir_all(&storage_dir).expect("storage dir should be created");
-        start_android_session(
+        start_session(
             "127.0.0.1:9",
             "",
             "server-pub",
@@ -4310,8 +4237,8 @@ mod tests {
 
         // Double stop: both return, the second finds no handle,
         // the slot is cleared, and no worker thread remains.
-        stop_android_session();
-        stop_android_session();
+        stop_session();
+        stop_session();
         assert!(
             get_session_snapshot_json().is_none(),
             "slot should be cleared after stop"
@@ -4358,7 +4285,7 @@ mod tests {
         });
 
         let start = || {
-            start_android_session(
+            start_session(
                 &addr.to_string(),
                 "",
                 "server-pub",
@@ -4389,7 +4316,7 @@ mod tests {
             "session should exist while connecting"
         );
         let stop_started = std::time::Instant::now();
-        stop_android_session();
+        stop_session();
         let stop_elapsed = stop_started.elapsed();
         assert!(
             stop_elapsed < Duration::from_secs(10),
@@ -4422,7 +4349,7 @@ mod tests {
             1,
             "exactly one worker thread may exist during the restarted session"
         );
-        stop_android_session();
+        stop_session();
         assert!(
             get_session_snapshot_json().is_none(),
             "slot should be cleared after the second stop"
@@ -4610,7 +4537,7 @@ mod tests {
             drop(pump0);
         });
 
-        start_android_session(
+        start_session(
             &addr.to_string(),
             "",
             "",
@@ -4716,7 +4643,7 @@ mod tests {
             .expect("inbound packet should echo after the restore");
         assert_eq!(echoed, b"f4-after");
 
-        stop_android_session();
+        stop_session();
         runtime
             .block_on(server_task)
             .expect("server task should join");
@@ -4966,7 +4893,7 @@ mod tests {
             }
         });
 
-        start_android_session(
+        start_session(
             &addr.to_string(),
             "",
             "",
@@ -5096,32 +5023,10 @@ mod tests {
             "re-pinned flow B echo should arrive"
         );
 
-        stop_android_session();
+        stop_session();
         runtime
             .block_on(server_task)
             .expect("server task should join");
         let _ = fs::remove_dir_all(storage_dir);
-    }
-
-    #[test]
-    fn prefer_wireguard_first_moves_wireguard_to_front() {
-        let mut protocols = vec![
-            "h3".to_owned(),
-            "wireguard".to_owned(),
-            "wss".to_owned(),
-        ];
-        prefer_wireguard_first(&mut protocols);
-        assert_eq!(protocols, vec!["wireguard", "h3", "wss"]);
-    }
-
-    #[test]
-    fn prefer_wireguard_first_is_noop_without_wireguard_or_when_first() {
-        let mut no_wireguard = vec!["h3".to_owned(), "wss".to_owned()];
-        prefer_wireguard_first(&mut no_wireguard);
-        assert_eq!(no_wireguard, vec!["h3", "wss"]);
-        let mut already_first =
-            vec!["wireguard".to_owned(), "h3".to_owned()];
-        prefer_wireguard_first(&mut already_first);
-        assert_eq!(already_first, vec!["wireguard", "h3"]);
     }
 }

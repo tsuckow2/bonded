@@ -9,9 +9,10 @@ use bonded_core::heartbeat::{
 };
 #[cfg(target_os = "linux")]
 use bonded_core::peer_share::PeerShareDialBackNotification;
+use bonded_core::session::SessionFrame;
 #[cfg(target_os = "linux")]
 use bonded_core::session::{
-    SessionFrame, SessionHeader, SessionState, SessionStateError, FLAG_MULTIPATH_RECV,
+    SessionHeader, SessionState, SessionStateError, FLAG_MULTIPATH_RECV,
     FLAG_PING, FLAG_PONG, FLAG_REDUNDANT,
 };
 #[cfg(target_os = "linux")]
@@ -56,6 +57,7 @@ use tun::Configuration;
 pub mod cert_proof;
 pub mod diagnostics;
 pub mod mint_invite;
+pub mod pairing;
 pub mod peer_discovery;
 pub mod peer_listener;
 pub mod peer_runtime;

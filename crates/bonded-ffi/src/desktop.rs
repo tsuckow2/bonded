@@ -3,12 +3,14 @@
 //! The Android JNI layer (`Java_com_bonded_bonded_1app_*`) cannot serve a
 //! desktop shell: Swift (macOS PacketTunnelProvider) and C++ (Windows UWP
 //! plugin) need a plain C ABI. This module is that surface — thin
-//! `extern "C"` wrappers over the same session internals the JNI layer
-//! uses (`start_android_session`, `snapshot_json`, the pairing helpers,
-//! the packet queues). It is compiled on every target, not just Android:
-//! the session machinery it calls is platform-independent (the
-//! Android-only pieces — JNI, logcat, socket protect/bind — stay
-//! `target_os = "android"` gated inside `lib.rs`).
+//! `extern "C"` wrappers over the shared entry point in
+//! `bonded-client` ([`SessionHandle`] + [`PathControl`], 4.117 slice
+//! 6), assembled through the FFI's `start_session` / `stop_session`
+//! helpers (which own only the snapshot + sink + hooks assembly).
+//! It is compiled on every target, not just Android: the session
+//! machinery it calls is platform-independent (the Android-only
+//! pieces — JNI, logcat, socket protect/bind — stay `target_os =
+//! "android"` gated inside `lib.rs`).
 //!
 //! Conventions (also spelled out in `include/bonded_ffi_desktop.h`):
 //! - Every function returns an `i32` status: `0` is success, negative
@@ -248,7 +250,7 @@ pub extern "C" fn bonded_session_start(config_json: *const c_char) -> c_int {
     } else {
         config.traffic_rules.to_string()
     };
-    match super::start_android_session(
+    match super::start_session(
         &config.server_address,
         &config.resolved_server_address,
         &config.server_public_key,
@@ -284,7 +286,7 @@ pub extern "C" fn bonded_session_start(config_json: *const c_char) -> c_int {
 /// entry point).
 #[unsafe(no_mangle)]
 pub extern "C" fn bonded_session_stop() -> c_int {
-    super::stop_android_session();
+    super::stop_session();
     BONDED_OK
 }
 
@@ -335,7 +337,7 @@ pub extern "C" fn bonded_redeem_invite_token(
         Ok(value) => value,
         Err(code) => return code,
     };
-    match super::redeem_invite_token(
+    match bonded_client::pairing::redeem_invite_token(
         server_address,
         server_public_key,
         invite_token,
@@ -380,7 +382,7 @@ pub extern "C" fn bonded_mint_invite_token(
         Ok(value) => value,
         Err(code) => return code,
     };
-    match super::mint_invite_token(
+    match bonded_client::pairing::mint_invite_token(
         server_address,
         server_public_key,
         storage_dir,
@@ -409,7 +411,7 @@ pub extern "C" fn bonded_device_public_key(
         Ok(value) => value,
         Err(code) => return code,
     };
-    match super::device_public_key(storage_dir) {
+    match bonded_client::pairing::device_public_key(storage_dir) {
         Ok(key) => {
             clear_last_error();
             write_str_to_buf(&key, out, out_len)
@@ -533,7 +535,9 @@ pub extern "C" fn bonded_path_reset(path_index: u32) -> c_int {
 /// `BONDED_ERR_NO_SESSION` (no live session — the caller has
 /// already persisted the fresh address, so the next session
 /// (re)start picks it up anyway). A null pointer returns
-/// `BONDED_ERR_INVALID_ARG`.
+/// `BONDED_ERR_NULL_POINTER` (there is no `BONDED_ERR_INVALID_ARG`
+/// in this surface — the header used to claim one; 4.117 slice 6
+/// corrected the documentation to match the code).
 #[unsafe(no_mangle)]
 pub extern "C" fn bonded_refresh_server_address(
     resolved_server_address: *const c_char,
@@ -581,16 +585,24 @@ pub extern "C" fn bonded_paths_update(
 }
 
 /// Hand the running worker a new traffic-rules table (JSON)
-/// without restarting the session. Always returns `BONDED_OK` — a
-/// malformed table falls back to the default engine, so there is
-/// no failure to report.
+/// without restarting the session, as `PathControl::TrafficRules`
+/// (4.117 slice 6 — the traffic-mode engine is per-session state
+/// in the runtime now, not an FFI process-global). Always returns
+/// `BONDED_OK` — a malformed table falls back to the default
+/// engine, so there is no failure to report; with no session
+/// running the stored table applies on the next connect.
 #[unsafe(no_mangle)]
 pub extern "C" fn bonded_traffic_rules_update(traffic_rules_json: *const c_char) -> c_int {
     let traffic_rules_json = match cstr_to_str(traffic_rules_json) {
         Ok(value) => value,
         Err(code) => return code,
     };
-    super::set_traffic_mode_engine(traffic_rules_json);
+    // Best-effort by design (see above): the send result is
+    // deliberately ignored — no session yet just means the
+    // start-time table applies instead.
+    let _ = super::send_path_control(super::PathControl::TrafficRules {
+        rules_json: traffic_rules_json.to_owned(),
+    });
     BONDED_OK
 }
 
@@ -697,11 +709,29 @@ mod tests {
         );
         assert_eq!(bonded_display_interactive(1), BONDED_ERR_NO_SESSION);
         assert_eq!(bonded_device_idle_mode(1), BONDED_ERR_NO_SESSION);
-        // Traffic rules never fail (they apply to the global
-        // engine, not the session). The grades push
+        // Refresh: a null pointer is a caller error; a valid
+        // address with no session is a no-session error (the
+        // caller has already persisted the fresh address, so the
+        // next session (re)start picks it up anyway).
+        assert_eq!(
+            bonded_refresh_server_address(ptr::null()),
+            BONDED_ERR_NULL_POINTER
+        );
+        assert_eq!(
+            bonded_refresh_server_address(c"192.0.2.1:8443".as_ptr()),
+            BONDED_ERR_NO_SESSION
+        );
+        // Traffic rules never fail: with no session the update is
+        // best-effort (the table applies on the next connect, 4.117
+        // slice 6 — the engine is per-session state in the
+        // runtime now, not an FFI process-global). The grades push
         // (`bonded_path_grades_update`) is gone in 4.117 slice 2:
         // the core grade function is the single producer.
         assert_eq!(bonded_traffic_rules_update(c"{}".as_ptr()), BONDED_OK);
+        assert_eq!(
+            bonded_traffic_rules_update(ptr::null()),
+            BONDED_ERR_NULL_POINTER
+        );
     }
 
     #[test]

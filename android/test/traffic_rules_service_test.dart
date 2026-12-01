@@ -1,7 +1,9 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:bonded_app/models/traffic_mode.dart';
 import 'package:bonded_app/services/traffic_rules_service.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
@@ -91,6 +93,80 @@ void main() {
       );
       final refreshed = await TrafficRulesService.reResolveAll(settings);
       expect(refreshed.rules.single.resolvedIps, ['203.0.113.7']);
+    });
+  });
+
+  group('pushLive (4.117 slice 6)', () {
+    // The Dart side of the entry point is a one-line MethodChannel
+    // call: `pushLive` hands the engine JSON to the native
+    // `updateTrafficRules` method, which fronts the shared
+    // `PathControl::TrafficRules` entry point. These tests pin the
+    // method name and the argument shape against a mocked channel;
+    // the runtime effect (engine swap / malformed fallback) is
+    // covered by the Rust-side tests.
+    const settings = TrafficModeSettings(
+      defaultMode: TrafficMode.redundant,
+      rules: [
+        TrafficRule(
+          id: 'r',
+          kind: TrafficRuleKind.ip,
+          target: '192.0.2.2',
+          mode: TrafficMode.redundant,
+        ),
+      ],
+    );
+
+    Future<List<MethodCall>> mockNativeChannel(Object? result) async {
+      final calls = <MethodCall>[];
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(
+        const MethodChannel('bonded/native'),
+        (call) async {
+          calls.add(call);
+          return result;
+        },
+      );
+      addTearDown(() {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(
+          const MethodChannel('bonded/native'),
+          null,
+        );
+      });
+      return calls;
+    }
+
+    testWidgets('sends updateTrafficRules with the engine JSON',
+        (tester) async {
+      final calls = await mockNativeChannel(true);
+      expect(await TrafficRulesService.pushLive(settings), isTrue);
+      expect(calls, hasLength(1));
+      expect(calls.single.method, 'updateTrafficRules');
+      final args = calls.single.arguments as Map;
+      expect(args['trafficRulesJson'], jsonEncode(settings.toJson()));
+    });
+
+    testWidgets('returns false when the platform reports no session',
+        (tester) async {
+      await mockNativeChannel(false);
+      expect(await TrafficRulesService.pushLive(settings), isFalse);
+    });
+
+    testWidgets('returns false when the platform call throws',
+        (tester) async {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(
+        const MethodChannel('bonded/native'),
+        (call) async => throw PlatformException(code: 'NO_SESSION'),
+      );
+      addTearDown(() {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(
+          const MethodChannel('bonded/native'),
+          null,
+        );
+      });
+      expect(await TrafficRulesService.pushLive(settings), isFalse);
     });
   });
 }

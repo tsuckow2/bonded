@@ -1384,6 +1384,17 @@ class BondedVpnService : VpnService() {
         return "unknown(v=$version)"
     }
 
+    // JNI surface (4.117 slice 6): these declarations are thin
+    // fronts for the shared client entry point — one
+    // `SessionHandle` + one `PathControl` enum in `bonded-client`.
+    // The native side does no session logic of its own; it only
+    // translates between these calls and that entry point. The
+    // names and signatures are unchanged by the slice, so no
+    // Kotlin call site had to move. The DNS refresh *trigger*
+    // (re-resolving the hostname and calling
+    // `nativeRefreshServerAddress`) stays here in Kotlin — it is
+    // platform plumbing, not runtime logic; only the application
+    // of the refreshed address goes through the entry point.
     private external fun nativeHandleTunOutbound(packet: ByteArray, length: Int): Boolean
 
     private external fun nativeSetTunFd(fd: Int): Boolean

@@ -5,7 +5,10 @@
 // crates/bonded-ffi/include/bonded_ffi_desktop.h). This file is the
 // Swift mirror of that header: same functions, same error convention
 // (0 is success, negative is a BONDED_ERR_* code, detail in the
-// last-error string).
+// last-error string). Since 4.117 slice 6 the C-ABI fronts the
+// shared client entry point (one `SessionHandle` + one `PathControl`
+// in `bonded-client`); this wrapper stays a direct translation of
+// the C calls, with no session logic of its own.
 //
 // Threading: the header requires the session calls to be serialized
 // against each other; packet I/O may run on a different thread. The
@@ -232,11 +235,25 @@ enum BondedFFI {
         return rc == 0
     }
 
-    /// Hand the running worker a new traffic-rules table (JSON).
+    /// Hand the live worker a new traffic-rules table (JSON).
     /// Never fails — a malformed table falls back to the default
     /// engine.
     static func updateTrafficRules(_ trafficRulesJSON: String) {
         _ = trafficRulesJSON.withCString { bonded_traffic_rules_update($0) }
+    }
+
+    /// Hand the live worker a fresh pre-resolved server address
+    /// ("ip:port", 4.116): the platform layer re-resolved the server
+    /// hostname outside a dead tunnel. Returns false when no session
+    /// is running — the caller has already persisted the fresh
+    /// address, so the next session (re)start picks it up anyway.
+    /// macOS has no refresh trigger yet (no DNS watcher in the
+    /// provider); this is the application half, shared with Android
+    /// through the same entry point, for when one is added.
+    static func refreshServerAddress(_ resolvedServerAddress: String) -> Bool {
+        resolvedServerAddress.withCString {
+            bonded_refresh_server_address($0)
+        } == 0
     }
 
     /// Tell the worker whether the display is interactive.

@@ -178,7 +178,9 @@ int bonded_path_reset(uint32_t path_index);
  * config copy, and forwards it to the path supervisor for an
  * immediate re-dial. Returns BONDED_OK or
  * BONDED_ERR_NO_SESSION. A null pointer returns
- * BONDED_ERR_INVALID_ARG. */
+ * BONDED_ERR_NULL_POINTER (there is no BONDED_ERR_INVALID_ARG in
+ * this surface — the header used to claim one; corrected in
+ * 4.117 slice 6 to match the code). */
 int bonded_refresh_server_address(const char *resolved_server_address);
 
 /* Hand the live worker a new bind-address list (an interface
