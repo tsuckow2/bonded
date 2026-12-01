@@ -731,7 +731,7 @@ mod tests {
         AcceptedPeerRelay, PeerListenerIdentity, PeerRelayDial, PeerRelayRateLimiter,
         PeerShareRelayStats, RelayAcceptVerdict, RelayedPeerCounters,
     };
-    use bonded_core::auth::{sign_bytes, DeviceKeypair};
+    use bonded_core::auth::{sign_bytes, verify_signature, DeviceKeypair};
     use bonded_core::peer_share::{
         PeerRelayRegistration, PeerShareIntroductionClaims, SignedPeerShareIntroduction,
     };
@@ -877,6 +877,166 @@ mod tests {
         )
         .expect_err("wrong provider should fail");
         assert!(error.to_string().contains("provider key mismatch"));
+    }
+
+    /// Serialize claims the way a pre-4.106 server/client does: the
+    /// thirteen fields the 4.112 server minted, in struct field
+    /// order, with no device-name fields. Each value is JSON-encoded
+    /// individually so the field order — the signed bytes — is
+    /// exactly the old server's.
+    fn pre_4_106_claims_json(claims: &PeerShareIntroductionClaims) -> String {
+        let string = |value: &str| {
+            serde_json::to_string(value).expect("string should serialize")
+        };
+        let option = |value: &Option<String>| {
+            serde_json::to_string(value).expect("option should serialize")
+        };
+        format!(
+            "{{\"consumer_device_public_key\":{},\"provider_device_public_key\":{},\"provider_instance_nonce\":{},\"provider_endpoint\":{},\"listener_transport\":{},\"listener_cert_fingerprint\":{},\"expires_at\":{},\"direction\":{},\"consumer_endpoints\":{},\"provider_network_asn_org\":{},\"provider_network_ptr\":{},\"consumer_network_asn_org\":{},\"consumer_network_ptr\":{}}}",
+            string(&claims.consumer_device_public_key),
+            string(&claims.provider_device_public_key),
+            string(&claims.provider_instance_nonce),
+            string(&claims.provider_endpoint),
+            string(&claims.listener_transport),
+            string(&claims.listener_cert_fingerprint),
+            claims.expires_at,
+            string(&claims.direction),
+            serde_json::to_string(&claims.consumer_endpoints)
+                .expect("endpoints should serialize"),
+            option(&claims.provider_network_asn_org),
+            option(&claims.provider_network_ptr),
+            option(&claims.consumer_network_asn_org),
+            option(&claims.consumer_network_ptr),
+        )
+    }
+
+    #[test]
+    fn consumer_verification_accepts_introduction_signed_by_pre_4_106_server() {
+        // Regression pin (v419): the deployed 4.112 server signs the
+        // thirteen-field claims shape — no device-name fields — so
+        // the client must verify the signature over exactly those
+        // bytes. The old server's bytes are reproduced here in struct
+        // field order and signed with a test server key; on v419 code
+        // the client re-serializes with
+        // `"provider_device_name":null` appended and verification
+        // fails. The network names ARE in the old server's claims
+        // (4.107), so they ride the signed bytes here.
+        let server = DeviceKeypair::generate();
+        let provider = DeviceKeypair::generate();
+        let claims = PeerShareIntroductionClaims {
+            consumer_device_public_key: "consumer".to_owned(),
+            provider_device_public_key: provider.public_key_b64.clone(),
+            provider_instance_nonce: "nonce-1".to_owned(),
+            provider_endpoint: "192.168.1.20:54443".to_owned(),
+            listener_transport: "quic".to_owned(),
+            listener_cert_fingerprint: "sha256:listener-fingerprint".to_owned(),
+            expires_at: now_plus(300),
+            direction: "forward".to_owned(),
+            consumer_endpoints: Vec::new(),
+            provider_network_asn_org: Some("GOOGLE - Google LLC".to_owned()),
+            provider_network_ptr: Some("dns.google".to_owned()),
+            consumer_network_asn_org: None,
+            consumer_network_ptr: None,
+            provider_device_name: None,
+            consumer_device_name: None,
+        };
+        let old_json = pre_4_106_claims_json(&claims);
+        // Parse what the old server minted: no name fields at all.
+        let parsed: PeerShareIntroductionClaims =
+            serde_json::from_str(&old_json).expect("old claims should parse");
+        assert_eq!(parsed.provider_device_name, None);
+        assert_eq!(parsed.consumer_device_name, None);
+        let server_signature =
+            sign_bytes(&server, old_json.as_bytes()).expect("old bytes should sign");
+        let introduction = SignedPeerShareIntroduction {
+            introduction: parsed,
+            server_signature,
+        };
+
+        verify_consumer_introduction(
+            &server.public_key_b64,
+            &provider.public_key_b64,
+            &introduction,
+        )
+        .expect("pre-4.106 introduction should verify");
+    }
+
+    #[test]
+    fn dial_back_verification_accepts_introduction_signed_by_pre_4_106_server() {
+        // Same regression, dial-back path: the provider verifies the
+        // reversed introduction the old server pushed before dialing
+        // the consumer back.
+        let server = DeviceKeypair::generate();
+        let provider = DeviceKeypair::generate();
+        let claims = PeerShareIntroductionClaims {
+            consumer_device_public_key: "consumer".to_owned(),
+            provider_device_public_key: provider.public_key_b64.clone(),
+            provider_instance_nonce: "nonce-1".to_owned(),
+            provider_endpoint: "192.168.1.20:54443".to_owned(),
+            listener_transport: "quic".to_owned(),
+            listener_cert_fingerprint: "sha256:consumer-listener".to_owned(),
+            expires_at: now_plus(300),
+            direction: "reverse".to_owned(),
+            consumer_endpoints: vec!["192.168.43.10:54443".to_owned()],
+            provider_network_asn_org: None,
+            provider_network_ptr: None,
+            consumer_network_asn_org: None,
+            consumer_network_ptr: None,
+            provider_device_name: None,
+            consumer_device_name: None,
+        };
+        let old_json = pre_4_106_claims_json(&claims);
+        let parsed: PeerShareIntroductionClaims =
+            serde_json::from_str(&old_json).expect("old claims should parse");
+        let server_signature =
+            sign_bytes(&server, old_json.as_bytes()).expect("old bytes should sign");
+        let introduction = SignedPeerShareIntroduction {
+            introduction: parsed,
+            server_signature,
+        };
+
+        verify_reversed_introduction_for_dialer(
+            &server.public_key_b64,
+            &provider.public_key_b64,
+            &introduction,
+        )
+        .expect("pre-4.106 reversed introduction should verify");
+    }
+
+    #[test]
+    fn new_named_introduction_verifies_for_a_pre_4_106_client() {
+        // The other direction: a new server signs claims carrying
+        // the 4.106 device names; a pre-4.106 client drops the
+        // unknown name fields on parse and verifies over its own
+        // thirteen-field re-serialization. The signature must verify
+        // over those old bytes, or the fixed client breaks relay for
+        // every phone still on a pre-4.106 build.
+        let server = DeviceKeypair::generate();
+        let claims = PeerShareIntroductionClaims {
+            consumer_device_public_key: "consumer".to_owned(),
+            provider_device_public_key: "provider".to_owned(),
+            provider_instance_nonce: "nonce-1".to_owned(),
+            provider_endpoint: "192.168.1.20:54443".to_owned(),
+            listener_transport: "quic".to_owned(),
+            listener_cert_fingerprint: "sha256:abcd".to_owned(),
+            expires_at: now_plus(300),
+            direction: "forward".to_owned(),
+            consumer_endpoints: Vec::new(),
+            provider_network_asn_org: None,
+            provider_network_ptr: None,
+            consumer_network_asn_org: None,
+            consumer_network_ptr: None,
+            provider_device_name: Some("Pixel 7a".to_owned()),
+            consumer_device_name: Some("Pixel 6a".to_owned()),
+        };
+        let introduction = sign_introduction(&server, claims.clone());
+        let old_bytes = pre_4_106_claims_json(&claims);
+        verify_signature(
+            &server.public_key_b64,
+            old_bytes.as_bytes(),
+            &introduction.server_signature,
+        )
+        .expect("named introduction should verify over the old thirteen-field bytes");
     }
 
     /// Build a signed reversed introduction: the provider dials the
