@@ -118,6 +118,12 @@ pub struct BootstrapContext {
     /// carry no network names.
     pub network_names: Option<Arc<crate::network_names::NetworkNameResolver>>,
 
+    /// Device-reported names (4.119): the names clients reported in
+    /// their auth hellos, keyed by device key. `None` in tests and
+    /// in deployments without one — minting then falls back to the
+    /// charter alone.
+    pub reported_device_names: Option<Arc<crate::reported_device_names::ReportedDeviceNames>>,
+
     /// Root directory for uploaded client diagnostics, one subdirectory
     /// per device key. Created on first upload.
     pub diagnostics_dir: PathBuf,
@@ -965,20 +971,17 @@ fn peer_share_introduction_response(ctx: &BootstrapContext, body: &str) -> (Stat
         peer_network_name(ctx, &request.provider_device_public_key);
     let (consumer_network_asn_org, consumer_network_ptr) =
         peer_network_name(ctx, &request.consumer_device_public_key);
-    // Friendly device names (4.106) come from the charter, the
-    // server-side source of truth: `AuthorizedDevice.device_name`.
-    // Either side may be `None` (charter holds no name) — the
-    // claims then carry an explicit absent value and the clients
-    // fall back to the short peer id; a name is never invented.
-    // The same pair of names rides all three introductions below:
-    // the forward one, the reversed one, and the mutual one (where
-    // the roles swap, so the names swap with them).
-    let consumer_device_name = ctx
-        .authorized_keys
-        .device_name(&request.consumer_device_public_key);
-    let provider_device_name = ctx
-        .authorized_keys
-        .device_name(&request.provider_device_public_key);
+    // Friendly device names: charter `device_name` (4.106,
+    // operator-set) first, then the name the client reported in
+    // its auth hello (4.119), then none. Either side may be `None`
+    // — the claims then carry an explicit absent value and the
+    // clients fall back to the short peer id; a name is never
+    // invented. The same pair of names rides all three
+    // introductions below: the forward one, the reversed one, and
+    // the mutual one (where the roles swap, so the names swap with
+    // them).
+    let consumer_device_name = resolve_device_name(ctx, &request.consumer_device_public_key);
+    let provider_device_name = resolve_device_name(ctx, &request.provider_device_public_key);
     let claims = PeerShareIntroductionClaims {
         consumer_device_public_key: request.consumer_device_public_key.clone(),
         provider_device_public_key: request.provider_device_public_key.clone(),
@@ -1222,6 +1225,20 @@ fn peer_network_name(
     (name.asn_org, name.ptr_hostname)
 }
 
+/// Resolve the display name for a device at introduction-mint
+/// time (4.119), precedence: charter `device_name` (operator-set,
+/// the server vouches for it) → reported name (what the client
+/// said its model is) → `None` (never invented). The resolved pair
+/// is reused for all three claims minted from one request.
+fn resolve_device_name(ctx: &BootstrapContext, public_key: &str) -> Option<String> {
+    if let Some(name) = ctx.authorized_keys.device_name(public_key) {
+        return Some(name);
+    }
+    ctx.reported_device_names
+        .as_ref()
+        .and_then(|store| store.name(public_key))
+}
+
 /// Sign introduction claims with the server identity key. Shared by
 /// the forward and reversed (4.56) minting paths so both
 /// introductions carry the same 300 s expiry and the same signature
@@ -1273,6 +1290,7 @@ async fn handle_websocket_session(
         &mut transport,
         authorized_keys,
         std::path::Path::new(invite_tokens_file),
+        ctx.reported_device_names.clone(),
     )
     .await
     {
@@ -1618,6 +1636,7 @@ mod tests {
             authorized_keys: AuthorizedKeysStore::default(),
             dial_back_push: None,
             network_names: None,
+            reported_device_names: None,
             diagnostics_dir: std::env::temp_dir().join("bonded-diagnostics-test"),
             invite_tokens_file: std::env::temp_dir().join("bonded-invites-test.toml"),
         })
@@ -1761,6 +1780,7 @@ mod tests {
             authorized_keys: AuthorizedKeysStore::default(),
             dial_back_push: None,
             network_names: None,
+            reported_device_names: None,
             diagnostics_dir: std::env::temp_dir().join("bonded-diagnostics-test"),
             invite_tokens_file: std::env::temp_dir().join("bonded-invites-test.toml"),
         });
@@ -1878,6 +1898,7 @@ mod tests {
             authorized_keys,
             dial_back_push: None,
             network_names: None,
+            reported_device_names: None,
             diagnostics_dir: diagnostics_dir.clone(),
             invite_tokens_file: std::env::temp_dir().join(format!("bonded-invites-{name}-{stamp}.toml")),
         });
@@ -2124,6 +2145,7 @@ mod tests {
             authorized_keys,
             dial_back_push: None,
             network_names: None,
+            reported_device_names: None,
             diagnostics_dir: std::env::temp_dir().join("bonded-diagnostics-test"),
             invite_tokens_file: std::env::temp_dir().join("bonded-invites-test.toml"),
         });
@@ -2229,6 +2251,7 @@ mod tests {
             authorized_keys,
             dial_back_push: None,
             network_names: None,
+            reported_device_names: None,
             diagnostics_dir: std::env::temp_dir().join("bonded-diagnostics-test"),
             invite_tokens_file: std::env::temp_dir().join("bonded-invites-test.toml"),
         });
@@ -2296,6 +2319,214 @@ mod tests {
             Some("Pixel 7a")
         );
         let _ = fs::remove_file(auth_path);
+    }
+
+    /// Reported device names in introductions (4.119): when the
+    /// charter holds no name, the minted introduction carries the
+    /// name the client reported in its auth hello; a charter name
+    /// still wins over a reported one; a device with neither
+    /// carries an explicit absent value. All three introductions
+    /// minted from one request (forward, reversed, mutual) carry
+    /// the same resolved pair, the mutual one with the roles
+    /// swapped.
+    #[tokio::test]
+    async fn peer_share_introduction_carries_reported_device_names() {
+        use crate::reported_device_names::ReportedDeviceNames;
+        use bonded_core::peer_share::PeerShareDialBackNotification;
+
+        let consumer = DeviceKeypair::generate();
+        let provider = DeviceKeypair::generate();
+        let named = DeviceKeypair::generate();
+        let unnamed = DeviceKeypair::generate();
+
+        // Charter: only `named` has a device_name.
+        let auth_path = temp_auth_file("peer-intro-reported-names");
+        fs::write(
+            &auth_path,
+            format!(
+                "[[devices]]\ndevice_id = \"pixel-6a\"\npublic_key = \"{}\"\n\n[[devices]]\ndevice_id = \"pixel-7a\"\npublic_key = \"{}\"\n\n[[devices]]\ndevice_id = \"named\"\npublic_key = \"{}\"\ndevice_name = \"Charter Name\"\n\n[[devices]]\ndevice_id = \"unnamed\"\npublic_key = \"{}\"\n",
+                consumer.public_key_b64,
+                provider.public_key_b64,
+                named.public_key_b64,
+                unnamed.public_key_b64,
+            ),
+        )
+        .expect("charter file should be written");
+        let authorized_keys =
+            AuthorizedKeysStore::load(&auth_path).expect("authorized keys store should load");
+
+        // Reported names: consumer + provider reported theirs; the
+        // charter-named device also reported one, which must lose
+        // to the charter.
+        let names_path = temp_auth_file("peer-intro-reported-names-store");
+        let reported = ReportedDeviceNames::load(&names_path).expect("reported names should load");
+        reported
+            .record(&consumer.public_key_b64, "Pixel 6a")
+            .expect("consumer name should record");
+        reported
+            .record(&provider.public_key_b64, "Pixel 7a")
+            .expect("provider name should record");
+        reported
+            .record(&named.public_key_b64, "Reported Name")
+            .expect("named-device name should record");
+
+        // Both devices have live sessions so the reversed + mutual
+        // pushes deliver (same harness as the mutual test).
+        let sessions = SessionRegistry::default();
+        let provider_handle = sessions.register_client(provider.public_key_b64.clone());
+        let (provider_router, provider_fwd_tx) = SessionOutboundRouter::new();
+        let (provider_transport_tx, mut provider_rx) =
+            mpsc::unbounded_channel::<SessionFrame>();
+        provider_router.add_transport(1, provider_transport_tx);
+        let provider_forwarder = Arc::new(SmoltcpForwarder::new(
+            provider_handle.session_id,
+            provider_fwd_tx,
+            Arc::new(AtomicU64::new(0)),
+            std::net::SocketAddr::from(([192, 0, 2, 53], 53)),
+        ));
+        let consumer_handle = sessions.register_client(consumer.public_key_b64.clone());
+        let (consumer_router, consumer_fwd_tx) = SessionOutboundRouter::new();
+        let (consumer_transport_tx, mut consumer_rx) =
+            mpsc::unbounded_channel::<SessionFrame>();
+        consumer_router.add_transport(1, consumer_transport_tx);
+        let consumer_forwarder = Arc::new(SmoltcpForwarder::new(
+            consumer_handle.session_id,
+            consumer_fwd_tx,
+            Arc::new(AtomicU64::new(0)),
+            std::net::SocketAddr::from(([192, 0, 2, 53], 53)),
+        ));
+        let forwarders: Arc<RwLock<HashMap<u64, Arc<SessionContext>>>> =
+            Arc::new(RwLock::new(HashMap::from([
+                (
+                    provider_handle.session_id,
+                    Arc::new(SessionContext {
+                        forwarder: provider_forwarder,
+                        router: provider_router,
+                    }),
+                ),
+                (
+                    consumer_handle.session_id,
+                    Arc::new(SessionContext {
+                        forwarder: consumer_forwarder,
+                        router: consumer_router,
+                    }),
+                ),
+            ])));
+        let push = Arc::new(crate::dial_back::DialBackPush::new(
+            sessions, forwarders,
+        ));
+        let ctx = Arc::new(BootstrapContext {
+            server_identity: Arc::new(DeviceKeypair::generate()),
+            tls_cert_der: None,
+            server_public_address: "127.0.0.1:8443".to_owned(),
+            wireguard_keypair: None,
+            wireguard_peers: None,
+            wireguard_public_addr: None,
+            wireguard_peer_lease_secs: 3600,
+            dns_server: std::net::SocketAddr::from(([192, 0, 2, 53], 53)),
+            authorized_keys,
+            dial_back_push: Some(push),
+            network_names: None,
+            reported_device_names: Some(Arc::new(reported)),
+            diagnostics_dir: std::env::temp_dir().join("bonded-diagnostics-test"),
+            invite_tokens_file: std::env::temp_dir().join("bonded-invites-test.toml"),
+        });
+        let server_key = ctx.server_identity.public_key_b64.clone();
+
+        let mint = |_consumer_key: &str, consumer_signer: &DeviceKeypair, provider_key: &str| {
+            let mut request = signed_introduction_request(consumer_signer, provider_key, true);
+            // The nonce is a dial-back field: the signature covers
+            // only the six core fields, so it can be set after
+            // signing. It + the endpoints arm the mutual push.
+            request.consumer_instance_nonce = "consumer-nonce-1".to_owned();
+            route_bootstrap_request(
+                "POST",
+                "/v1/bootstrap/peer-share/introduction",
+                &serde_json::to_string(&request).expect("request should serialize"),
+                ctx.as_ref(),
+                None,
+            )
+        };
+
+        // Forward: the HTTP response carries the reported names.
+        let (status, body) = mint(
+            &consumer.public_key_b64,
+            &consumer,
+            &provider.public_key_b64,
+        );
+        assert_eq!(status, StatusCode::OK);
+        let response: SignedPeerShareIntroduction =
+            serde_json::from_str(&body).expect("response should parse");
+        assert_eq!(
+            response.introduction.consumer_device_name.as_deref(),
+            Some("Pixel 6a")
+        );
+        assert_eq!(
+            response.introduction.provider_device_name.as_deref(),
+            Some("Pixel 7a")
+        );
+
+        // Reversed: pushed to the provider's live session, same pair.
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(2), provider_rx.recv())
+            .await
+            .expect("reversed push should deliver promptly")
+            .expect("provider transport should receive the notification");
+        let notification = PeerShareDialBackNotification::from_control_frame(&frame)
+            .expect("pushed frame should parse as a dial-back notification");
+        let reversed = &notification.introduction.introduction;
+        assert!(reversed.is_reverse());
+        assert_eq!(reversed.consumer_device_name.as_deref(), Some("Pixel 6a"));
+        assert_eq!(reversed.provider_device_name.as_deref(), Some("Pixel 7a"));
+        verify_signature(
+            &server_key,
+            &reversed
+                .signing_payload()
+                .expect("claims should serialize"),
+            &notification.introduction.server_signature,
+        )
+        .expect("reversed introduction signature should verify");
+
+        // Mutual: pushed to the consumer's live session, roles (and
+        // names) swapped.
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(2), consumer_rx.recv())
+            .await
+            .expect("mutual push should deliver promptly")
+            .expect("consumer transport should receive the notification");
+        let mutual = PeerShareDialBackNotification::from_control_frame(&frame)
+            .expect("pushed frame should parse as a dial-back notification");
+        let claims = &mutual.introduction.introduction;
+        assert!(claims.is_reverse());
+        assert_eq!(claims.consumer_device_name.as_deref(), Some("Pixel 7a"));
+        assert_eq!(claims.provider_device_name.as_deref(), Some("Pixel 6a"));
+
+        // Charter precedence: the charter-named device mints with
+        // its charter name, not its reported one.
+        let (status, body) = mint(&named.public_key_b64, &named, &provider.public_key_b64);
+        assert_eq!(status, StatusCode::OK);
+        let response: SignedPeerShareIntroduction =
+            serde_json::from_str(&body).expect("response should parse");
+        assert_eq!(
+            response.introduction.consumer_device_name.as_deref(),
+            Some("Charter Name")
+        );
+        assert_eq!(
+            response.introduction.provider_device_name.as_deref(),
+            Some("Pixel 7a")
+        );
+
+        // Neither source: an explicit absent value, never invented.
+        let (status, body) = mint(&unnamed.public_key_b64, &unnamed, &provider.public_key_b64);
+        assert_eq!(status, StatusCode::OK);
+        let response: SignedPeerShareIntroduction =
+            serde_json::from_str(&body).expect("response should parse");
+        assert_eq!(response.introduction.consumer_device_name, None);
+        assert_eq!(
+            response.introduction.provider_device_name.as_deref(),
+            Some("Pixel 7a")
+        );
+
+        let _ = fs::remove_file(auth_path);
+        let _ = fs::remove_file(names_path);
     }
 
     /// Build a signed introduction request, optionally asking the
@@ -2378,6 +2609,7 @@ mod tests {
             authorized_keys,
             dial_back_push,
             network_names,
+            reported_device_names: None,
             diagnostics_dir: std::env::temp_dir().join("bonded-diagnostics-test"),
             invite_tokens_file: std::env::temp_dir().join("bonded-invites-test.toml"),
         })

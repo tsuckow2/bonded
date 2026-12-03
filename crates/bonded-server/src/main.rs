@@ -14,6 +14,7 @@ mod network_runtime;
 mod pairing_qr;
 mod peer_relay;
 mod quic;
+mod reported_device_names;
 mod session_registry;
 mod smoltcp_forwarder;
 mod status;
@@ -164,6 +165,19 @@ async fn main() -> anyhow::Result<()> {
         path = %cfg.server.authorized_keys_file,
         devices = authorized_keys.device_count(),
         "authorized keys loaded"
+    );
+    // Device-reported names (4.119): server-owned file next to the
+    // charter, never written back into it. Missing file means no
+    // names reported yet.
+    let reported_device_names_path = std::path::Path::new(&cfg.server.authorized_keys_file)
+        .with_file_name("reported_device_names.toml");
+    let reported_device_names = Arc::new(reported_device_names::ReportedDeviceNames::load(
+        &reported_device_names_path,
+    )?);
+    info!(
+        path = %reported_device_names_path.display(),
+        devices = reported_device_names.device_count(),
+        "reported device names loaded"
     );
     let _authorized_keys_watcher = AuthorizedKeysWatcher::spawn(authorized_keys.clone())?;
     let invite = ensure_startup_invite(&cfg.server.invite_tokens_file)?;
@@ -358,6 +372,7 @@ async fn main() -> anyhow::Result<()> {
             forwarders.clone(),
         ))),
         network_names: Some(network_names.clone()),
+        reported_device_names: Some(reported_device_names.clone()),
         diagnostics_dir: std::path::Path::new(&cfg.server.authorized_keys_file)
             .parent()
             .map(|parent| parent.join("diagnostics"))
@@ -454,6 +469,7 @@ async fn main() -> anyhow::Result<()> {
                 tunnel_pcap,
                 dns_server,
                 bootstrap_ctx.network_names.clone(),
+                bootstrap_ctx.reported_device_names.clone(),
             ) => result,
             signal_result = signal::ctrl_c() => {
                 match signal_result {
@@ -646,6 +662,7 @@ async fn run_server(
     tunnel_pcap: Option<Arc<TunnelPcapLogger>>,
     dns_server: std::net::SocketAddr,
     network_names: Option<Arc<crate::network_names::NetworkNameResolver>>,
+    reported_names: Option<Arc<crate::reported_device_names::ReportedDeviceNames>>,
 ) -> anyhow::Result<()> {
     let listener = TcpListener::bind(bind).await?;
     info!(bind = %bind, "naive tcp listener bound");
@@ -661,6 +678,7 @@ async fn run_server(
 
         let authorized_keys = authorized_keys.clone();
         let network_names = network_names.clone();
+        let reported_names = reported_names.clone();
         let sessions = sessions.clone();
         let forwarders = forwarders.clone();
         let tun_bridge = tun_bridge.clone();
@@ -672,6 +690,7 @@ async fn run_server(
                 stream,
                 authorized_keys,
                 std::path::Path::new(&invite_tokens_file),
+                reported_names.clone(),
             )
             .await
             {

@@ -89,7 +89,7 @@ uses_remaining = 1
     let invites_for_server = invites.clone();
     let server_task = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.expect("accept should succeed");
-        let (public_key, stream) = perform_auth_handshake(stream, store, &invites_for_server)
+        let (public_key, stream) = perform_auth_handshake(stream, store, &invites_for_server, None)
             .await
             .expect("handshake should succeed");
         let mut transport = NaiveTcpTransport::from_stream(stream);
@@ -210,6 +210,7 @@ uses_remaining = 1
             &mut transport,
             store,
             &invites_for_server,
+            None,
         )
         .await
         .expect("websocket handshake should succeed");
@@ -333,6 +334,7 @@ async fn localhost_server_and_rust_client_can_probe_public_dns_udp() {
             None,
             None,
             std::net::SocketAddr::from(([192, 0, 2, 53], 53)),
+            None,
             None,
         )
         .await
@@ -535,6 +537,7 @@ async fn localhost_server_and_rust_client_can_fetch_example_com_http_over_tcp_pa
             None,
             None,
             std::net::SocketAddr::from(([192, 0, 2, 53], 53)),
+            None,
             None,
         )
         .await
@@ -761,6 +764,7 @@ async fn localhost_server_and_rust_client_can_run_smtp_commands_over_tcp_packets
             None,
             None,
             std::net::SocketAddr::from(([192, 0, 2, 53], 53)),
+            None,
             None,
         )
         .await
@@ -1250,6 +1254,7 @@ async fn localhost_server_and_rust_client_can_relay_udp_echo() {
             None,
             std::net::SocketAddr::from(([192, 0, 2, 53], 53)),
             None,
+            None,
         )
         .await
     });
@@ -1361,6 +1366,7 @@ async fn localhost_server_and_rust_client_can_relay_icmp_echo_to_localhost() {
             None,
             None,
             std::net::SocketAddr::from(([192, 0, 2, 53], 53)),
+            None,
             None,
         )
         .await
@@ -1662,6 +1668,7 @@ async fn localhost_server_and_rust_client_can_relay_tcp_as_ipv4_packets() {
             None,
             std::net::SocketAddr::from(([192, 0, 2, 53], 53)),
             None,
+            None,
         )
         .await
     });
@@ -1927,6 +1934,7 @@ async fn tunnel_gateway_echo_returns_fixed_payload() {
             None,
             None,
             std::net::SocketAddr::from(([192, 0, 2, 53], 53)),
+            None,
             None,
         )
         .await
@@ -2354,6 +2362,7 @@ async fn tunnel_gateway_non_echo_port_is_not_echoed() {
             None,
             None,
             std::net::SocketAddr::from(([192, 0, 2, 53], 53)),
+            None,
             None,
         )
         .await

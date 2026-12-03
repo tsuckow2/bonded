@@ -270,16 +270,20 @@ async fn handle_quic_connection(
 
     let mut transport = QuicTransport::from_server_connection(connection).await?;
 
-    let public_key =
-        match perform_quic_auth_handshake(&mut transport, invite_tokens_file, &authorized_keys)
-            .await
-        {
-            Ok(pk) => pk,
-            Err(err) => {
-                warn!(peer = %peer, error = %err, "QUIC client authentication failed");
-                return Ok(());
-            }
-        };
+    let public_key = match perform_quic_auth_handshake(
+        &mut transport,
+        invite_tokens_file,
+        &authorized_keys,
+        bootstrap_ctx.reported_device_names.clone(),
+    )
+    .await
+    {
+        Ok(pk) => pk,
+        Err(err) => {
+            warn!(peer = %peer, error = %err, "QUIC client authentication failed");
+            return Ok(());
+        }
+    };
 
     let binding = match resolve_session_binding(
         &mut transport,

@@ -3617,7 +3617,9 @@ impl SessionStartConfig {
     /// without a session). Moved verbatim from `bonded-ffi`'s
     /// `android_client_config` (4.117 slice 6) — including the
     /// `android-client` device name, which the desktop surface
-    /// has always used too and the server already sees.
+    /// has always used too. That name is local-only: the client
+    /// never sends it to the server. What the server sees is the
+    /// real model the client reports in its auth hello (4.119).
     pub fn base_client_config(
         server_address: &str,
         resolved_server_address: &str,

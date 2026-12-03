@@ -17,14 +17,15 @@ pub struct AuthorizedDevice {
     /// Friendly device name (4.106), e.g. "Pixel 7a": the display
     /// name the server vouches for in peer-share introductions.
     /// Optional and `#[serde(default)]` so existing charter files
-    /// without it keep parsing; `None` means the server holds no
+    /// without it keep parsing; `None` means the charter holds no
     /// name for the device and the client falls back to the short
-    /// peer id. Set by the operator in the charter — the client
-    /// never reports its model to the server today (its
-    /// `config.client.device_name` is a static "android-client" /
-    /// "linux-cli" string and is never sent), so there is no
-    /// automatic source; see the plan row for the follow-up that
-    /// would report the real model at pairing time.
+    /// peer id. Set by the operator in the charter. When the
+    /// charter holds no name, minting falls back to the name the
+    /// client reported in its auth hello (4.119, recorded in the
+    /// server-owned `reported_device_names.toml`, never in the
+    /// charter). The static `config.client.device_name`
+    /// ("android-client" / "linux-cli") is local-only and is never
+    /// sent to the server.
     #[serde(default)]
     pub device_name: Option<String>,
 }

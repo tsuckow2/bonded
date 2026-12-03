@@ -3,17 +3,29 @@ use bonded_core::auth::{create_auth_challenge, verify_auth_challenge};
 use bonded_core::transport::WebSocketTlsTransport;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 
 use crate::authorized_keys::{authorize_device_key, AuthorizedKeysStore};
 use crate::invite_tokens::redeem_invite_token;
+use crate::reported_device_names::ReportedDeviceNames;
 
 #[derive(Debug, Serialize, Deserialize)]
 struct ClientHello {
     public_key_b64: String,
     #[serde(default)]
     invite_token: String,
+    /// Device-reported name (4.119): the Android device name
+    /// (`Settings.Global.DEVICE_NAME`, `Build.MODEL` fallback) the
+    /// client sends on every (re)connect. Optional with a serde
+    /// default so old clients without it keep parsing; `None`
+    /// means "nothing reported", never an invented name. Recorded
+    /// only after the challenge proof verifies -- never before, so
+    /// an unauthenticated spoofed hello cannot plant a name for
+    /// someone else's key.
+    #[serde(default)]
+    device_model: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -31,10 +43,32 @@ struct ServerAuthResult {
     status: String,
 }
 
+/// Record the name a just-authenticated client reported in its
+/// hello, if it reported one and a store was threaded in. Called
+/// only AFTER `verify_auth_challenge` succeeds. A record failure
+/// (bad file, unwritable disk) is non-fatal by design: the name is
+/// display-only and must never fail auth.
+fn record_reported_name(reported_names: &Option<Arc<ReportedDeviceNames>>, hello: &ClientHello) {
+    let Some(store) = reported_names.as_ref() else {
+        return;
+    };
+    let Some(raw) = hello.device_model.as_deref() else {
+        return;
+    };
+    if let Err(err) = store.record(&hello.public_key_b64, raw) {
+        tracing::warn!(
+            public_key = %hello.public_key_b64,
+            error = %err,
+            "failed to record reported device name; continuing without it"
+        );
+    }
+}
+
 pub async fn perform_auth_handshake(
     stream: TcpStream,
     authorized_keys: AuthorizedKeysStore,
     invite_tokens_file: &Path,
+    reported_names: Option<Arc<ReportedDeviceNames>>,
 ) -> anyhow::Result<(String, TcpStream)> {
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
@@ -85,6 +119,8 @@ pub async fn perform_auth_handshake(
     verify_auth_challenge(&hello.public_key_b64, &challenge, &proof.signature_b64)
         .context("challenge signature verification failed")?;
 
+    record_reported_name(&reported_names, &hello);
+
     send_json_line(
         &mut write_half,
         &ServerAuthResult {
@@ -105,6 +141,7 @@ pub async fn perform_websocket_auth_handshake(
     transport: &mut WebSocketTlsTransport,
     authorized_keys: AuthorizedKeysStore,
     invite_tokens_file: &Path,
+    reported_names: Option<Arc<ReportedDeviceNames>>,
 ) -> anyhow::Result<String> {
     let hello_line = transport
         .recv_text()
@@ -152,6 +189,8 @@ pub async fn perform_websocket_auth_handshake(
     verify_auth_challenge(&hello.public_key_b64, &challenge, &proof.signature_b64)
         .context("challenge signature verification failed")?;
 
+    record_reported_name(&reported_names, &hello);
+
     transport
         .send_text(&serde_json::to_string(&ServerAuthResult {
             status: "ok".to_owned(),
@@ -173,6 +212,7 @@ pub async fn perform_quic_auth_handshake(
     transport: &mut bonded_core::transport::QuicTransport,
     invite_tokens_file: &str,
     authorized_keys: &AuthorizedKeysStore,
+    reported_names: Option<Arc<ReportedDeviceNames>>,
 ) -> anyhow::Result<String> {
     let hello_line = transport
         .recv_text()
@@ -226,6 +266,8 @@ pub async fn perform_quic_auth_handshake(
     verify_auth_challenge(&hello.public_key_b64, &challenge, &proof.signature_b64)
         .context("QUIC: challenge signature verification failed")?;
 
+    record_reported_name(&reported_names, &hello);
+
     transport
         .send_text(&serde_json::to_string(&ServerAuthResult {
             status: "ok".to_owned(),
@@ -270,9 +312,11 @@ mod tests {
         perform_auth_handshake, ClientHello, ClientProof, ServerAuthResult, ServerChallenge,
     };
     use crate::authorized_keys::AuthorizedKeysStore;
+    use crate::reported_device_names::ReportedDeviceNames;
     use bonded_core::auth::{sign_auth_challenge, DeviceKeypair};
     use std::fs;
     use std::path::PathBuf;
+    use std::sync::Arc;
     use std::time::{SystemTime, UNIX_EPOCH};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::{TcpListener, TcpStream};
@@ -322,9 +366,10 @@ uses_remaining = 1
         let invites_for_server = invites.clone();
         let server_task = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.expect("accept should succeed");
-            let (public_key, _stream) = perform_auth_handshake(stream, store, &invites_for_server)
-                .await
-                .expect("auth handshake should succeed");
+            let (public_key, _stream) =
+                perform_auth_handshake(stream, store, &invites_for_server, None)
+                    .await
+                    .expect("auth handshake should succeed");
             public_key
         });
 
@@ -337,6 +382,7 @@ uses_remaining = 1
         let hello = ClientHello {
             public_key_b64: keypair.public_key_b64.clone(),
             invite_token: String::new(),
+            device_model: None,
         };
         let hello_json = serde_json::to_string(&hello).expect("hello should serialize");
         write_half
@@ -399,7 +445,7 @@ uses_remaining = 1
         let invites_for_server = invites.clone();
         let server_task = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.expect("accept should succeed");
-            perform_auth_handshake(stream, store, &invites_for_server).await
+            perform_auth_handshake(stream, store, &invites_for_server, None).await
         });
 
         let stream = TcpStream::connect(addr)
@@ -411,6 +457,7 @@ uses_remaining = 1
         let hello = ClientHello {
             public_key_b64: keypair.public_key_b64,
             invite_token: String::new(),
+            device_model: None,
         };
         let hello_json = serde_json::to_string(&hello).expect("hello should serialize");
         write_half
@@ -452,7 +499,7 @@ uses_remaining = 1
         let invites_for_server = invites.clone();
         let server_task = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.expect("accept should succeed");
-            perform_auth_handshake(stream, store, &invites_for_server).await
+            perform_auth_handshake(stream, store, &invites_for_server, None).await
         });
 
         let stream = TcpStream::connect(addr)
@@ -464,6 +511,7 @@ uses_remaining = 1
         let hello = ClientHello {
             public_key_b64: keypair.public_key_b64.clone(),
             invite_token: "pair-me".to_owned(),
+            device_model: None,
         };
         let hello_json = serde_json::to_string(&hello).expect("hello should serialize");
         write_half
@@ -519,6 +567,7 @@ uses_remaining = 1
         let hello = ClientHello {
             public_key_b64: keypair.public_key_b64.clone(),
             invite_token: invite_token.to_owned(),
+            device_model: None,
         };
         let hello_json = serde_json::to_string(&hello)?;
         write_half
@@ -568,7 +617,7 @@ uses_remaining = 1
         let store_for_server = AuthorizedKeysStore::load(&path).expect("store should load");
         let server_task = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.expect("accept should succeed");
-            perform_auth_handshake(stream, store_for_server, &invites_for_server).await
+            perform_auth_handshake(stream, store_for_server, &invites_for_server, None).await
         });
         let status = client_handshake_attempt(addr, &attacker, "bound-token")
             .await
@@ -583,7 +632,7 @@ uses_remaining = 1
         let store_for_server = AuthorizedKeysStore::load(&path).expect("store should load");
         let server_task = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.expect("accept should succeed");
-            perform_auth_handshake(stream, store_for_server, &invites_for_server).await
+            perform_auth_handshake(stream, store_for_server, &invites_for_server, None).await
         });
         let status = client_handshake_attempt(addr, &tv, "bound-token")
             .await
@@ -593,5 +642,255 @@ uses_remaining = 1
 
         let _ = fs::remove_file(path);
         let _ = fs::remove_file(invites);
+    }
+
+    #[test]
+    fn client_hello_parses_with_and_without_device_model() {
+        // Old clients send no device_model: it defaults to None.
+        let without: ClientHello =
+            serde_json::from_str(r#"{"public_key_b64": "abc", "invite_token": ""}"#)
+                .expect("hello without device_model should parse");
+        assert_eq!(without.device_model, None);
+
+        let with: ClientHello = serde_json::from_str(
+            r#"{"public_key_b64": "abc", "invite_token": "", "device_model": "Pixel 7a"}"#,
+        )
+        .expect("hello with device_model should parse");
+        assert_eq!(with.device_model.as_deref(), Some("Pixel 7a"));
+
+        // No deny_unknown_fields: a future hello field must not break
+        // this server, same as the existing lenient hello parsing.
+        let extra: ClientHello = serde_json::from_str(
+            r#"{"public_key_b64": "abc", "device_model": "Pixel 7a", "future_field": 1}"#,
+        )
+        .expect("hello with an unknown field should parse");
+        assert_eq!(extra.device_model.as_deref(), Some("Pixel 7a"));
+    }
+
+    /// Client-side handshake with an explicit hello JSON value and an
+    /// explicit signer, so the hello's claimed key and the signing key
+    /// can differ (the spoof case). Returns the server's verdict
+    /// ("ok" / "unauthorized") or the first non-challenge verdict.
+    async fn client_handshake_with_hello(
+        addr: std::net::SocketAddr,
+        hello_json: &str,
+        signer: &DeviceKeypair,
+    ) -> anyhow::Result<String> {
+        let stream = TcpStream::connect(addr).await?;
+        let (read_half, mut write_half) = stream.into_split();
+        let mut reader = BufReader::new(read_half);
+        write_half
+            .write_all(format!("{hello_json}\n").as_bytes())
+            .await?;
+
+        let mut line = String::new();
+        reader.read_line(&mut line).await?;
+        if let Ok(challenge) = serde_json::from_str::<ServerChallenge>(line.trim_end()) {
+            let signature_b64 = sign_auth_challenge(signer, &challenge.challenge_b64)?;
+            let proof = ClientProof { signature_b64 };
+            let proof_json = serde_json::to_string(&proof)?;
+            write_half
+                .write_all(format!("{proof_json}\n").as_bytes())
+                .await?;
+            let mut result_line = String::new();
+            reader.read_line(&mut result_line).await?;
+            let result: ServerAuthResult = serde_json::from_str(result_line.trim_end())?;
+            return Ok(result.status);
+        }
+        let result: ServerAuthResult = serde_json::from_str(line.trim_end())?;
+        Ok(result.status)
+    }
+
+    fn seed_authorized_key(path: &PathBuf, keypair: &DeviceKeypair) {
+        fs::write(
+            path,
+            format!(
+                "[[devices]]\ndevice_id = \"cli\"\npublic_key = \"{}\"\n",
+                keypair.public_key_b64
+            ),
+        )
+        .expect("authorized keys file should be written");
+    }
+
+    #[tokio::test]
+    async fn handshake_records_reported_device_name() {
+        let keypair = DeviceKeypair::generate();
+        let path = temp_file_path("auth-handshake-record-name");
+        let invites = temp_file_path("auth-handshake-record-name-invites");
+        let names_path = temp_file_path("auth-handshake-record-names");
+        seed_authorized_key(&path, &keypair);
+        seed_invites(&invites);
+
+        let store = AuthorizedKeysStore::load(&path).expect("store should load");
+        let reported =
+            Arc::new(ReportedDeviceNames::load(&names_path).expect("reported names should load"));
+        let reported_for_server = reported.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener should bind");
+        let addr = listener.local_addr().expect("local addr should resolve");
+        let invites_for_server = invites.clone();
+        let server_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept should succeed");
+            perform_auth_handshake(
+                stream,
+                store,
+                &invites_for_server,
+                Some(reported_for_server),
+            )
+            .await
+        });
+
+        // Padded name: the store sanitises on record.
+        let hello = serde_json::json!({
+            "public_key_b64": keypair.public_key_b64,
+            "invite_token": "",
+            "device_model": "  Pixel 7a  ",
+        });
+        let status = client_handshake_with_hello(
+            addr,
+            &serde_json::to_string(&hello).expect("hello should serialize"),
+            &keypair,
+        )
+        .await
+        .expect("handshake attempt should get a verdict");
+        assert_eq!(status, "ok");
+        assert!(server_task.await.expect("server task should join").is_ok());
+
+        assert_eq!(
+            reported.name(&keypair.public_key_b64).as_deref(),
+            Some("Pixel 7a")
+        );
+        // And it survived to disk: a restart reload sees the name.
+        let reloaded =
+            ReportedDeviceNames::load(&names_path).expect("reported names should reload");
+        assert_eq!(
+            reloaded.name(&keypair.public_key_b64).as_deref(),
+            Some("Pixel 7a")
+        );
+
+        let _ = fs::remove_file(path);
+        let _ = fs::remove_file(invites);
+        let _ = fs::remove_file(names_path);
+    }
+
+    #[tokio::test]
+    async fn spoofed_hello_with_bad_proof_records_nothing() {
+        // The attacker claims the victim's key and a name for it, but
+        // signs the challenge with its own key: proof verification
+        // fails, auth fails, and nothing is recorded for the victim.
+        let victim = DeviceKeypair::generate();
+        let attacker = DeviceKeypair::generate();
+        let path = temp_file_path("auth-handshake-spoof");
+        let invites = temp_file_path("auth-handshake-spoof-invites");
+        let names_path = temp_file_path("auth-handshake-spoof-names");
+        seed_authorized_key(&path, &victim);
+        seed_invites(&invites);
+
+        let store = AuthorizedKeysStore::load(&path).expect("store should load");
+        let reported =
+            Arc::new(ReportedDeviceNames::load(&names_path).expect("reported names should load"));
+        let reported_for_server = reported.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener should bind");
+        let addr = listener.local_addr().expect("local addr should resolve");
+        let invites_for_server = invites.clone();
+        let server_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept should succeed");
+            perform_auth_handshake(
+                stream,
+                store,
+                &invites_for_server,
+                Some(reported_for_server),
+            )
+            .await
+        });
+
+        let hello = serde_json::json!({
+            "public_key_b64": victim.public_key_b64,
+            "invite_token": "",
+            "device_model": "Spoofed Name",
+        });
+        // The server closes the connection without a verdict when
+        // the proof fails, so the client side sees an error, not a
+        // status: the spoofed proof must not authenticate.
+        let attempt = client_handshake_with_hello(
+            addr,
+            &serde_json::to_string(&hello).expect("hello should serialize"),
+            &attacker,
+        )
+        .await;
+        assert!(
+            attempt.is_err(),
+            "spoofed proof must not authenticate: {attempt:?}"
+        );
+        assert!(server_task.await.expect("server task should join").is_err());
+        // The failed proof must not have planted the name.
+        assert_eq!(reported.name(&victim.public_key_b64), None);
+        assert!(
+            !names_path.exists(),
+            "no record means no names file on disk"
+        );
+
+        let _ = fs::remove_file(path);
+        let _ = fs::remove_file(invites);
+        let _ = fs::remove_file(names_path);
+    }
+
+    #[tokio::test]
+    async fn record_failure_does_not_fail_auth() {
+        // The names file is unpersistable (its parent is a regular
+        // file): recording must fail, warn, and let auth succeed.
+        let keypair = DeviceKeypair::generate();
+        let path = temp_file_path("auth-handshake-record-fail");
+        let invites = temp_file_path("auth-handshake-record-fail-invites");
+        let blocker = temp_file_path("auth-handshake-record-fail-blocker");
+        fs::write(&blocker, "not a directory").expect("blocker file should be written");
+        let names_path = blocker.join("reported_device_names.toml");
+        seed_authorized_key(&path, &keypair);
+        seed_invites(&invites);
+
+        let store = AuthorizedKeysStore::load(&path).expect("store should load");
+        let reported =
+            Arc::new(ReportedDeviceNames::load(&names_path).expect("reported names should load"));
+        let reported_for_server = reported.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener should bind");
+        let addr = listener.local_addr().expect("local addr should resolve");
+        let invites_for_server = invites.clone();
+        let server_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept should succeed");
+            perform_auth_handshake(
+                stream,
+                store,
+                &invites_for_server,
+                Some(reported_for_server),
+            )
+            .await
+        });
+
+        let hello = serde_json::json!({
+            "public_key_b64": keypair.public_key_b64,
+            "invite_token": "",
+            "device_model": "Pixel 7a",
+        });
+        let status = client_handshake_with_hello(
+            addr,
+            &serde_json::to_string(&hello).expect("hello should serialize"),
+            &keypair,
+        )
+        .await
+        .expect("handshake attempt should get a verdict");
+        assert_eq!(status, "ok", "a failing name record must not fail auth");
+        assert!(server_task.await.expect("server task should join").is_ok());
+
+        let _ = fs::remove_file(path);
+        let _ = fs::remove_file(invites);
+        let _ = fs::remove_file(blocker);
     }
 }
