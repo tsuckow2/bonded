@@ -42,6 +42,9 @@ pub fn redeem_invite_token(
         "",
         server_public_key,
         std::path::Path::new(storage_dir),
+        // No platform model at pairing time: the hello reports
+        // the historical "android-client" label (4.119 slice 2).
+        "",
     );
     config.client.invite_token = invite_token.to_owned();
 
@@ -78,6 +81,9 @@ pub fn mint_invite_token(
         "",
         server_public_key,
         std::path::Path::new(storage_dir),
+        // No platform model at pairing time: the hello reports
+        // the historical "android-client" label (4.119 slice 2).
+        "",
     );
     let public_key_path = std::path::Path::new(&config.client.public_key_path);
     if !public_key_path.exists() {
@@ -107,6 +113,7 @@ pub fn device_public_key(storage_dir: &str) -> anyhow::Result<String> {
         "",
         "",
         std::path::Path::new(storage_dir),
+        "",
     );
     let keypair = crate::load_or_create_device_keypair(
         std::path::Path::new(&config.client.private_key_path),

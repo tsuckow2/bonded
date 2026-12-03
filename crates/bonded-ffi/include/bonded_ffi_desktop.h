@@ -83,6 +83,8 @@ int bonded_ffi_api_version(void);
  *   storageDir               (required) writable dir for keys/state
  *   batterySaver             bool, default false
  *   trafficRules             object (traffic-mode rule table), default {}
+ *   deviceModel              optional device model reported in the auth
+ *                            hello (e.g. Android device name), default ""
  * Returns BONDED_OK or a negative error code.
  */
 int bonded_session_start(const char *config_json);

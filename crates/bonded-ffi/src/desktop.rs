@@ -185,6 +185,13 @@ struct SessionConfig {
     battery_saver: bool,
     #[serde(rename = "trafficRules")]
     traffic_rules: serde_json::Value,
+    /// Device model reported in the auth hello (4.119 slice 2):
+    /// the Android device name on the JNI path; desktop shells
+    /// pass the host model (or the hostname) here, or omit it —
+    /// an absent or blank value keeps the historical
+    /// `"android-client"` label (see `base_client_config`).
+    #[serde(rename = "deviceModel", default)]
+    device_model: String,
 }
 
 impl Default for SessionConfig {
@@ -208,6 +215,7 @@ impl Default for SessionConfig {
             storage_dir: String::new(),
             battery_saver: false,
             traffic_rules: serde_json::Value::Null,
+            device_model: String::new(),
         }
     }
 }
@@ -269,6 +277,7 @@ pub extern "C" fn bonded_session_start(config_json: *const c_char) -> c_int {
         config.battery_saver,
         &cellular_bind_addresses_json,
         &traffic_rules_json,
+        &config.device_model,
     ) {
         Ok(()) => {
             clear_last_error();
@@ -636,6 +645,21 @@ pub extern "C" fn bonded_device_idle_mode(idle: c_int) -> c_int {
 mod tests {
     use super::*;
     use std::ffi::CString;
+
+    #[test]
+    fn session_config_parses_device_model_optionally() {
+        // Absent key: additive field, old callers keep parsing
+        // with a blank model (the "android-client" label stands).
+        let bare: SessionConfig =
+            serde_json::from_str("{}").expect("empty config should parse");
+        assert!(bare.device_model.is_empty());
+        let with_model: SessionConfig = serde_json::from_str(
+            r#"{"serverAddress": "1.2.3.4:8443", "deviceModel": "Pixel 7a"}"#,
+        )
+        .expect("config with deviceModel should parse");
+        assert_eq!(with_model.device_model, "Pixel 7a");
+        assert_eq!(with_model.server_address, "1.2.3.4:8443");
+    }
 
     #[test]
     fn c_string_helpers_reject_bad_input_and_size_buffers() {

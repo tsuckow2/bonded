@@ -17,6 +17,7 @@ import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.os.PowerManager
 import android.os.SystemClock
+import android.provider.Settings
 import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
@@ -1533,6 +1534,7 @@ class BondedVpnService : VpnService() {
             batterySaver: Boolean,
             cellularBindAddressesJson: String,
             trafficRulesJson: String,
+            deviceModel: String,
     ): Boolean
 
     private external fun nativeUpdateTrafficRules(trafficRulesJson: String): Boolean
@@ -1562,6 +1564,22 @@ class BondedVpnService : VpnService() {
         } catch (_: Exception) {
             0
         }
+    }
+
+    // Device model reported in the auth hello (4.119 slice 2):
+    // the user-visible device name when the user set one, else
+    // the hardware model. Read fresh at every session start —
+    // the name can change (rename in Settings) between starts.
+    // Parameter order in nativeStartSession must match the Rust
+    // JNI signature exactly (position, not name).
+    private fun deviceModel(): String {
+        val named =
+                try {
+                    Settings.Global.getString(contentResolver, Settings.Global.DEVICE_NAME)
+                } catch (_: Exception) {
+                    null
+                }
+        return if (!named.isNullOrBlank()) named else Build.MODEL
     }
 
     private fun resolveServerAddressEarly(rawAddress: String): String {
@@ -2017,6 +2035,7 @@ class BondedVpnService : VpnService() {
                                             .orEmpty()
                             ).toString(),
                             AppSettingsStore.trafficRulesJson(this),
+                            deviceModel(),
                     )
             android.util.Log.i("BondedVPN", "nativeStartSession returned: $started")
             if (started) {

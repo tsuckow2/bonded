@@ -1063,7 +1063,7 @@ pub async fn authenticate_naive_tcp_stream(
         &expand_home_path(&config.client.public_key_path),
     )?;
 
-    perform_auth_handshake(stream, &keypair, &config.client.invite_token).await
+    perform_auth_handshake(stream, &keypair, &config.client.invite_token, &config.client.device_name).await
 }
 
 pub async fn establish_naive_tcp_sessions(
@@ -1203,7 +1203,7 @@ async fn establish_websocket_session(
     };
 
     let mut transport = WebSocketTlsTransport::from_client_stream(ws_stream);
-    perform_websocket_auth_handshake(&mut transport, &keypair, &config.client.invite_token)
+    perform_websocket_auth_handshake(&mut transport, &keypair, &config.client.invite_token, &config.client.device_name)
         .await
         .with_context(|| format!("websocket auth handshake failed for {host}:{port}"))?;
     Ok(transport)
@@ -1335,7 +1335,7 @@ async fn establish_websocket_session_with_bind(
     };
 
     let mut transport = WebSocketTlsTransport::from_client_stream(ws_stream);
-    perform_websocket_auth_handshake(&mut transport, &keypair, &config.client.invite_token)
+    perform_websocket_auth_handshake(&mut transport, &keypair, &config.client.invite_token, &config.client.device_name)
         .await
         .with_context(|| {
             format!("websocket auth handshake failed for {host}:{port} from bind {bind_ip}")
@@ -1441,7 +1441,7 @@ async fn establish_quic_session(config: &ClientConfig) -> anyhow::Result<QuicTra
         &expand_home_path(&config.client.private_key_path),
         &expand_home_path(&config.client.public_key_path),
     )?;
-    perform_quic_auth_handshake(&mut transport, &keypair, &config.client.invite_token).await?;
+    perform_quic_auth_handshake(&mut transport, &keypair, &config.client.invite_token, &config.client.device_name).await?;
     Ok(transport)
 }
 
@@ -1540,8 +1540,28 @@ async fn establish_quic_session_with_bind(
         &expand_home_path(&config.client.private_key_path),
         &expand_home_path(&config.client.public_key_path),
     )?;
-    perform_quic_auth_handshake(&mut transport, &keypair, &config.client.invite_token).await?;
+    perform_quic_auth_handshake(&mut transport, &keypair, &config.client.invite_token, &config.client.device_name).await?;
     Ok(transport)
+}
+
+/// Build the auth ClientHello JSON shared by all three handshake
+/// paths (QUIC, NaiveTCP, WSS): the device public key, the invite
+/// token, and the device model (4.119 slice 2) — the Android device
+/// name (`Settings.Global.DEVICE_NAME`, `Build.MODEL` fallback) on
+/// the session path, the configured `device_name` (`"linux-cli"` by
+/// default) on the CLI path. The server (slice 1) parses
+/// `device_model` with `#[serde(default)]`, so an old server that
+/// does not know the field ignores it and still authenticates.
+fn client_hello_json(
+    keypair: &DeviceKeypair,
+    invite_token: &str,
+    device_model: &str,
+) -> serde_json::Value {
+    json!({
+        "public_key_b64": keypair.public_key_b64,
+        "invite_token": invite_token,
+        "device_model": device_model,
+    })
 }
 
 /// Perform the challenge-response auth handshake over a QUIC transport.
@@ -1549,17 +1569,16 @@ async fn perform_quic_auth_handshake(
     transport: &mut QuicTransport,
     keypair: &DeviceKeypair,
     invite_token: &str,
+    device_model: &str,
 ) -> anyhow::Result<()> {
     // Send hello — byte-for-byte the same schema as the WebSocket path
-    // ({public_key_b64, invite_token}); the server's ClientHello parser
-    // requires public_key_b64. (This fn previously sent {type, public_key},
-    // which the real server rejected as invalid hello JSON on every QUIC
-    // attempt; the integration-test mock had codified the wrong schema,
-    // which is why the divergence survived.)
-    let hello = json!({
-        "public_key_b64": keypair.public_key_b64,
-        "invite_token": invite_token,
-    });
+    // ({public_key_b64, invite_token, device_model}); the server's
+    // ClientHello parser requires public_key_b64. (This fn previously
+    // sent {type, public_key}, which the real server rejected as
+    // invalid hello JSON on every QUIC attempt; the integration-test
+    // mock had codified the wrong schema, which is why the divergence
+    // survived.)
+    let hello = client_hello_json(keypair, invite_token, device_model);
     transport.send_text(&hello.to_string()).await?;
 
     // Receive challenge (an auth result with a status field means the
@@ -2695,11 +2714,9 @@ async fn perform_auth_handshake(
     mut stream: TcpStream,
     keypair: &DeviceKeypair,
     invite_token: &str,
+    device_model: &str,
 ) -> anyhow::Result<TcpStream> {
-    let hello = json!({
-        "public_key_b64": keypair.public_key_b64,
-        "invite_token": invite_token,
-    });
+    let hello = client_hello_json(keypair, invite_token, device_model);
     stream.write_all(format!("{}\n", hello).as_bytes()).await?;
 
     let challenge_line = read_line_from_stream(&mut stream).await?;
@@ -2757,11 +2774,9 @@ async fn perform_websocket_auth_handshake(
     transport: &mut WebSocketTlsTransport,
     keypair: &DeviceKeypair,
     invite_token: &str,
+    device_model: &str,
 ) -> anyhow::Result<()> {
-    let hello = json!({
-        "public_key_b64": keypair.public_key_b64,
-        "invite_token": invite_token,
-    });
+    let hello = client_hello_json(keypair, invite_token, device_model);
     transport.send_text(&hello.to_string()).await?;
 
     let challenge_line = transport.recv_text().await?;
@@ -3491,6 +3506,31 @@ mod tests {
         let _ = fs::remove_file(public_path);
     }
 
+    #[test]
+    fn client_hello_json_carries_device_model() {
+        // The one hello builder all three handshake paths (QUIC,
+        // NaiveTCP, WSS) send: the model rides alongside the key
+        // and the token.
+        let keypair = DeviceKeypair::generate();
+        let hello = super::client_hello_json(&keypair, "tok", "Pixel 7a");
+        assert_eq!(
+            hello["public_key_b64"].as_str().unwrap_or_default(),
+            keypair.public_key_b64
+        );
+        assert_eq!(hello["invite_token"].as_str().unwrap_or_default(), "tok");
+        assert_eq!(
+            hello["device_model"].as_str().unwrap_or_default(),
+            "Pixel 7a"
+        );
+    }
+
+    #[test]
+    fn client_default_device_name_is_linux_cli() {
+        // The CLI reports the configured device_name, or the
+        // default when nothing is supplied (4.119 slice 2).
+        assert_eq!(ClientConfig::default().client.device_name, "linux-cli");
+    }
+
     #[tokio::test]
     async fn auth_handshake_flow_is_compatible_with_server_protocol() {
         let keypair = DeviceKeypair::generate();
@@ -3516,6 +3556,25 @@ mod tests {
                 hello["public_key_b64"].as_str().unwrap_or_default(),
                 server_keypair.public_key_b64
             );
+            // The hello carries the device model (4.119 slice 2).
+            assert_eq!(
+                hello["device_model"].as_str().unwrap_or_default(),
+                "Pixel 7a"
+            );
+
+            // Old-server compat: a server that only knows
+            // {public_key_b64, invite_token} still parses the
+            // hello — the unknown device_model field is ignored —
+            // and the handshake completes.
+            #[derive(serde::Deserialize)]
+            struct OldClientHello {
+                public_key_b64: String,
+                invite_token: String,
+            }
+            let old_hello: OldClientHello = serde_json::from_str(hello_line.trim_end())
+                .expect("hello without device_model knowledge should parse");
+            assert_eq!(old_hello.public_key_b64, server_keypair.public_key_b64);
+            assert_eq!(old_hello.invite_token, "");
 
             let challenge_b64 = create_auth_challenge();
             let challenge = json!({ "challenge_b64": challenge_b64 });
@@ -3551,7 +3610,7 @@ mod tests {
         let stream = tokio::net::TcpStream::connect(addr)
             .await
             .expect("client should connect");
-        super::perform_auth_handshake(stream, &keypair, "")
+        super::perform_auth_handshake(stream, &keypair, "", "Pixel 7a")
             .await
             .expect("auth handshake should succeed");
 

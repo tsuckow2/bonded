@@ -1822,6 +1822,7 @@ fn start_session(
     battery_saver: bool,
     cellular_bind_addresses_json: &str,
     traffic_rules_json: &str,
+    device_model: &str,
 ) -> anyhow::Result<()> {
     #[cfg(target_os = "android")]
     if diagnostics_upload_enabled {
@@ -1888,6 +1889,7 @@ fn start_session(
         server_address: server_address.to_owned(),
         resolved_server_address: resolved_server_address.to_owned(),
         server_public_key: server_public_key.to_owned(),
+        device_model: device_model.to_owned(),
         protocols: parse_protocol_list(protocol_csv),
         requested_paths: path_count.max(1),
         bind_addresses: parse_bind_address_list(bind_addresses_json),
@@ -2210,6 +2212,10 @@ pub extern "system" fn Java_com_bonded_bonded_1app_MainActivity_nativeLastError(
 
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
+// Parameter order must match `BondedVpnService.nativeStartSession`
+// exactly (Kotlin declaration order): JNI resolves by position,
+// not by name, so a reordered parameter fails at runtime with no
+// compile-time error on either side.
 pub extern "system" fn Java_com_bonded_bonded_1app_BondedVpnService_nativeStartSession(
     mut env: jni::JNIEnv,
     obj: jni::objects::JObject,
@@ -2231,6 +2237,7 @@ pub extern "system" fn Java_com_bonded_bonded_1app_BondedVpnService_nativeStartS
     battery_saver: jni::sys::jboolean,
     cellular_bind_addresses_json: jni::objects::JString,
     traffic_rules_json: jni::objects::JString,
+    device_model: jni::objects::JString,
 ) -> jni::sys::jboolean {
     // Store global ref to the service so protect_fd can call back into Java.
     if let Ok(global_ref) = env.new_global_ref(&obj) {
@@ -2280,6 +2287,10 @@ pub extern "system" fn Java_com_bonded_bonded_1app_BondedVpnService_nativeStartS
         Ok(value) => value.into(),
         Err(_) => return 0,
     };
+    let device_model: String = match env.get_string(&device_model) {
+        Ok(value) => value.into(),
+        Err(_) => return 0,
+    };
 
     if start_session(
         &server_address,
@@ -2300,6 +2311,7 @@ pub extern "system" fn Java_com_bonded_bonded_1app_BondedVpnService_nativeStartS
         battery_saver != 0,
         &cellular_bind_addresses_json,
         &traffic_rules_json,
+        &device_model,
     )
     .is_ok()
     {
@@ -3734,6 +3746,7 @@ mod tests {
             "",
             "server-pub",
             &storage_dir,
+            "",
         );
         pair_config.client.invite_token = "android-invite".to_owned();
         runtime
@@ -3767,6 +3780,7 @@ mod tests {
             false,
             "[]",
             "{}",
+            "Pixel 7a",
         )
         .expect("android session should start");
 
@@ -3903,6 +3917,7 @@ mod tests {
             "",
             "server-pub",
             &storage_dir,
+            "",
         );
         pair_config.client.invite_token = "android-invite".to_owned();
         runtime
@@ -4333,6 +4348,7 @@ mod tests {
             false,
             "[]",
             "{}",
+            "",
         )
         .expect("session should start");
         let errored = (0..50).any(|_| {
@@ -4412,6 +4428,7 @@ mod tests {
                 false,
                 "[]",
                 "{}",
+                "",
             )
             .expect("session should start")
         };
@@ -4664,6 +4681,7 @@ mod tests {
             false,
             "[]",
             "{}",
+            "",
         )
         .expect("android session should start");
 
@@ -5020,6 +5038,7 @@ mod tests {
             false,
             "[]",
             "{}",
+            "",
         )
         .expect("android session should start");
 

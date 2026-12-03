@@ -3536,6 +3536,13 @@ pub struct SessionStartConfig {
     pub resolved_server_address: String,
     /// Base64 server identity public key.
     pub server_public_key: String,
+    /// Device model reported in the auth hello (4.119 slice 2):
+    /// the Android device name (`Settings.Global.DEVICE_NAME`,
+    /// `Build.MODEL` fallback) supplied by the platform layer at
+    /// session start. Empty (the default) means the caller has no
+    /// platform name, and [`SessionStartConfig::base_client_config`]
+    /// falls back to the historical `"android-client"` label.
+    pub device_model: String,
     /// Preferred protocols, in order (already split from the
     /// platform's CSV / JSON form; empty = the default list
     /// `h3,wireguard,wss`).
@@ -3586,6 +3593,7 @@ impl Default for SessionStartConfig {
             server_address: String::new(),
             resolved_server_address: String::new(),
             server_public_key: String::new(),
+            device_model: "android-client".to_owned(),
             protocols: Vec::new(),
             requested_paths: 1,
             bind_addresses: Vec::new(),
@@ -3615,19 +3623,28 @@ impl SessionStartConfig {
     /// builds on this ([`SessionStartConfig::into_client_config`]);
     /// the pairing entry points use it directly (they dial
     /// without a session). Moved verbatim from `bonded-ffi`'s
-    /// `android_client_config` (4.117 slice 6) — including the
-    /// `android-client` device name, which the desktop surface
-    /// has always used too. That name is local-only: the client
-    /// never sends it to the server. What the server sees is the
-    /// real model the client reports in its auth hello (4.119).
+    /// `android_client_config` (4.117 slice 6) — except the device
+    /// name, which is now the supplied model (4.119 slice 2):
+    /// the platform's Android device name on the session path,
+    /// the historical `"android-client"` label when the caller
+    /// passes a blank model (pairing entry points have no
+    /// platform name). The name is no longer local-only: the
+    /// client sends it as `device_model` in the auth hello on
+    /// every (re)connect, and the server records it per device
+    /// key (slice 1).
     pub fn base_client_config(
         server_address: &str,
         resolved_server_address: &str,
         server_public_key: &str,
         storage_dir: &Path,
+        device_model: &str,
     ) -> ClientConfig {
         let mut config = ClientConfig::default();
-        config.client.device_name = "android-client".to_owned();
+        config.client.device_name = if device_model.trim().is_empty() {
+            "android-client".to_owned()
+        } else {
+            device_model.to_owned()
+        };
         config.client.server_public_address = server_address.to_owned();
         config.client.server_websocket_address = server_address.to_owned();
         config.client.server_resolved_address = resolved_server_address.to_owned();
@@ -3657,6 +3674,7 @@ impl SessionStartConfig {
             &self.resolved_server_address,
             &self.server_public_key,
             &self.storage_dir,
+            &self.device_model,
         );
         if !self.protocols.is_empty() {
             config.client.allow_insecure_debug_transports = self
@@ -5842,6 +5860,42 @@ mod tests {
         assert!(!config.client.battery_saver);
         assert!(config.socket_protect.is_none());
         assert!(config.socket_network_bind.is_none());
+    }
+
+    #[test]
+    fn session_start_config_carries_device_model_into_client_config() {
+        // A supplied model becomes the client device name, which
+        // the hello reports (4.119 slice 2).
+        let start = SessionStartConfig {
+            device_model: "Pixel 7a".to_owned(),
+            ..Default::default()
+        };
+        assert_eq!(
+            start.into_client_config().client.device_name,
+            "Pixel 7a"
+        );
+        // No model: the historical label stands, as before.
+        assert_eq!(
+            SessionStartConfig::default().device_model,
+            "android-client"
+        );
+        assert_eq!(
+            SessionStartConfig::default()
+                .into_client_config()
+                .client
+                .device_name,
+            "android-client"
+        );
+        // A blank model falls back to the label too (pairing
+        // callers pass nothing).
+        let start = SessionStartConfig {
+            device_model: "   ".to_owned(),
+            ..Default::default()
+        };
+        assert_eq!(
+            start.into_client_config().client.device_name,
+            "android-client"
+        );
     }
 
     #[test]
