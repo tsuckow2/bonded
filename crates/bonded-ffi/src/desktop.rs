@@ -351,6 +351,11 @@ pub extern "C" fn bonded_redeem_invite_token(
         server_public_key,
         invite_token,
         storage_dir,
+        // No platform model on desktop (4.119 slice 2b): the
+        // C-ABI signatures stay unchanged — macOS calls these at
+        // the current arity — so the blank falls back to the
+        // historical "android-client" label.
+        "",
     ) {
         Ok(()) => {
             clear_last_error();
@@ -396,6 +401,9 @@ pub extern "C" fn bonded_mint_invite_token(
         server_public_key,
         storage_dir,
         target_device_key,
+        // No platform model on desktop (4.119 slice 2b): see the
+        // redeem call above — blank, C-ABI unchanged.
+        "",
     ) {
         Ok(token) => {
             clear_last_error();

@@ -2063,6 +2063,10 @@ pub extern "system" fn Java_com_bonded_bonded_1app_MainActivity_nativeApiVersion
 
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
+// Parameter order must match `MainActivity.nativeRedeemInviteToken`
+// exactly (Kotlin declaration order): JNI resolves by position,
+// not by name, so a reordered parameter fails at runtime with no
+// compile-time error on either side.
 pub extern "system" fn Java_com_bonded_bonded_1app_MainActivity_nativeRedeemInviteToken(
     mut env: jni::JNIEnv,
     _obj: jni::objects::JObject,
@@ -2070,6 +2074,7 @@ pub extern "system" fn Java_com_bonded_bonded_1app_MainActivity_nativeRedeemInvi
     server_public_key: jni::objects::JString,
     invite_token: jni::objects::JString,
     storage_dir: jni::objects::JString,
+    device_model: jni::objects::JString,
 ) -> jni::sys::jboolean {
     let server_address: String = match env.get_string(&server_address) {
         Ok(value) => value.into(),
@@ -2087,12 +2092,17 @@ pub extern "system" fn Java_com_bonded_bonded_1app_MainActivity_nativeRedeemInvi
         Ok(value) => value.into(),
         Err(_) => return 0,
     };
+    let device_model: String = match env.get_string(&device_model) {
+        Ok(value) => value.into(),
+        Err(_) => return 0,
+    };
 
     match bonded_client::pairing::redeem_invite_token(
         &server_address,
         &server_public_key,
         &invite_token,
         &storage_dir,
+        &device_model,
     ) {
         Ok(()) => {
             if let Ok(mut last_error) = LAST_NATIVE_ERROR.lock() {
@@ -2116,6 +2126,10 @@ pub extern "system" fn Java_com_bonded_bonded_1app_MainActivity_nativeRedeemInvi
 
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
+// Parameter order must match `MainActivity.nativeMintInvite`
+// exactly (Kotlin declaration order): JNI resolves by position,
+// not by name, so a reordered parameter fails at runtime with no
+// compile-time error on either side.
 pub extern "system" fn Java_com_bonded_bonded_1app_MainActivity_nativeMintInvite(
     mut env: jni::JNIEnv,
     _obj: jni::objects::JObject,
@@ -2123,6 +2137,7 @@ pub extern "system" fn Java_com_bonded_bonded_1app_MainActivity_nativeMintInvite
     server_public_key: jni::objects::JString,
     storage_dir: jni::objects::JString,
     target_device_key: jni::objects::JString,
+    device_model: jni::objects::JString,
 ) -> jni::sys::jstring {
     let server_address: String = match env.get_string(&server_address) {
         Ok(value) => value.into(),
@@ -2140,12 +2155,17 @@ pub extern "system" fn Java_com_bonded_bonded_1app_MainActivity_nativeMintInvite
         Ok(value) => value.into(),
         Err(_) => return std::ptr::null_mut(),
     };
+    let device_model: String = match env.get_string(&device_model) {
+        Ok(value) => value.into(),
+        Err(_) => return std::ptr::null_mut(),
+    };
 
     match bonded_client::pairing::mint_invite_token(
         &server_address,
         &server_public_key,
         &storage_dir,
         &target_device_key,
+        &device_model,
     ) {
         Ok(token) => match env.new_string(token) {
             Ok(jstr) => jstr.into_raw(),

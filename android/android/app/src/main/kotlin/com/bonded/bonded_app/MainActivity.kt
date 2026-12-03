@@ -7,6 +7,7 @@ import android.net.Uri
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import com.google.android.play.core.appupdate.AppUpdateManagerFactory
 import com.google.android.play.core.install.model.AppUpdateType
 import com.google.android.play.core.install.model.UpdateAvailability
@@ -70,11 +71,16 @@ class MainActivity : FlutterActivity() {
     }
 
     private external fun nativeApiVersion(): Int
+
+    // Parameter order in nativeRedeemInviteToken / nativeMintInvite
+    // must match the Rust JNI signatures exactly (position, not
+    // name). deviceModel is last on both sides.
     private external fun nativeRedeemInviteToken(
             serverAddress: String,
             serverIdentityPublicKey: String,
             inviteToken: String,
             storageDir: String,
+            deviceModel: String,
     ): Boolean
 
     private external fun nativeMintInvite(
@@ -82,6 +88,7 @@ class MainActivity : FlutterActivity() {
             serverIdentityPublicKey: String,
             storageDir: String,
             targetDeviceKey: String,
+            deviceModel: String,
     ): String?
 
     private external fun nativeDevicePublicKey(
@@ -182,6 +189,22 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    // Device model reported in the pairing auth hello (4.119
+    // slice 2b): the user-visible device name when the user set
+    // one, else the hardware model. Read fresh at every pairing
+    // call — the name can change (rename in Settings) between
+    // calls. Mirrors BondedVpnService.deviceModel() (same source,
+    // same fallback); keep the two in sync.
+    private fun deviceModel(): String {
+        val named =
+                try {
+                    Settings.Global.getString(contentResolver, Settings.Global.DEVICE_NAME)
+                } catch (_: Exception) {
+                    null
+                }
+        return if (!named.isNullOrBlank()) named else Build.MODEL
+    }
+
     private fun redeemInviteTokenNative(
             serverAddress: String,
                 serverIdentityPublicKey: String,
@@ -200,6 +223,7 @@ class MainActivity : FlutterActivity() {
                             serverIdentityPublicKey,
                             inviteToken,
                             filesDir.absolutePath,
+                            deviceModel(),
                     )
                 } catch (_: UnsatisfiedLinkError) {
                     failureReason = "Native library is unavailable (UnsatisfiedLinkError)"
@@ -244,6 +268,7 @@ class MainActivity : FlutterActivity() {
                             serverIdentityPublicKey,
                             filesDir.absolutePath,
                             targetDeviceKey,
+                            deviceModel(),
                     )
                 } catch (_: UnsatisfiedLinkError) {
                     android.util.Log.e("BondedMain", "nativeMintInvite unavailable")

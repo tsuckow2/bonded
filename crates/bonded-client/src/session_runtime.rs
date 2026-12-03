@@ -3627,8 +3627,10 @@ impl SessionStartConfig {
     /// name, which is now the supplied model (4.119 slice 2):
     /// the platform's Android device name on the session path,
     /// the historical `"android-client"` label when the caller
-    /// passes a blank model (pairing entry points have no
-    /// platform name). The name is no longer local-only: the
+    /// passes a blank model. The pairing entry points take the
+    /// same model from their callers (4.119 slice 2b): the JNI
+    /// layer passes the Android device name, the desktop C-ABI
+    /// passes blank. The name is no longer local-only: the
     /// client sends it as `device_model` in the auth hello on
     /// every (re)connect, and the server records it per device
     /// key (slice 1).
