@@ -267,9 +267,15 @@ internal fun parseSessionPaths(array: JSONArray?): List<SessionPathStat> {
                         peerId =
                                 if (item.isNull("peerId")) null
                                 else item.optString("peerId").takeIf { it.isNotEmpty() },
+                        // 4.117: the native snapshot keys the provider name
+                        // "peerDeviceName" on paths (relayedPeers use
+                        // "deviceName"); reading "deviceName" here always
+                        // parsed null, so every peer leg rendered as
+                        // "Peer <id> · leg N". The model field and the
+                        // Dart-side key stay "deviceName".
                         deviceName =
-                                if (item.isNull("deviceName")) null
-                                else item.optString("deviceName").takeIf { it.isNotEmpty() },
+                                if (item.isNull("peerDeviceName")) null
+                                else item.optString("peerDeviceName").takeIf { it.isNotEmpty() },
                         quicPingFrames =
                                 if (item.isNull("quicPingFrames")) null
                                 else item.optLong("quicPingFrames", 0),

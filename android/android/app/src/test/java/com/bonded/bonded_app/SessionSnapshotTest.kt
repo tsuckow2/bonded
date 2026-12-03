@@ -331,13 +331,17 @@ class SessionSnapshotTest {
     fun parseSessionPaths_readsPeerDeviceName_andNullWhenAbsent() {
         // 4.106: a peer-relay path with a provider name parses it;
         // one without parses as null.
+        // 4.117: the fixture MUST use the real native key
+        // "peerDeviceName" — the previous fixture fed "deviceName",
+        // the key this parse used to read, so the test passed while
+        // production parsed every path name as null.
         val paths =
                 parseSessionPaths(
                         JSONArray(
                                 """[
                                     {"kind": "PeerRelay", "active": true,
                                      "outboundBytes": 100, "inboundBytes": 90, "lastRttMs": 12,
-                                     "peerId": "providerKey12345678", "deviceName": "Pixel 7a"},
+                                     "peerId": "providerKey12345678", "peerDeviceName": "Pixel 7a"},
                                     {"kind": "PeerRelay", "active": false,
                                      "outboundBytes": 0, "inboundBytes": 0, "lastRttMs": 0,
                                      "peerId": "providerKey87654321"}
@@ -347,6 +351,66 @@ class SessionSnapshotTest {
         assertEquals(2, paths.size)
         assertEquals("Pixel 7a", paths[0].deviceName)
         assertNull(paths[1].deviceName)
+    }
+
+    @Test
+    fun parseSessionPaths_peerDeviceName_roundTripsToDartKey() {
+        // 4.117 pinning test: the name Rust emits under
+        // "peerDeviceName" must reach the parsed model AND the
+        // Dart-side map under "deviceName" — the drop this fix
+        // repairs sat between those two points, so asserting only
+        // the model or only the forward cannot catch it.
+        val paths =
+                parseSessionPaths(
+                        JSONArray(
+                                """[
+                                    {"kind": "PeerRelay", "active": true,
+                                     "outboundBytes": 100, "inboundBytes": 90, "lastRttMs": 12,
+                                     "peerId": "providerKey12345678", "peerDeviceName": "Pixel 7a"}
+                                ]"""
+                        )
+                )
+        assertEquals(1, paths.size)
+        assertEquals("Pixel 7a", paths[0].deviceName)
+        assertEquals("Pixel 7a", sessionPathStatToMap(paths[0])["deviceName"])
+    }
+
+    @Test
+    fun parseSessionPaths_ignoresStaleDeviceNameKey() {
+        // 4.117 pinning test: paths never carry "deviceName" on the
+        // wire — a fixture using it must NOT populate the model, or
+        // the masking fixture that hid this bug comes back.
+        val paths =
+                parseSessionPaths(
+                        JSONArray(
+                                """[
+                                    {"kind": "PeerRelay", "active": true,
+                                     "outboundBytes": 100, "inboundBytes": 90, "lastRttMs": 12,
+                                     "peerId": "providerKey12345678", "deviceName": "Pixel 7a"}
+                                ]"""
+                        )
+                )
+        assertEquals(1, paths.size)
+        assertNull(paths[0].deviceName)
+    }
+
+    @Test
+    fun parseRelayedPeers_deviceName_roundTripsToDartKey() {
+        // 4.117: the relayed-peers path was intact (Rust emits
+        // "deviceName", the parse reads it) — pin the round-trip so
+        // a future key drift on either side is caught here, not on
+        // the Relayed-peers card.
+        val peers =
+                parseRelayedPeers(
+                        JSONArray(
+                                """[
+                                    {"peerId": "eNaeK60nAAA", "deviceName": "Pixel 6a", "upBytes": 1900, "downBytes": 1800}
+                                ]"""
+                        )
+                )
+        assertEquals(1, peers.size)
+        assertEquals("Pixel 6a", peers[0].deviceName)
+        assertEquals("Pixel 6a", relayedPeerStatToMap(peers[0])["deviceName"])
     }
 
     @Test
