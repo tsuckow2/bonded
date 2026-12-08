@@ -4044,6 +4044,20 @@ mod tests {
             }
         }
 
+        /// Jump the injected clock forward without recording a
+        /// refresh, simulating idle time with no heartbeat: the
+        /// next `record` prunes buckets ≥ 10 s older than the new
+        /// stamp, so the window forgets the old deltas, while the
+        /// cumulative counters — which never forget — keep them.
+        /// This is how the 4.122 slice-4 tests drive a window
+        /// clean after heavy early loss without waiting 10 s of
+        /// real time. The cumulative counters carry over the jump
+        /// unchanged, so the next refresh still deltas against
+        /// the pre-jump baseline.
+        fn jump_to(&mut self, secs: u64) {
+            self.next_secs = secs;
+        }
+
         /// One heartbeat refresh adding `retrans_delta`
         /// retransmits over `segs_delta` segments to the
         /// transport's cumulative counters, at the next injected
@@ -4544,6 +4558,545 @@ mod tests {
         router.deliver(router_test_frame(downlink));
         assert!(rx1.try_recv().is_ok(), "stays off: reply on 1");
         assert!(rx2.try_recv().is_err(), "stays off: no fan-out to 2");
+    }
+
+    /// Latching regression test (4.122 slice 4 — the merge gate
+    /// for the stacked branch): the 4.121 bench shape was 148 ON
+    /// lines, 0 OFF lines, because the policy keyed off a
+    /// cumulative rate that heavy early loss could never dilute
+    /// below OFF. One flow, two halves:
+    ///
+    /// (a) Heavy early loss (30% cumulative) whose recent window
+    /// is clean must NOT fan out — under the old cumulative
+    /// policy this flow would have latched ON here.
+    /// (b) The same flow, latched ON by fresh loss, must turn OFF
+    /// once its window is clean for 30 s — even though the
+    /// cumulative rate is still 9.5%, above the 5% ON band.
+    ///
+    /// Pure dilution cannot separate the two rates across the 5%
+    /// line (both sum the same deltas, just over different
+    /// spans), so the clean window here is reached by aging: the
+    /// driver jumps the injected clock past the 10 s window and
+    /// the next refresh prunes the lossy bucket, exactly as real
+    /// clean heartbeats over 10 s would.
+    #[tokio::test]
+    async fn server_redundancy_turns_off_after_clean_window_despite_high_cumulative_loss() {
+        let (router, _tx) = SessionOutboundRouter::new();
+        let (tx1, mut rx1) = mpsc::unbounded_channel::<SessionFrame>();
+        let (tx2, mut rx2) = mpsc::unbounded_channel::<SessionFrame>();
+        router.add_transport(1, tx1);
+        router.add_transport(2, tx2);
+        router.note_frame_flags(bonded_core::session::FLAG_MULTIPATH_RECV);
+        let client = Ipv4Addr::new(10, 8, 0, 2);
+        let server = Ipv4Addr::new(93, 184, 216, 34);
+        let uplink = router_test_packet(client, server, 51000, 443);
+        let downlink = router_test_packet(server, client, 443, 51000);
+        let key = bonded_core::flow::flow_key(&uplink).expect("flow key");
+
+        router.note_frame(1, &router_test_frame(uplink.clone()));
+        let t0 = router_now_secs();
+        let mut leg1 = RouterLossDriver::new(t0);
+        // Healthy alternative, so a wrong ON would be visible.
+        router_set_windowed_loss(&router, 2, t0, 0, 1000);
+
+        // (a) Heavy early loss: 300 retrans / 1000 first = 30%.
+        leg1.refresh(&router, 1, 0, 0);
+        leg1.refresh(&router, 1, 300, 1300);
+        // The window ages out: a clean refresh 11 s later prunes
+        // the lossy bucket. Windowed 0.0, cumulative still 15%.
+        leg1.jump_to(t0 + 12);
+        leg1.refresh(&router, 1, 0, 1000);
+        assert_eq!(
+            router.loss_store().windowed_rate(1),
+            Some(0.0),
+            "windowed rate must read clean after the lossy bucket ages out"
+        );
+        let cumulative = router
+            .loss_store()
+            .snapshot(1)
+            .expect("entry recorded")
+            .retransmit_rate
+            .expect("cumulative rate stored");
+        assert!(
+            (cumulative - 0.15).abs() < 1e-9,
+            "cumulative {cumulative} must stay at 15% after the clean refresh"
+        );
+        router.deliver(router_test_frame(downlink.clone()));
+        assert!(rx1.try_recv().is_ok(), "clean window: reply must return on 1");
+        assert!(
+            rx2.try_recv().is_err(),
+            "clean window: heavy early loss must not fan out"
+        );
+        {
+            let inner = router.inner.read().expect("router lock poisoned");
+            let entry = inner
+                .flow_last_transport
+                .get(&key)
+                .expect("flow record present");
+            assert!(
+                !entry.server_redundant,
+                "flow must not latch ON from early loss alone"
+            );
+        }
+
+        // (b) Fresh loss latches the flow ON: the clean bucket
+        // ages out first, so the window reads the new 8% alone.
+        leg1.jump_to(t0 + 24);
+        leg1.refresh(&router, 1, 80, 1080);
+        let windowed = router
+            .loss_store()
+            .windowed_rate(1)
+            .expect("windowed rate gated in");
+        assert!(
+            (windowed - 0.08).abs() < 1e-9,
+            "windowed {windowed} must read the fresh 8% alone"
+        );
+        router.deliver(router_test_frame(downlink.clone()));
+        assert!(rx1.try_recv().is_ok(), "ON: return leg must get its copy");
+        assert!(rx2.try_recv().is_ok(), "ON: alternative must get the duplicate");
+
+        // The window goes clean again — and stays clean — while
+        // the cumulative rate is still 9.5% (380 retrans over
+        // 4000 first transmissions).
+        leg1.jump_to(t0 + 35);
+        leg1.refresh(&router, 1, 0, 1000);
+        assert_eq!(
+            router.loss_store().windowed_rate(1),
+            Some(0.0),
+            "windowed rate must read clean after the lossy bucket ages out"
+        );
+        let cumulative = router
+            .loss_store()
+            .snapshot(1)
+            .expect("entry recorded")
+            .retransmit_rate
+            .expect("cumulative rate stored");
+        assert!(
+            (cumulative - 0.095).abs() < 1e-9,
+            "cumulative {cumulative} must stay at 9.5% after the clean refresh"
+        );
+        // The OFF clock has only just started: still duplicating.
+        router.deliver(router_test_frame(downlink.clone()));
+        assert!(rx1.try_recv().is_ok(), "recovering: still duplicating");
+        assert!(rx2.try_recv().is_ok(), "recovering: still duplicating");
+
+        // Age the OFF clock past 30 s: the flow turns OFF while
+        // the cumulative rate is still above the ON band — the
+        // exact 4.121-bench failure mode, now fixed.
+        {
+            let mut inner = router.inner.write().expect("router lock poisoned");
+            let entry = inner
+                .flow_last_transport
+                .get_mut(&key)
+                .expect("flow record present");
+            entry.below_off_since = Some(Instant::now() - Duration::from_secs(31));
+        }
+        router.deliver(router_test_frame(downlink.clone()));
+        assert!(rx1.try_recv().is_ok(), "OFF: reply must return on 1");
+        assert!(rx2.try_recv().is_err(), "OFF: reply must stop fanning out to 2");
+        {
+            let inner = router.inner.read().expect("router lock poisoned");
+            let entry = inner
+                .flow_last_transport
+                .get(&key)
+                .expect("flow record present");
+            assert!(!entry.server_redundant, "server half must be cleared");
+        }
+        // And it stays off while the window stays clean.
+        router.deliver(router_test_frame(downlink));
+        assert!(rx1.try_recv().is_ok(), "stays off: reply on 1");
+        assert!(rx2.try_recv().is_err(), "stays off: no fan-out to 2");
+    }
+
+    /// No ON when the windowed rate is below 5% but the
+    /// cumulative rate is above it (4.122 slice 4): early loss
+    /// of 20% followed by a clean window. The store-level
+    /// divergence is pinned in `transport_loss`
+    /// (`windowed_diverges_from_cumulative_after_clean_recent_window`);
+    /// this pins that the router policy follows the windowed
+    /// rate, not the cumulative one.
+    #[tokio::test]
+    async fn deliver_server_redundancy_no_fan_out_when_windowed_below_on_despite_high_cumulative() {
+        let (router, _tx) = SessionOutboundRouter::new();
+        let (tx1, mut rx1) = mpsc::unbounded_channel::<SessionFrame>();
+        let (tx2, mut rx2) = mpsc::unbounded_channel::<SessionFrame>();
+        router.add_transport(1, tx1);
+        router.add_transport(2, tx2);
+        router.note_frame_flags(bonded_core::session::FLAG_MULTIPATH_RECV);
+        let client = Ipv4Addr::new(10, 8, 0, 2);
+        let server = Ipv4Addr::new(93, 184, 216, 34);
+        let uplink = router_test_packet(client, server, 51000, 443);
+        let downlink = router_test_packet(server, client, 443, 51000);
+        let key = bonded_core::flow::flow_key(&uplink).expect("flow key");
+
+        router.note_frame(1, &router_test_frame(uplink));
+        let t0 = router_now_secs();
+        let mut leg1 = RouterLossDriver::new(t0);
+        // Healthy alternative, so a wrong ON would be visible.
+        router_set_windowed_loss(&router, 2, t0, 0, 1000);
+        // Early loss: 200 retrans / 1000 first = 20%.
+        leg1.refresh(&router, 1, 0, 0);
+        leg1.refresh(&router, 1, 200, 1200);
+        // The window ages out: a clean refresh 11 s later prunes
+        // the lossy bucket. Windowed 0.0, cumulative still 10%.
+        leg1.jump_to(t0 + 12);
+        leg1.refresh(&router, 1, 0, 1000);
+        assert_eq!(
+            router.loss_store().windowed_rate(1),
+            Some(0.0),
+            "windowed rate must read clean after the lossy bucket ages out"
+        );
+        let cumulative = router
+            .loss_store()
+            .snapshot(1)
+            .expect("entry recorded")
+            .retransmit_rate
+            .expect("cumulative rate stored");
+        assert!(
+            cumulative >= 0.05,
+            "cumulative {cumulative} must stay above the 5% ON band"
+        );
+        router.deliver(router_test_frame(downlink));
+        assert!(rx1.try_recv().is_ok(), "clean window: reply must return on 1");
+        assert!(
+            rx2.try_recv().is_err(),
+            "clean window: cumulative loss above 5% must not fan out"
+        );
+        {
+            let inner = router.inner.read().expect("router lock poisoned");
+            let entry = inner
+                .flow_last_transport
+                .get(&key)
+                .expect("flow record present");
+            assert!(!entry.server_redundant, "flow must not be marked");
+        }
+    }
+
+    /// A `None` windowed rate PAUSES the OFF clock instead of
+    /// resetting it (4.122 slice 3, tested directly here — the
+    /// hysteresis test only exercises the pause implicitly, via
+    /// a window that stays measured). The `None` here is the
+    /// under-gate window: after the lossy buckets age out, one
+    /// small clean refresh leaves fewer than 100 first
+    /// transmissions in the window, so there is no measured rate
+    /// — the same shape as an idle leg whose 60 s refresh
+    /// cadence exceeds the 10 s window.
+    #[tokio::test]
+    async fn deliver_server_redundancy_none_pauses_off_clock() {
+        let (router, _tx) = SessionOutboundRouter::new();
+        let (tx1, mut rx1) = mpsc::unbounded_channel::<SessionFrame>();
+        let (tx2, mut rx2) = mpsc::unbounded_channel::<SessionFrame>();
+        router.add_transport(1, tx1);
+        router.add_transport(2, tx2);
+        router.note_frame_flags(bonded_core::session::FLAG_MULTIPATH_RECV);
+        let client = Ipv4Addr::new(10, 8, 0, 2);
+        let server = Ipv4Addr::new(93, 184, 216, 34);
+        let uplink = router_test_packet(client, server, 51000, 443);
+        let downlink = router_test_packet(server, client, 443, 51000);
+        let key = bonded_core::flow::flow_key(&uplink).expect("flow key");
+
+        router.note_frame(1, &router_test_frame(uplink.clone()));
+        let t0 = router_now_secs();
+        let mut leg1 = RouterLossDriver::new(t0);
+        let mut leg2 = RouterLossDriver::new(t0);
+        leg1.refresh(&router, 1, 0, 0);
+        leg2.refresh(&router, 2, 0, 0);
+        // Mark ON at 8% windowed (80 retrans / 1000 first).
+        leg1.refresh(&router, 1, 80, 1080);
+        leg2.refresh(&router, 2, 0, 1000);
+        router.deliver(router_test_frame(downlink.clone()));
+        assert!(rx1.try_recv().is_ok(), "ON: return leg must get its copy");
+        assert!(rx2.try_recv().is_ok(), "ON: alternative must get the duplicate");
+
+        // Recover to 0.8% windowed: the OFF clock starts.
+        leg1.refresh(&router, 1, 0, 9000);
+        router.deliver(router_test_frame(downlink.clone()));
+        assert!(rx1.try_recv().is_ok(), "recovering: still duplicating");
+        assert!(rx2.try_recv().is_ok(), "recovering: still duplicating");
+        let below_off_at_recovery = {
+            let inner = router.inner.read().expect("router lock poisoned");
+            let entry = inner
+                .flow_last_transport
+                .get(&key)
+                .expect("flow record present");
+            entry.below_off_since
+        };
+        assert!(
+            below_off_at_recovery.is_some(),
+            "recovering: the OFF clock must have started"
+        );
+
+        // The window goes unmeasured: the old buckets age out and
+        // one small clean refresh leaves 50 first transmissions,
+        // under the 100 gate — so the rate is `None`.
+        leg1.jump_to(t0 + 12);
+        leg1.refresh(&router, 1, 0, 50);
+        assert_eq!(
+            router.loss_store().windowed_rate(1),
+            None,
+            "under-gate window must read no rate"
+        );
+        router.deliver(router_test_frame(downlink.clone()));
+        assert!(rx1.try_recv().is_ok(), "paused: return leg must get its copy");
+        assert!(rx2.try_recv().is_ok(), "paused: alternative must get the duplicate");
+        {
+            let inner = router.inner.read().expect("router lock poisoned");
+            let entry = inner
+                .flow_last_transport
+                .get(&key)
+                .expect("flow record present");
+            assert!(entry.server_redundant, "paused: the server half must be kept");
+            assert_eq!(
+                entry.below_off_since, below_off_at_recovery,
+                "None must freeze the OFF clock, not reset it"
+            );
+        }
+
+        // Measured-clean traffic resumes: the clock resumes from
+        // where it stopped — it is not restarted by the gap.
+        leg1.refresh(&router, 1, 0, 1000);
+        assert_eq!(
+            router.loss_store().windowed_rate(1),
+            Some(0.0),
+            "resumed window must read clean"
+        );
+        router.deliver(router_test_frame(downlink.clone()));
+        assert!(rx1.try_recv().is_ok(), "resumed: still duplicating");
+        assert!(rx2.try_recv().is_ok(), "resumed: still duplicating");
+        {
+            let inner = router.inner.read().expect("router lock poisoned");
+            let entry = inner
+                .flow_last_transport
+                .get(&key)
+                .expect("flow record present");
+            assert_eq!(
+                entry.below_off_since, below_off_at_recovery,
+                "resumed: the OFF clock must continue from its frozen value"
+            );
+        }
+
+        // Age the frozen-then-resumed clock past 30 s: OFF fires
+        // — the `None` gap neither reset the clock nor blocked
+        // the exit once 30 s of measured-clean time accumulated.
+        {
+            let mut inner = router.inner.write().expect("router lock poisoned");
+            let entry = inner
+                .flow_last_transport
+                .get_mut(&key)
+                .expect("flow record present");
+            entry.below_off_since = Some(Instant::now() - Duration::from_secs(31));
+        }
+        router.deliver(router_test_frame(downlink.clone()));
+        assert!(rx1.try_recv().is_ok(), "OFF: reply must return on 1");
+        assert!(rx2.try_recv().is_err(), "OFF: reply must stop fanning out to 2");
+        {
+            let inner = router.inner.read().expect("router lock poisoned");
+            let entry = inner
+                .flow_last_transport
+                .get(&key)
+                .expect("flow record present");
+            assert!(!entry.server_redundant, "server half must be cleared");
+        }
+        router.deliver(router_test_frame(downlink));
+        assert!(rx1.try_recv().is_ok(), "stays off: reply on 1");
+        assert!(rx2.try_recv().is_err(), "stays off: no fan-out to 2");
+    }
+
+    /// ON fires at exactly 5% windowed (50 retrans / 1000
+    /// first): the threshold is inclusive (`rate >= 5%`).
+    #[tokio::test]
+    async fn deliver_server_redundancy_fans_out_at_exactly_five_percent_windowed() {
+        let (router, _tx) = SessionOutboundRouter::new();
+        let (tx1, mut rx1) = mpsc::unbounded_channel::<SessionFrame>();
+        let (tx2, mut rx2) = mpsc::unbounded_channel::<SessionFrame>();
+        router.add_transport(1, tx1);
+        router.add_transport(2, tx2);
+        router.note_frame_flags(bonded_core::session::FLAG_MULTIPATH_RECV);
+        let client = Ipv4Addr::new(10, 8, 0, 2);
+        let server = Ipv4Addr::new(93, 184, 216, 34);
+        let uplink = router_test_packet(client, server, 51000, 443);
+        let downlink = router_test_packet(server, client, 443, 51000);
+        let key = bonded_core::flow::flow_key(&uplink).expect("flow key");
+
+        router.note_frame(1, &router_test_frame(uplink));
+        let t0 = router_now_secs();
+        router_set_windowed_loss(&router, 1, t0, 50, 1050);
+        router_set_windowed_loss(&router, 2, t0, 0, 1000);
+        router.deliver(router_test_frame(downlink));
+        assert!(rx1.try_recv().is_ok(), "5%: return leg must get its copy");
+        assert!(rx2.try_recv().is_ok(), "5%: alternative must get the duplicate");
+        {
+            let inner = router.inner.read().expect("router lock poisoned");
+            let entry = inner
+                .flow_last_transport
+                .get(&key)
+                .expect("flow record present");
+            assert!(entry.server_redundant, "5%: flow must be marked");
+        }
+    }
+
+    /// No ON just below the threshold: 4.9% windowed (49 retrans
+    /// / 1000 first) stays single-transport.
+    #[tokio::test]
+    async fn deliver_server_redundancy_no_fan_out_at_just_below_five_percent_windowed() {
+        let (router, _tx) = SessionOutboundRouter::new();
+        let (tx1, mut rx1) = mpsc::unbounded_channel::<SessionFrame>();
+        let (tx2, mut rx2) = mpsc::unbounded_channel::<SessionFrame>();
+        router.add_transport(1, tx1);
+        router.add_transport(2, tx2);
+        router.note_frame_flags(bonded_core::session::FLAG_MULTIPATH_RECV);
+        let client = Ipv4Addr::new(10, 8, 0, 2);
+        let server = Ipv4Addr::new(93, 184, 216, 34);
+        let uplink = router_test_packet(client, server, 51000, 443);
+        let downlink = router_test_packet(server, client, 443, 51000);
+        let key = bonded_core::flow::flow_key(&uplink).expect("flow key");
+
+        router.note_frame(1, &router_test_frame(uplink));
+        let t0 = router_now_secs();
+        router_set_windowed_loss(&router, 1, t0, 49, 1049);
+        router_set_windowed_loss(&router, 2, t0, 0, 1000);
+        router.deliver(router_test_frame(downlink));
+        assert!(rx1.try_recv().is_ok(), "4.9%: reply must return on 1");
+        assert!(rx2.try_recv().is_err(), "4.9%: reply must not fan out to 2");
+        {
+            let inner = router.inner.read().expect("router lock poisoned");
+            let entry = inner
+                .flow_last_transport
+                .get(&key)
+                .expect("flow record present");
+            assert!(!entry.server_redundant, "4.9%: flow must not be marked");
+        }
+    }
+
+    /// An unmeasured return leg neither enters nor starts the OFF
+    /// clock: no loss counters were ever recorded for it, so its
+    /// windowed rate is `None` — and `None` outside the flag
+    /// means "no evidence", not "healthy" or "lossy". The healthy
+    /// alternative is present, so a wrong ON would be visible.
+    #[tokio::test]
+    async fn deliver_server_redundancy_unmeasured_return_leg_stays_single() {
+        let (router, _tx) = SessionOutboundRouter::new();
+        let (tx1, mut rx1) = mpsc::unbounded_channel::<SessionFrame>();
+        let (tx2, mut rx2) = mpsc::unbounded_channel::<SessionFrame>();
+        router.add_transport(1, tx1);
+        router.add_transport(2, tx2);
+        router.note_frame_flags(bonded_core::session::FLAG_MULTIPATH_RECV);
+        let client = Ipv4Addr::new(10, 8, 0, 2);
+        let server = Ipv4Addr::new(93, 184, 216, 34);
+        let uplink = router_test_packet(client, server, 51000, 443);
+        let downlink = router_test_packet(server, client, 443, 51000);
+        let key = bonded_core::flow::flow_key(&uplink).expect("flow key");
+
+        router.note_frame(1, &router_test_frame(uplink));
+        let t0 = router_now_secs();
+        // Leg 1 is never recorded at all; leg 2 is clean.
+        router_set_windowed_loss(&router, 2, t0, 0, 1000);
+        assert_eq!(
+            router.loss_store().windowed_rate(1),
+            None,
+            "unmeasured leg must read no rate"
+        );
+        router.deliver(router_test_frame(downlink));
+        assert!(rx1.try_recv().is_ok(), "unmeasured: reply must return on 1");
+        assert!(rx2.try_recv().is_err(), "unmeasured: reply must not fan out to 2");
+        {
+            let inner = router.inner.read().expect("router lock poisoned");
+            let entry = inner
+                .flow_last_transport
+                .get(&key)
+                .expect("flow record present");
+            assert!(!entry.server_redundant, "unmeasured: flow must not be marked");
+            assert!(
+                entry.below_off_since.is_none(),
+                "unmeasured: no OFF clock must start"
+            );
+        }
+    }
+
+    /// Candidate selection follows the windowed rate, not the
+    /// cumulative one (4.122 slice 4): leg 2 looks healthy
+    /// cumulatively (0.27%) but its recent window is 3% — over
+    /// the 2% candidate cap — while leg 3 looks sick
+    /// cumulatively (15%) but its recent window is clean. The
+    /// fan-out must go to leg 3; under the old cumulative policy
+    /// it would have gone to leg 2.
+    #[tokio::test]
+    async fn deliver_server_redundancy_picks_alternative_by_windowed_rate_not_cumulative() {
+        let (router, _tx) = SessionOutboundRouter::new();
+        let (tx1, mut rx1) = mpsc::unbounded_channel::<SessionFrame>();
+        let (tx2, mut rx2) = mpsc::unbounded_channel::<SessionFrame>();
+        let (tx3, mut rx3) = mpsc::unbounded_channel::<SessionFrame>();
+        router.add_transport(1, tx1);
+        router.add_transport(2, tx2);
+        router.add_transport(3, tx3);
+        router.note_frame_flags(bonded_core::session::FLAG_MULTIPATH_RECV);
+        let client = Ipv4Addr::new(10, 8, 0, 2);
+        let server = Ipv4Addr::new(93, 184, 216, 34);
+        let uplink = router_test_packet(client, server, 51000, 443);
+        let downlink = router_test_packet(server, client, 443, 51000);
+
+        router.note_frame(1, &router_test_frame(uplink));
+        let t0 = router_now_secs();
+        // Return leg lossy at 8% windowed.
+        router_set_windowed_loss(&router, 1, t0, 80, 1080);
+        // Leg 2: a long clean history, then a recent 3% burst —
+        // cumulative 0.27%, windowed 3% (over the cap).
+        let mut leg2 = RouterLossDriver::new(t0);
+        leg2.refresh(&router, 2, 0, 0);
+        leg2.refresh(&router, 2, 0, 10_000);
+        leg2.jump_to(t0 + 12);
+        leg2.refresh(&router, 2, 30, 1030);
+        let leg2_windowed = router
+            .loss_store()
+            .windowed_rate(2)
+            .expect("leg 2 windowed rate gated in");
+        assert!(
+            (leg2_windowed - 0.03).abs() < 1e-9,
+            "leg 2 windowed {leg2_windowed} must read the recent 3%"
+        );
+        let leg2_cumulative = router
+            .loss_store()
+            .snapshot(2)
+            .expect("entry recorded")
+            .retransmit_rate
+            .expect("cumulative rate stored");
+        assert!(
+            leg2_cumulative < 0.01,
+            "leg 2 cumulative {leg2_cumulative} must stay under 1%"
+        );
+        // Leg 3: heavy early loss, then a clean window —
+        // cumulative 15%, windowed 0.0 (the candidate).
+        let mut leg3 = RouterLossDriver::new(t0);
+        leg3.refresh(&router, 3, 0, 0);
+        leg3.refresh(&router, 3, 300, 1300);
+        leg3.jump_to(t0 + 12);
+        leg3.refresh(&router, 3, 0, 1000);
+        assert_eq!(
+            router.loss_store().windowed_rate(3),
+            Some(0.0),
+            "leg 3 windowed rate must read clean"
+        );
+        let leg3_cumulative = router
+            .loss_store()
+            .snapshot(3)
+            .expect("entry recorded")
+            .retransmit_rate
+            .expect("cumulative rate stored");
+        assert!(
+            (leg3_cumulative - 0.15).abs() < 1e-9,
+            "leg 3 cumulative {leg3_cumulative} must stay at 15%"
+        );
+
+        router.deliver(router_test_frame(downlink));
+        assert!(rx1.try_recv().is_ok(), "return leg must get its copy");
+        assert!(
+            rx2.try_recv().is_err(),
+            "leg 2 must not get a copy: its windowed 3% is over the cap"
+        );
+        assert!(
+            rx3.try_recv().is_ok(),
+            "leg 3 must get the duplicate: its windowed rate is clean"
+        );
     }
 
     /// Server redundancy on a single-transport session is exactly
