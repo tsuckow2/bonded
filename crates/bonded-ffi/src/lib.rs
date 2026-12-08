@@ -154,6 +154,8 @@ impl SessionGrades {
                 quic_ping_frames: stat.quic_ping_frames,
                 quic_lost_packets: stat.quic_lost_packets,
                 quic_sent_packets: stat.quic_sent_packets,
+                tcp_retrans_segments: stat.tcp_retrans_segments,
+                tcp_data_segments: stat.tcp_data_segments,
                 inbound_bytes: stat.inbound_bytes,
                 outbound_bytes: stat.outbound_bytes,
             });
@@ -326,14 +328,22 @@ impl SendShareWindow {
 
 /// Build the per-transport signals for one packet's pin decision
 /// (4.52): RTT from the last heartbeat pong (0 = none measured yet),
-/// QUIC loss rate from the cumulative counters (none while sent is
-/// zero, or for transports that cannot observe loss), and the
-/// session's live grade by vec index (fed from the snapshot stream
-/// into the session's [`SessionGrades`]; see [`path_signals`] call
-/// sites). The snapshot's `path_stats` are in transport vec-index
-/// order (see `publish_path_stats`), so index `i` is transport `i`;
-/// a snapshot shorter than the transport set pads with the
-/// all-unknown signal.
+/// the transport loss rate from the cumulative counters — QUIC
+/// lost/sent, or TCP retransmissions over first transmissions
+/// (`tcp_data_segments - tcp_retrans_segments`, because
+/// `tcpi_data_segs_out` includes retransmissions); none while the
+/// denominator is zero, or for transports that cannot observe loss —
+/// and the session's live grade by vec index (fed from the snapshot
+/// stream into the session's [`SessionGrades`]; see [`path_signals`]
+/// call sites). A path is one transport kind, so at most one counter
+/// pair is `Some`; if both are `Some`, QUIC wins (the same
+/// preference as the core grade tracker — its lost/sent counters
+/// are the direct measurement, and mixing the two would
+/// double-count). Cumulative (lost/sent since connection start) —
+/// keep it that way for step 1. The snapshot's `path_stats` are in
+/// transport vec-index order (see `publish_path_stats`), so index
+/// `i` is transport `i`; a snapshot shorter than the transport set
+/// pads with the all-unknown signal.
 fn path_signals(
     snapshot: &Arc<Mutex<AndroidSessionSnapshot>>,
     grades: &[Option<u8>],
@@ -354,11 +364,23 @@ fn path_signals(
                         None
                     }
                 }),
-                loss_rate: stat.and_then(|stat| match (stat.quic_lost_packets, stat.quic_sent_packets) {
-                    (Some(lost), Some(sent)) if sent > 0 => {
-                        Some(lost as f64 / sent as f64)
+                loss_rate: stat.and_then(|stat| {
+                    match (stat.quic_lost_packets, stat.quic_sent_packets) {
+                        (Some(lost), Some(sent)) if sent > 0 => {
+                            Some(lost as f64 / sent as f64)
+                        }
+                        _ => match (stat.tcp_retrans_segments, stat.tcp_data_segments) {
+                            (Some(retrans), Some(data)) => {
+                                let first = data.checked_sub(retrans)?;
+                                if first > 0 {
+                                    Some(retrans as f64 / first as f64)
+                                } else {
+                                    None
+                                }
+                            }
+                            _ => None,
+                        },
                     }
-                    _ => None,
                 }),
                 grade: grades.get(index).copied().flatten(),
             }
@@ -862,6 +884,10 @@ impl SessionLoopSink for AndroidSessionSink {
                     stat.quic_lost_packets = wire.and_then(|stats| stats.quic_lost_packets);
                     stat.quic_lost_bytes = wire.and_then(|stats| stats.quic_lost_bytes);
                     stat.quic_sent_packets = wire.and_then(|stats| stats.quic_sent_packets);
+                    stat.tcp_retrans_segments =
+                        wire.and_then(|stats| stats.tcp_retrans_segments);
+                    stat.tcp_data_segments =
+                        wire.and_then(|stats| stats.tcp_data_segments);
                 }
             }
         });
@@ -1252,6 +1278,20 @@ struct AndroidPathStat {
     quic_lost_packets: Option<u64>,
     quic_lost_bytes: Option<u64>,
     quic_sent_packets: Option<u64>,
+    /// TCP retransmitted data segments / data segments sent on
+    /// this path's connection (TCP_INFO `tcpi_total_retrans` /
+    /// `tcpi_data_segs_out`), cumulative. `None` where the
+    /// transport has no TCP socket to read (QUIC, WireGuard) or
+    /// the kernel does not expose the counters. Feeds the core
+    /// grade tracker and the packet-path loss signal (4.121
+    /// slice 2): the loss denominator is first transmissions,
+    /// `tcp_data_segments - tcp_retrans_segments`, because
+    /// `tcpi_data_segs_out` includes retransmissions. Read live
+    /// from the transport like the wire bytes; a re-dialed path
+    /// restarts from zero. NOT in the Dart snapshot JSON yet —
+    /// the UI slice for retransmit display adds it then.
+    tcp_retrans_segments: Option<u64>,
+    tcp_data_segments: Option<u64>,
     /// Most recent heartbeat RTT in ms (0 = none measured yet). All
     /// paths are pinged on the same tick, so a pong's arrival transport
     /// identifies the path its RTT belongs to.
@@ -1911,6 +1951,13 @@ fn publish_path_stats(
                     quic_lost_packets: wire.and_then(|stats| stats.quic_lost_packets),
                     quic_lost_bytes: wire.and_then(|stats| stats.quic_lost_bytes),
                     quic_sent_packets: wire.and_then(|stats| stats.quic_sent_packets),
+                    // TCP retransmits per path (None when the
+                    // transport has no TCP socket — QUIC,
+                    // WireGuard — or the kernel hides the
+                    // counters). Feeds the grade tracker and the
+                    // packet-path loss signal (4.121 slice 2).
+                    tcp_retrans_segments: wire.and_then(|stats| stats.tcp_retrans_segments),
+                    tcp_data_segments: wire.and_then(|stats| stats.tcp_data_segments),
                     last_rtt_ms: prior.map(|stat| stat.last_rtt_ms).unwrap_or(0),
                     server_seen_address: name_prior
                         .and_then(|stat| stat.server_seen_address.clone()),
@@ -2919,6 +2966,8 @@ mod tests {
                     quic_lost_packets: Some(3),
                     quic_lost_bytes: Some(3600),
                     quic_sent_packets: Some(100),
+                    tcp_retrans_segments: None,
+                    tcp_data_segments: None,
                     last_rtt_ms: 12,
                     server_seen_address: None,
                     network_asn_org: None,
@@ -2941,6 +2990,8 @@ mod tests {
                     quic_lost_packets: None,
                     quic_lost_bytes: None,
                     quic_sent_packets: None,
+                    tcp_retrans_segments: None,
+                    tcp_data_segments: None,
                     last_rtt_ms: 0,
                     server_seen_address: None,
                     network_asn_org: None,
@@ -3042,6 +3093,8 @@ mod tests {
                     quic_lost_packets: None,
                     quic_lost_bytes: None,
                     quic_sent_packets: None,
+                    tcp_retrans_segments: None,
+                    tcp_data_segments: None,
                     last_rtt_ms: 12,
                     server_seen_address: Some("75.164.76.151:54321".to_owned()),
                     network_asn_org: Some("GOOGLE - Google LLC".to_owned()),
@@ -3064,6 +3117,8 @@ mod tests {
                     quic_lost_packets: None,
                     quic_lost_bytes: None,
                     quic_sent_packets: None,
+                    tcp_retrans_segments: None,
+                    tcp_data_segments: None,
                     last_rtt_ms: 0,
                     server_seen_address: None,
                     network_asn_org: None,
@@ -3210,6 +3265,8 @@ mod tests {
                 quic_lost_packets: None,
                 quic_lost_bytes: None,
                 quic_sent_packets: None,
+                tcp_retrans_segments: None,
+                tcp_data_segments: None,
                 last_rtt_ms: 12,
                 server_seen_address: None,
                 network_asn_org: None,
@@ -3424,6 +3481,8 @@ mod tests {
             quic_lost_packets: None,
             quic_lost_bytes: None,
             quic_sent_packets: None,
+            tcp_retrans_segments: None,
+            tcp_data_segments: None,
             last_rtt_ms: rtt_ms,
             server_seen_address: None,
             network_asn_org: None,
@@ -3539,13 +3598,21 @@ mod tests {
 
         // The packet path ranks on the session's grades: build the
         // signals from the same snapshot the store was fed, with
-        // QUIC counters on the direct path for the loss signal.
+        // QUIC counters on the direct path for the loss signal and
+        // TCP retransmit counters on the peer leg (4.121 slice 2:
+        // 3 retrans / 103 data segments -> 3 first transmissions
+        // lost per 100 sent).
         let mut signal_stats = stats.clone();
         signal_stats[0].quic_lost_packets = Some(3);
         signal_stats[0].quic_sent_packets = Some(100);
-        let snapshot = Arc::new(std::sync::Mutex::new(grade_test_snapshot(
-            signal_stats,
-        )));
+        // Both counter pairs on the direct path: QUIC wins — the
+        // TCP counters would read 50 retrans / 50 first-sent
+        // (100% loss), but the signal stays 3/100.
+        signal_stats[0].tcp_retrans_segments = Some(50);
+        signal_stats[0].tcp_data_segments = Some(100);
+        signal_stats[1].tcp_retrans_segments = Some(3);
+        signal_stats[1].tcp_data_segments = Some(103);
+        let snapshot = Arc::new(std::sync::Mutex::new(grade_test_snapshot(signal_stats)));
         let totals = store.totals_in_order(
             &snapshot
                 .lock()
@@ -3562,11 +3629,12 @@ mod tests {
         assert_eq!(signals[0].grade, Some(100));
         assert_eq!(signals[0].rtt_ms, Some(40));
         assert_eq!(signals[0].loss_rate, Some(0.03));
-        // Path 1: grade 99 (the prior), RTT 300 ms, no loss
-        // counters — unknown, never a fabricated 0.
+        // Path 1: grade 99 (the prior), RTT 300 ms, loss 3/100
+        // from the TCP retransmit counters — unknown QUIC
+        // counters, never a fabricated 0.
         assert_eq!(signals[1].grade, Some(99));
         assert_eq!(signals[1].rtt_ms, Some(300));
-        assert_eq!(signals[1].loss_rate, None);
+        assert_eq!(signals[1].loss_rate, Some(0.03));
         // A snapshot shorter than the transport set pads with the
         // all-unknown signal.
         let padded = super::path_signals(&snapshot, &totals, 3);
@@ -3574,6 +3642,47 @@ mod tests {
         assert_eq!(padded[2].grade, None);
         assert_eq!(padded[2].rtt_ms, None);
         assert_eq!(padded[2].loss_rate, None);
+    }
+
+    #[test]
+    fn session_grades_tcp_retransmit_loss() {
+        // 4.121 slice 2: the FFI grade feed carries TCP retransmit
+        // counters into the core tracker. 12 samples at 40 ms,
+        // `data_segs_out` growing 1000 per interval with 10
+        // retransmissions each: 110 lost / 10890 first-sent =
+        // 1.01% -> loss ~90.8, total (30*100 + 20*90.8)/50 ~ 96.
+        let mut store = SessionGrades::new();
+        feed_grade_series(&mut store, 12, |i| {
+            let mut stat = grade_test_stat(Some(0), None, None, 40, 0);
+            stat.tcp_retrans_segments = Some(10 * i as u64);
+            stat.tcp_data_segments = Some(1000 * i as u64);
+            vec![stat]
+        });
+        let grade = store
+            .grade_for_stat(&grade_test_stat(Some(0), None, None, 40, 0))
+            .expect("TCP path should be graded");
+        assert!((grade.loss_score.unwrap() - 90.8).abs() < 0.1);
+        assert_eq!(grade.total, 96);
+        assert!(!grade.is_prior);
+        assert_eq!(grade.lost_total, 110);
+        assert_eq!(grade.sent_total, 10_890);
+        // The same counters through the packet path: the loss
+        // signal is the cumulative retransmit rate, 110 / 10890.
+        let mut signal_stats = vec![grade_test_stat(Some(0), None, None, 40, 0)];
+        signal_stats[0].tcp_retrans_segments = Some(110);
+        signal_stats[0].tcp_data_segments = Some(11_000);
+        let snapshot = Arc::new(std::sync::Mutex::new(grade_test_snapshot(signal_stats)));
+        let signals = super::path_signals(&snapshot, &[Some(96)], 1);
+        assert!((signals[0].loss_rate.unwrap() - 110.0 / 10_890.0).abs() < 1e-9);
+        // Degenerate TCP counters — every data segment a
+        // retransmission — have no denominator: no rate, never a
+        // fabricated 0 or an infinity.
+        let mut degenerate = vec![grade_test_stat(Some(0), None, None, 40, 0)];
+        degenerate[0].tcp_retrans_segments = Some(100);
+        degenerate[0].tcp_data_segments = Some(100);
+        let snapshot = Arc::new(std::sync::Mutex::new(grade_test_snapshot(degenerate)));
+        let signals = super::path_signals(&snapshot, &[Some(96)], 1);
+        assert_eq!(signals[0].loss_rate, None);
     }
 
     #[test]
@@ -3688,6 +3797,8 @@ mod tests {
                 quic_ping_frames: None,
                 quic_lost_packets: None,
                 quic_sent_packets: None,
+                tcp_retrans_segments: None,
+                tcp_data_segments: None,
                 inbound_bytes: 1_250_000 * i,
                 outbound_bytes: 0,
             })

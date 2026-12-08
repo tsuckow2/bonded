@@ -21,9 +21,14 @@
 //!   (a re-dial restarts it from zero) or the path rejoining after
 //!   being inactive. Max 1 event per sample. 100 at 0/h, 0 at
 //!   ≥ 12/h, linear. Only scored after ≥ 60 s of sampled time.
-//! * Loss (20): the QUIC loss rate (lost / sent). 100 at ≤ 0.1%,
-//!   0 at ≥ 10%, linear. Only scored after ≥ 100 packets sent.
-//!   Non-QUIC paths never observe loss and never get a loss score
+//! * Loss (20): the transport loss rate — QUIC lost / sent, or
+//!   TCP retransmissions over first transmissions
+//!   (`tcp_retrans_segments / (tcp_data_segments -
+//!   tcp_retrans_segments)`; `tcpi_data_segs_out` includes
+//!   retransmissions, so the denominator subtracts them out).
+//!   100 at ≤ 0.1%, 0 at ≥ 10%, linear. Only scored after
+//!   ≥ 100 packets sent. A transport that cannot observe loss
+//!   (no QUIC counters, no TCP socket) never gets a loss score
 //!   — never a fabricated 0.
 //! * Bandwidth (20): 100 UNLESS saturation is observed. Absolute
 //!   throughput is NOT scored: a lightly-used path is not a slow
@@ -59,7 +64,7 @@
 pub const LATENCY_WEIGHT: f64 = 30.0;
 /// Weight of the stability component (flaps per hour).
 pub const STABILITY_WEIGHT: f64 = 30.0;
-/// Weight of the loss component (QUIC loss rate).
+/// Weight of the loss component (transport loss rate).
 pub const LOSS_WEIGHT: f64 = 20.0;
 /// Weight of the bandwidth component (saturated-share).
 pub const BANDWIDTH_WEIGHT: f64 = 20.0;
@@ -108,7 +113,7 @@ pub fn stability_score_from_flaps_per_hour(flaps_per_hour: f64) -> f64 {
     clamp01((MAX_FLAPS_PER_HOUR - flaps_per_hour) / MAX_FLAPS_PER_HOUR) * 100.0
 }
 
-/// QUIC loss rate, 0–1: 100 at ≤ 0.1%, 0 at ≥ 10%, linear.
+/// Transport loss rate, 0–1: 100 at ≤ 0.1%, 0 at ≥ 10%, linear.
 pub fn loss_score_from_rate(rate: f64) -> f64 {
     clamp01((0.10 - rate) / 0.099) * 100.0
 }
@@ -197,8 +202,9 @@ pub fn total_score(components: &[(f64, Option<f64>)]) -> Option<u8> {
 /// backgrounded).
 ///
 /// Counters are cumulative and may be `None` when the transport
-/// cannot observe them (non-QUIC paths report no PING/loss
-/// counters). `rtt_ms` is 0 when no RTT has been measured yet.
+/// cannot observe them (a path reports QUIC counters, TCP
+/// retransmit counters, or neither — never both in practice).
+/// `rtt_ms` is 0 when no RTT has been measured yet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PathSample {
     pub dt_ms: u64,
@@ -207,6 +213,15 @@ pub struct PathSample {
     pub quic_ping_frames: Option<u64>,
     pub quic_lost_packets: Option<u64>,
     pub quic_sent_packets: Option<u64>,
+    /// TCP retransmitted data segments / data segments sent
+    /// (TCP_INFO `tcpi_total_retrans` / `tcpi_data_segs_out`),
+    /// cumulative. The loss denominator is first transmissions:
+    /// `tcpi_data_segs_out` INCLUDES retransmissions, so the
+    /// tracker subtracts `tcp_retrans_segments` from
+    /// `tcp_data_segments` (see the `WireStats` doc comment in
+    /// `crate::transport`).
+    pub tcp_retrans_segments: Option<u64>,
+    pub tcp_data_segments: Option<u64>,
     pub inbound_bytes: u64,
     pub outbound_bytes: u64,
 }
@@ -221,6 +236,8 @@ impl PathSample {
             quic_ping_frames: None,
             quic_lost_packets: None,
             quic_sent_packets: None,
+            tcp_retrans_segments: None,
+            tcp_data_segments: None,
             inbound_bytes: 0,
             outbound_bytes: 0,
         }
@@ -259,7 +276,8 @@ pub struct Grade {
     /// Flap events counted (the stability measurement): QUIC PING
     /// counter drops and rejoins after inactivity.
     pub flap_events: u64,
-    /// Accumulated QUIC loss deltas (the loss measurement).
+    /// Accumulated transport loss deltas (the loss measurement):
+    /// QUIC lost packets, or TCP retransmitted segments.
     pub lost_total: u64,
     pub sent_total: u64,
     /// Active windows and how many showed saturation (the
@@ -295,6 +313,8 @@ pub struct PathGradeTracker {
     prev_out_bytes: Option<u64>,
     prev_lost_packets: Option<u64>,
     prev_sent_packets: Option<u64>,
+    prev_tcp_retrans_segments: Option<u64>,
+    prev_tcp_data_segments: Option<u64>,
     has_baseline: bool,
     /// True once any sample has been recorded (even a re-baseline
     /// only). A path with no samples has no grade at all — unlike
@@ -442,8 +462,30 @@ impl PathGradeTracker {
 
         // Loss deltas from the cumulative counters. A negative
         // delta is a counter reset (re-dial), not negative loss.
-        let lost_delta = delta(sample.quic_lost_packets, self.prev_lost_packets);
-        let sent_delta = delta(sample.quic_sent_packets, self.prev_sent_packets);
+        // A path is one transport kind, so at most one counter
+        // pair is `Some`; if both are `Some`, QUIC wins — its
+        // lost/sent counters are the direct measurement, and
+        // mixing the two would double-count. TCP's denominator
+        // is first transmissions: `tcpi_data_segs_out` includes
+        // retransmissions, so the retransmit delta is subtracted
+        // from the data delta (saturating: a reset zeroes both).
+        let (lost_delta, sent_delta) = match (
+            delta(sample.quic_lost_packets, self.prev_lost_packets),
+            delta(sample.quic_sent_packets, self.prev_sent_packets),
+        ) {
+            (Some(lost), Some(sent)) => (Some(lost), Some(sent)),
+            _ => {
+                let retrans_delta =
+                    delta(sample.tcp_retrans_segments, self.prev_tcp_retrans_segments);
+                let data_delta = delta(sample.tcp_data_segments, self.prev_tcp_data_segments);
+                match (retrans_delta, data_delta) {
+                    (Some(retrans), Some(data)) => {
+                        (Some(retrans), Some(data.saturating_sub(retrans)))
+                    }
+                    _ => (None, None),
+                }
+            }
+        };
         if let (Some(lost), Some(sent)) = (lost_delta, sent_delta) {
             self.lost_total += lost;
             self.sent_total += sent;
@@ -492,6 +534,8 @@ impl PathGradeTracker {
         self.prev_out_bytes = Some(sample.outbound_bytes);
         self.prev_lost_packets = sample.quic_lost_packets;
         self.prev_sent_packets = sample.quic_sent_packets;
+        self.prev_tcp_retrans_segments = sample.tcp_retrans_segments;
+        self.prev_tcp_data_segments = sample.tcp_data_segments;
         self.has_baseline = true;
     }
 
@@ -508,6 +552,8 @@ impl PathGradeTracker {
         self.prev_out_bytes = Some(sample.outbound_bytes);
         self.prev_lost_packets = sample.quic_lost_packets;
         self.prev_sent_packets = sample.quic_sent_packets;
+        self.prev_tcp_retrans_segments = sample.tcp_retrans_segments;
+        self.prev_tcp_data_segments = sample.tcp_data_segments;
         self.has_baseline = true;
     }
 }
@@ -570,6 +616,33 @@ mod tests {
             quic_ping_frames: ping,
             quic_lost_packets: lost,
             quic_sent_packets: sent,
+            tcp_retrans_segments: None,
+            tcp_data_segments: None,
+            inbound_bytes: in_bytes,
+            outbound_bytes: out_bytes,
+        }
+    }
+
+    /// A sample from a TCP path: no QUIC counters, cumulative
+    /// `tcpi_total_retrans` / `tcpi_data_segs_out` instead.
+    fn tcp_sample(
+        dt_ms: u64,
+        rtt_ms: u64,
+        retrans: Option<u64>,
+        data: Option<u64>,
+        in_bytes: u64,
+        out_bytes: u64,
+        active: bool,
+    ) -> PathSample {
+        PathSample {
+            dt_ms,
+            rtt_ms,
+            active,
+            quic_ping_frames: None,
+            quic_lost_packets: None,
+            quic_sent_packets: None,
+            tcp_retrans_segments: retrans,
+            tcp_data_segments: data,
             inbound_bytes: in_bytes,
             outbound_bytes: out_bytes,
         }
@@ -827,6 +900,117 @@ mod tests {
         assert_eq!(grade.loss_score, None);
         assert_eq!(grade.total, 99);
         assert!(grade.is_prior);
+    }
+
+    #[test]
+    fn tcp_retransmit_rate_scores_loss() {
+        // 4.121 slice 2: a TCP leg's retransmit rate is a loss
+        // measurement. `data_segs_out` grows 1000 per interval and
+        // includes the 10 retransmissions, so first transmissions
+        // are 990 per interval: 11 counted intervals -> 110 lost /
+        // 10890 sent = 1.01% -> ~90.8. Total over latency (30) +
+        // loss (20): (30*100 + 20*90.8) / 50 ~ 96 -> A.
+        let samples = one_second_series(12, |i| {
+            tcp_sample(
+                0,
+                40,
+                Some(10 * i as u64),
+                Some(1000 * i as u64),
+                0,
+                0,
+                true,
+            )
+        });
+        let grade = grade_path_detailed(&samples).unwrap();
+        assert!(approx_eq(grade.loss_score.unwrap(), 90.8, 0.1));
+        assert_eq!(grade.total, 96);
+        assert_eq!(grade.letter, 'A');
+        assert!(!grade.is_prior);
+        assert_eq!(grade.lost_total, 110);
+        assert_eq!(grade.sent_total, 10_890);
+    }
+
+    #[test]
+    fn tcp_counters_absent_means_no_loss_score() {
+        // A TCP leg that reports no retransmit counters (or a
+        // transport with no TCP socket at all) never gets a loss
+        // score — the prior still applies, never a fabricated 0.
+        let samples = one_second_series(12, |_| tcp_sample(0, 40, None, None, 0, 0, true));
+        let grade = grade_path_detailed(&samples).unwrap();
+        assert_eq!(grade.loss_score, None);
+        assert_eq!(grade.total, 99);
+        assert!(grade.is_prior);
+        assert_eq!(grade.lost_total, 0);
+        assert_eq!(grade.sent_total, 0);
+    }
+
+    #[test]
+    fn tcp_counter_reset_is_not_negative_loss() {
+        // Same shape as the QUIC reset test, on TCP counters:
+        // data [0,1000,2000,100,1100], retrans [0,10,20,0,10]:
+        // data deltas 1000+1000+0+1000, retrans deltas
+        // 10+10+0+10 -> first transmissions 990+990+0+990 =
+        // 2970, lost 30 -> 1.01% -> ~90.8.
+        let data = [0u64, 1000, 2000, 100, 1100];
+        let retrans = [0u64, 10, 20, 0, 10];
+        let samples = one_second_series(5, |i| {
+            tcp_sample(0, 40, Some(retrans[i]), Some(data[i]), 0, 0, true)
+        });
+        let grade = grade_path_detailed(&samples).unwrap();
+        assert!(approx_eq(grade.loss_score.unwrap(), 90.8, 0.1));
+        assert_eq!(grade.lost_total, 30);
+        assert_eq!(grade.sent_total, 2_970);
+    }
+
+    #[test]
+    fn tcp_loss_spike_saturates_windows() {
+        // Mirror of the QUIC loss-spike test, on TCP counters:
+        // traffic every interval, 10% of data segments
+        // retransmitted (100 retrans / 1000 data per interval ->
+        // 100 lost / 900 first-sent = 11.1% interval loss, over
+        // >= 20 packets). Every active window saturates:
+        // bandwidth 0, loss 0.
+        let samples = one_second_series(12, |i| {
+            tcp_sample(
+                0,
+                40,
+                Some(100 * i as u64),
+                Some(1000 * i as u64),
+                1_250_000 * i as u64,
+                0,
+                true,
+            )
+        });
+        let grade = grade_path_detailed(&samples).unwrap();
+        assert_eq!(grade.bandwidth_score, Some(0.0));
+        assert_eq!(grade.loss_score, Some(0.0));
+    }
+
+    #[test]
+    fn quic_counters_win_when_both_present() {
+        // A path is one transport kind, so both counter pairs
+        // should never be `Some` together — but if they are, QUIC
+        // wins: QUIC at 1% loss (~90.9) while the TCP counters
+        // would read 50% (500 retrans / 500 first-sent).
+        let samples = one_second_series(12, |i| {
+            let mut s = sample(
+                0,
+                40,
+                None,
+                Some(10 * i as u64),
+                Some(1000 * i as u64),
+                0,
+                0,
+                true,
+            );
+            s.tcp_retrans_segments = Some(500 * i as u64);
+            s.tcp_data_segments = Some(1000 * i as u64);
+            s
+        });
+        let grade = grade_path_detailed(&samples).unwrap();
+        assert!(approx_eq(grade.loss_score.unwrap(), 90.9, 0.1));
+        assert_eq!(grade.lost_total, 110);
+        assert_eq!(grade.sent_total, 11_000);
     }
 
     #[test]

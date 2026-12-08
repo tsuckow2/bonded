@@ -201,7 +201,10 @@ impl TrafficRule {
 pub struct PathSignal {
     /// Latest round-trip time for this path, if observed.
     pub rtt_ms: Option<u64>,
-    /// QUIC loss rate for this path, if observed.
+    /// Transport loss rate for this path, if observed: QUIC
+    /// lost / sent, or TCP retransmissions over first
+    /// transmissions. The builders unify the two sources, so the
+    /// ranking never knows which transport a rate came from.
     pub loss_rate: Option<f64>,
     /// Per-transport grade total (0–100) from 4.50, if computed.
     pub grade: Option<u8>,
@@ -1071,6 +1074,26 @@ mod tests {
     }
 
     #[test]
+    fn best_transport_tcp_loss_tiebreak() {
+        // 4.121 slice 2: the loss tie-break is transport-agnostic
+        // — a rate derived from TCP retransmits ranks exactly like
+        // one from QUIC counters. Equal grades and RTT: the clean
+        // TCP leg (0% retransmits) outranks the lossy QUIC leg
+        // (9% lost), and a mildly lossy TCP leg (2%) still beats
+        // the 9% QUIC one.
+        let engine = TrafficModeEngine::default();
+        let signals = [
+            signal(Some(80), Some(30), Some(0.09)),
+            signal(Some(80), Some(30), Some(0.0)),
+            signal(Some(80), Some(30), Some(0.02)),
+        ];
+        assert_eq!(
+            engine.order_candidates(TrafficMode::BestTransport, 7, 3, 0, &signals),
+            vec![1, 2, 0]
+        );
+    }
+
+    #[test]
     fn best_transport_unknown_signals_sort_last() {
         let engine = TrafficModeEngine::default();
         // An ungraded path never outranks a graded one, even with a
@@ -1200,6 +1223,18 @@ mod tests {
             bandwidth_weight(&signal(Some(80), Some(5), Some(0.0))),
             bandwidth_weight(&signal(Some(80), Some(5000), Some(0.0)))
         );
+    }
+
+    #[test]
+    fn bandwidth_boost_weight_tcp_loss_rate() {
+        // 4.121 slice 2: a loss rate derived from TCP retransmits
+        // discounts the weight exactly like a QUIC one — the
+        // weight never knows which transport the rate came from.
+        // Grade 80 at a 10% TCP retransmit rate -> 0.8 * 0.9.
+        assert!((bandwidth_weight(&signal(Some(80), None, Some(0.10))) - 0.72).abs() < 1e-9);
+        // The same grade with a clean TCP leg keeps its full
+        // weight: 0.8 * 1.0.
+        assert!((bandwidth_weight(&signal(Some(80), None, Some(0.0))) - 0.8).abs() < 1e-9);
     }
 
     /// Count first-picks over 1000 spread-out flow hashes. The step

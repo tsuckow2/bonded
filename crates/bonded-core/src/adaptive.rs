@@ -1226,6 +1226,80 @@ mod tests {
     }
 
     #[test]
+    fn tcp_loss_spike_degrades_a_leg_even_when_its_grade_holds() {
+        // 4.121 slice 2: the same loss trigger, with the rate a
+        // TCP leg's retransmit counters would produce (20% of
+        // first transmissions retransmitted). Grade stays 90, but
+        // the loss rate jumps 1% -> 20%: the loss trigger fires
+        // on its own, exactly as for a QUIC leg.
+        let mut signals = three_good_signals();
+        let mut flow = AdaptiveFlow::new(&signals, 0, None);
+        signals[0] = signal(Some(90), Some(20), Some(0.20));
+        let d = flow.decide(
+            &FlowObservation {
+                bytes_total: 10_000,
+            },
+            &signals,
+            1_000,
+        );
+        assert_eq!(
+            d,
+            AdaptiveDecision::DuplicateThrough {
+                legs: vec![0, 1],
+                until_ms: 1_000 + DUPLICATE_WINDOW_MS,
+            },
+            "a 1% -> 20% TCP retransmit spike must degrade the leg even at grade 90"
+        );
+    }
+
+    #[test]
+    fn move_gap_ok_with_tcp_loss() {
+        // 4.121 slice 2: the loss-only move gap, with TCP-derived
+        // rates. Leg 0's retransmit rate jumps to 15% while its
+        // grade holds at 90; leg 1 is clean (1%) but 10 points
+        // lower-graded, so no grade gap. The loss branch still
+        // authorises the move: current >= 10% and candidate <= 2%.
+        let mut signals = three_good_signals();
+        let mut flow = AdaptiveFlow::new(&signals, 0, None);
+        signals[0] = signal(Some(90), Some(20), Some(0.15));
+        signals[1] = signal(Some(80), Some(40), Some(0.01));
+        let d = flow.decide(
+            &FlowObservation {
+                bytes_total: 10_000,
+            },
+            &signals,
+            1_000,
+        );
+        assert_eq!(
+            d,
+            AdaptiveDecision::DuplicateThrough {
+                legs: vec![0, 1],
+                until_ms: 1_000 + DUPLICATE_WINDOW_MS,
+            },
+            "a lossy TCP leg must move to a clean leg on the loss gap alone"
+        );
+        // Same degraded leg, but the candidate is only mildly
+        // cleaner (5%): above the 2% clean bar, so the move is
+        // refused and the flow stays.
+        let mut flow = AdaptiveFlow::new(&three_good_signals(), 0, None);
+        let mut signals = three_good_signals();
+        signals[0] = signal(Some(90), Some(20), Some(0.15));
+        signals[1] = signal(Some(80), Some(40), Some(0.05));
+        let d = flow.decide(
+            &FlowObservation {
+                bytes_total: 10_000,
+            },
+            &signals,
+            1_000,
+        );
+        assert_eq!(
+            d,
+            AdaptiveDecision::Stay,
+            "a 5% candidate is not clean enough for the loss-only move"
+        );
+    }
+
+    #[test]
     fn degraded_leg_with_no_better_alternative_stays_and_rebaselines() {
         // Every leg degrades together: leg 0 falls 90 -> 60, leg 1
         // falls 80 -> 55, leg 2 falls 50 -> 30. Leg 0 is degraded

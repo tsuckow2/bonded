@@ -2914,9 +2914,15 @@ pub(crate) async fn recv_batch(
 #[cfg(target_os = "linux")]
 /// Build the per-transport signals for one packet's pin decision
 /// on the Linux CLI (4.101): RTT from the heartbeat ping/pong
-/// round trip, loss from the QUIC counters in `wire_stats`
-/// (lost/sent — the same shape as the FFI's `path_signals`). No
-/// grades: grade computation lives in the Dart UI, so the CLI
+/// round trip, loss from the counters in `wire_stats` — QUIC
+/// lost/sent, or TCP retransmissions over first transmissions
+/// (`tcp_data_segments - tcp_retrans_segments`, because
+/// `tcpi_data_segs_out` includes retransmissions); the same shape
+/// as the FFI's `path_signals`. A path is one transport kind, so
+/// at most one counter pair is `Some`; if both are `Some`, QUIC
+/// wins (the same preference as the core grade tracker). No
+/// grades: grade computation lives in core (4.117) but is fed from
+/// the FFI snapshot stream, and the CLI has no grader — so the CLI
 /// ranks on RTT then loss (the engine's BestTransport order with
 /// unknown grades) and degrades on loss spikes only. Pure over its
 /// inputs so the loss math is unit-testable without transports.
@@ -2931,7 +2937,17 @@ fn cli_path_signals(
             let loss_rate = stats.as_ref().and_then(|stats| {
                 match (stats.quic_lost_packets, stats.quic_sent_packets) {
                     (Some(lost), Some(sent)) if sent > 0 => Some(lost as f64 / sent as f64),
-                    _ => None,
+                    _ => match (stats.tcp_retrans_segments, stats.tcp_data_segments) {
+                        (Some(retrans), Some(data)) => {
+                            let first = data.checked_sub(retrans)?;
+                            if first > 0 {
+                                Some(retrans as f64 / first as f64)
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    },
                 }
             });
             PathSignal {
@@ -3753,6 +3769,12 @@ mod tests {
         // Path 0: QUIC with loss 3/100 and a measured RTT.
         // Path 1: TCP (no QUIC counters) and no RTT yet.
         // Path 2: QUIC with no packets sent yet (no rate).
+        // Path 3: TCP with retransmits: 3 retrans / 103 data
+        // segments -> 3 lost per 100 first transmissions.
+        // Path 4: both counter pairs — QUIC wins (3/100), the
+        // TCP counters would read 50 retrans / 50 first-sent.
+        // Path 5: degenerate TCP counters — every data segment a
+        // retransmission — no denominator, so no rate.
         let stats = vec![
             Some(WireStats {
                 quic_lost_packets: Some(3),
@@ -3769,11 +3791,28 @@ mod tests {
                 quic_sent_packets: Some(0),
                 ..Default::default()
             }),
+            Some(WireStats {
+                tcp_retrans_segments: Some(3),
+                tcp_data_segments: Some(103),
+                ..Default::default()
+            }),
+            Some(WireStats {
+                quic_lost_packets: Some(3),
+                quic_sent_packets: Some(100),
+                tcp_retrans_segments: Some(50),
+                tcp_data_segments: Some(100),
+                ..Default::default()
+            }),
+            Some(WireStats {
+                tcp_retrans_segments: Some(100),
+                tcp_data_segments: Some(100),
+                ..Default::default()
+            }),
         ];
         let mut rtt = HashMap::new();
         rtt.insert(0, 12u64);
         let signals = super::cli_path_signals(&stats, &rtt);
-        assert_eq!(signals.len(), 3);
+        assert_eq!(signals.len(), 6);
         // Path 0: RTT 12 ms, loss 3/100, no grade (the CLI has no
         // grader — grades stay unknown).
         assert_eq!(signals[0].rtt_ms, Some(12));
@@ -3787,6 +3826,14 @@ mod tests {
         // Path 2: no packets sent, so no loss rate exists.
         assert_eq!(signals[2].rtt_ms, None);
         assert_eq!(signals[2].loss_rate, None);
+        // Path 3: TCP retransmit rate, 3 per 100 first-sent.
+        assert_eq!(signals[3].rtt_ms, None);
+        assert_eq!(signals[3].loss_rate, Some(0.03));
+        assert_eq!(signals[3].grade, None);
+        // Path 4: QUIC wins over TCP when both are present.
+        assert_eq!(signals[4].loss_rate, Some(0.03));
+        // Path 5: no first transmissions, so no loss rate exists.
+        assert_eq!(signals[5].loss_rate, None);
         // A transport with no wire stats at all is all-unknown.
         let signals = super::cli_path_signals(&[None], &HashMap::new());
         assert_eq!(signals.len(), 1);
