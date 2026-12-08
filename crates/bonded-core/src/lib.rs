@@ -5,6 +5,7 @@ pub mod diagnostics;
 pub mod flow;
 pub mod grade;
 pub mod heartbeat;
+pub mod loss_window;
 pub mod traffic_mode;
 pub mod overhead;
 pub mod peer_share;

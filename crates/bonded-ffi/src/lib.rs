@@ -12,6 +12,7 @@ use bonded_client::establish_naive_tcp_session;
 use bonded_core::config::ClientConfig;
 use bonded_core::config::SocketNetworkBindFn;
 use bonded_core::config::SocketProtectFn;
+use bonded_core::loss_window::LossWindow;
 use bonded_core::session::SessionFrame;
 use std::collections::{HashMap, VecDeque};
 #[cfg(unix)]
@@ -326,28 +327,25 @@ impl SendShareWindow {
     }
 }
 
-/// One second's worth of TCP retransmit deltas for the retransmit
-/// window: per-path (retransmitted segments, data segments sent)
-/// deltas by transport vec index.
-#[derive(Clone, Debug, Default)]
-struct RetransmitBucket {
-    second: u64,
-    per_path: Vec<(u64, u64)>,
-}
-
 /// Per-path TCP retransmit rate over a rolling window (4.121 slice
-/// 3): retransmitted segments over first transmissions
-/// (`data_segs_out - total_retrans`, because `tcpi_data_segs_out`
-/// includes retransmissions) in the last 10 s, per path. TCP legs
-/// only — QUIC legs never record, so they read `None`, never a
-/// fabricated 0.
+/// 3, core type since 4.122 slice 1): retransmitted segments over
+/// first transmissions (`data_segs_out - total_retrans`, because
+/// `tcpi_data_segs_out` includes retransmissions) in the last 10 s,
+/// per path. TCP legs only — QUIC legs never record, so they read
+/// `None`, never a fabricated 0.
 ///
-/// Pure time-injected state like [`SendShareWindow`]: `record` /
-/// `rates` take the current second explicitly, so the unit tests
-/// run on a deterministic clock. `record` prunes on write and
-/// `rates` prunes on read, so the deque holds at most one bucket
-/// per second inside the window and rates decay within
-/// [`Self::WINDOW_SECS`] of traffic stopping.
+/// Thin per-path wrapper over [`LossWindow`]: one core window per
+/// transport vec index. All window math (per-second buckets,
+/// pruning, the retrans/first-transmissions rate, `None` while a
+/// window holds no first transmissions) lives in the core type, so
+/// the server's `transport_loss.rs` shares the identical
+/// implementation; this wrapper only fans `record` / `rates` out
+/// across the per-path windows and keeps the same public behavior
+/// the 4.121 tests pinned. Pure time-injected state like
+/// [`SendShareWindow`]: `record` / `rates` take the current second
+/// explicitly, so the unit tests run on a deterministic clock.
+/// `record` prunes on write and `rates` prunes on read, so rates
+/// decay within [`LossWindow::WINDOW_SECS`] of traffic stopping.
 ///
 /// A tick's deltas always satisfy retransmitted <= sent (every
 /// retransmission is also a data segment sent; first transmissions
@@ -356,44 +354,20 @@ struct RetransmitBucket {
 /// transmissions for that path, and the rate is `None`.
 #[derive(Clone, Debug, Default)]
 struct RetransmitWindow {
-    buckets: VecDeque<RetransmitBucket>,
+    windows: Vec<LossWindow>,
 }
 
 impl RetransmitWindow {
-    /// Rolling window length, in seconds (4.121 slice 3).
-    const WINDOW_SECS: u64 = 10;
-
     /// Record one tick's TCP deltas for the path at vec `index`.
     /// A tick with no traffic (both deltas zero) records nothing.
     fn record(&mut self, now_secs: u64, index: usize, retrans_delta: u64, segs_delta: u64) {
         if retrans_delta == 0 && segs_delta == 0 {
             return;
         }
-        self.prune(now_secs);
-        // Buckets are appended in non-decreasing time order; a
-        // record stamped older than the last bucket (clock step)
-        // still lands in its own new bucket — the sums below are
-        // order-independent, so attribution stays correct.
-        let needs_new = match self.buckets.back() {
-            Some(bucket) => bucket.second != now_secs,
-            None => true,
-        };
-        if needs_new {
-            self.buckets.push_back(RetransmitBucket {
-                second: now_secs,
-                per_path: Vec::new(),
-            });
+        if index >= self.windows.len() {
+            self.windows.resize_with(index + 1, LossWindow::default);
         }
-        let bucket = self
-            .buckets
-            .back_mut()
-            .expect("retransmit bucket just pushed");
-        if index >= bucket.per_path.len() {
-            bucket.per_path.resize(index + 1, (0, 0));
-        }
-        let entry = &mut bucket.per_path[index];
-        entry.0 = entry.0.saturating_add(retrans_delta);
-        entry.1 = entry.1.saturating_add(segs_delta);
+        self.windows[index].record(now_secs, retrans_delta, segs_delta);
     }
 
     /// Per-path retransmit rates (fraction 0–1, NOT integer
@@ -404,25 +378,11 @@ impl RetransmitWindow {
     /// traffic but no retransmits in the window reads `Some(0.0)`.
     /// Prunes stale buckets first, so this is fresh at every call.
     fn rates(&mut self, now_secs: u64, count: usize) -> Vec<Option<f64>> {
-        self.prune(now_secs);
-        let mut per_path = vec![(0u64, 0u64); count];
-        for bucket in &self.buckets {
-            for (index, (retrans, segs)) in bucket.per_path.iter().enumerate() {
-                if index < count {
-                    per_path[index].0 = per_path[index].0.saturating_add(*retrans);
-                    per_path[index].1 = per_path[index].1.saturating_add(*segs);
-                }
-            }
-        }
-        per_path
-            .iter()
-            .map(|(retrans, segs)| {
-                let first = segs.checked_sub(*retrans)?;
-                if first > 0 {
-                    Some(*retrans as f64 / first as f64)
-                } else {
-                    None
-                }
+        (0..count)
+            .map(|index| {
+                self.windows
+                    .get_mut(index)
+                    .and_then(|window| window.rate(now_secs))
             })
             .collect()
     }
@@ -431,19 +391,7 @@ impl RetransmitWindow {
     /// retire, or add — the old window's per-index attribution
     /// belongs to the old transport set).
     fn reset(&mut self) {
-        self.buckets.clear();
-    }
-
-    /// Drop buckets at least [`Self::WINDOW_SECS`] old: a bucket
-    /// stamped `second` covers `[second, second + 1)` and leaves
-    /// the window once `now_secs - second >= WINDOW_SECS`.
-    fn prune(&mut self, now_secs: u64) {
-        while let Some(bucket) = self.buckets.front() {
-            if now_secs.saturating_sub(bucket.second) < Self::WINDOW_SECS {
-                break;
-            }
-            self.buckets.pop_front();
-        }
+        self.windows.clear();
     }
 }
 
@@ -1360,9 +1308,10 @@ struct AndroidSessionSnapshot {
     /// and reset by [`publish_path_stats`] on structural change.
     /// Read at serialization time by [`snapshot_json`].
     send_share: SendShareWindow,
-    /// Rolling per-path TCP retransmit window (4.121 slice 3):
-    /// per-second (retransmitted, sent) segment deltas over the
-    /// last 10 s, fed by `refresh_wire_stats` via
+    /// Rolling per-path TCP retransmit window (4.121 slice 3;
+    /// thin wrapper over the core `LossWindow` since 4.122
+    /// slice 1): per-second (retransmitted, sent) segment deltas
+    /// over the last 10 s, fed by `refresh_wire_stats` via
     /// [`AndroidSessionSnapshot::record_tcp_counters`] and reset by
     /// [`publish_path_stats`] on structural change. Read at
     /// serialization time by [`snapshot_json`].
@@ -4303,7 +4252,12 @@ mod tests {
         );
     }
 
-    // ── Retransmit window (4.121 slice 3) ───────────────────────
+    // ── Retransmit window (4.121 slice 3; core type since
+    // 4.122 slice 1) ──────────────────────────────────────────
+    // Single-leg window behavior (empty, all-retransmit,
+    // pruning, reset, out-of-order stamps) is tested with the
+    // core type in `bonded_core::loss_window`; these tests pin
+    // the wrapper's per-path fan-out only.
 
     #[test]
     fn retransmit_window_empty_is_all_none() {
@@ -4336,40 +4290,25 @@ mod tests {
     }
 
     #[test]
-    fn retransmit_window_zero_first_transmissions_is_none() {
+    fn retransmit_window_sparse_index_and_reset() {
         use super::RetransmitWindow;
         let mut window = RetransmitWindow::default();
-        // Every segment in the window was a retransmission: no
-        // first transmissions, so no rate — never 0 or infinity.
-        window.record(1_000, 0, 5, 5);
-        assert_eq!(window.rates(1_000, 1), vec![None]);
-    }
-
-    #[test]
-    fn retransmit_window_prunes_buckets_older_than_10s() {
-        use super::RetransmitWindow;
-        let mut window = RetransmitWindow::default();
-        window.record(1_000, 0, 10, 1_010);
-        window.record(1_005, 0, 10, 1_010);
-        // At t=1009 both seconds are inside the 10 s window:
-        // 20 retransmitted of 2020 sent -> 20/2000.
-        assert_eq!(window.rates(1_009, 1), vec![Some(20.0 / 2000.0)]);
-        // At t=1010 the t=1000 bucket is exactly 10 s old and
-        // leaves the window; the t=1005 bucket stays.
-        assert_eq!(window.rates(1_010, 1), vec![Some(10.0 / 1000.0)]);
-        // At t=1015 the t=1005 bucket is 10 s old too: the
-        // window is empty and the rate is None again.
-        assert_eq!(window.rates(1_015, 1), vec![None]);
-    }
-
-    #[test]
-    fn retransmit_window_reset_clears() {
-        use super::RetransmitWindow;
-        let mut window = RetransmitWindow::default();
-        window.record(1_000, 0, 25, 1_025);
-        assert_eq!(window.rates(1_000, 1), vec![Some(25.0 / 1000.0)]);
+        // Recording only for leg 2 leaves the gap legs (0, 1)
+        // with empty windows: they read None, never a
+        // fabricated 0.
+        window.record(1_000, 2, 25, 1_025);
+        assert_eq!(
+            window.rates(1_000, 3),
+            vec![None, None, Some(25.0 / 1000.0)]
+        );
+        // A zero-traffic tick for a new leg records nothing.
+        window.record(1_000, 0, 0, 0);
+        assert_eq!(
+            window.rates(1_000, 3),
+            vec![None, None, Some(25.0 / 1000.0)]
+        );
         window.reset();
-        assert_eq!(window.rates(1_000, 1), vec![None]);
+        assert_eq!(window.rates(1_000, 3), vec![None, None, None]);
     }
 
     #[test]
