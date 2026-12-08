@@ -190,6 +190,140 @@ impl SessionGrades {
     }
 }
 
+/// Unix time in whole seconds (wall clock, for the send-share
+/// window's per-second buckets).
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// One second's worth of outbound bytes for the send-share window:
+/// per-path bytes by transport vec index, plus the session total —
+/// each user packet counted ONCE, even when redundant copies went
+/// out on several paths (the same once-per-packet rule as the
+/// session counters in [`AndroidSessionSink::note_outbound_sent`]).
+#[derive(Clone, Debug, Default)]
+struct SendShareBucket {
+    second: u64,
+    per_path: Vec<u64>,
+    session: u64,
+}
+
+/// Per-path send share over a rolling window (4.120): outbound
+/// BYTES per path as a percentage of the session's outbound bytes
+/// in the same window, denominator counting each user packet once.
+/// Outbound only. Redundant reads ~100% on every leg,
+/// BestTransport ~100% on the winner and ~0% elsewhere, spreads
+/// split, shares sum to ~100% in non-redundant modes.
+///
+/// Pure time-injected state: `record`/`shares` take the current
+/// second explicitly, so the unit tests run on a deterministic
+/// clock. The live call sites pass [`unix_now_secs`].
+/// `record` prunes on write and `shares` prunes on read, so the
+/// deque holds at most one bucket per second inside the window
+/// and shares decay within [`Self::WINDOW_SECS`] of traffic
+/// stopping.
+#[derive(Clone, Debug, Default)]
+struct SendShareWindow {
+    buckets: VecDeque<SendShareBucket>,
+}
+
+impl SendShareWindow {
+    /// Rolling window length, in seconds (4.120).
+    const WINDOW_SECS: u64 = 10;
+
+    /// Record one user packet of `packet_len` bytes, carried by
+    /// the paths in `sent_indices` (only paths whose `send()`
+    /// succeeded — a lossy leg's failed sends never reach here,
+    /// so its share falls). A packet nobody carried
+    /// (`sent_indices` empty) contributes nothing: it was not
+    /// sent, so it belongs in neither the per-path nor the
+    /// session total, and the shares keep summing to ~100%.
+    fn record(&mut self, now_secs: u64, packet_len: u64, sent_indices: &[usize]) {
+        if sent_indices.is_empty() {
+            return;
+        }
+        self.prune(now_secs);
+        // Buckets are appended in non-decreasing time order; a
+        // record stamped older than the last bucket (clock step)
+        // still lands in its own new bucket — the sums below are
+        // order-independent, so attribution stays correct.
+        let needs_new = match self.buckets.back() {
+            Some(bucket) => bucket.second != now_secs,
+            None => true,
+        };
+        if needs_new {
+            self.buckets.push_back(SendShareBucket {
+                second: now_secs,
+                per_path: Vec::new(),
+                session: 0,
+            });
+        }
+        let bucket = self
+            .buckets
+            .back_mut()
+            .expect("send-share bucket just pushed");
+        for index in sent_indices {
+            if *index >= bucket.per_path.len() {
+                bucket.per_path.resize(*index + 1, 0);
+            }
+            bucket.per_path[*index] =
+                bucket.per_path[*index].saturating_add(packet_len);
+        }
+        bucket.session = bucket.session.saturating_add(packet_len);
+    }
+
+    /// Integer percents 0–100 in transport vec-index order, or
+    /// `None` per path when the window's session total is 0
+    /// (idle: no traffic inside the window). A path with no bytes
+    /// in the window reads `Some(0)`. Prunes stale buckets first,
+    /// so this is fresh at every call.
+    fn shares(&mut self, now_secs: u64, count: usize) -> Vec<Option<u8>> {
+        self.prune(now_secs);
+        let mut per_path = vec![0u64; count];
+        let mut session: u64 = 0;
+        for bucket in &self.buckets {
+            session = session.saturating_add(bucket.session);
+            for (index, bytes) in bucket.per_path.iter().enumerate() {
+                if index < count {
+                    per_path[index] = per_path[index].saturating_add(*bytes);
+                }
+            }
+        }
+        if session == 0 {
+            return vec![None; count];
+        }
+        // Per-path bytes never exceed the session total (each
+        // packet contributes once to the session and once per
+        // carrying path), so the quotient is at most 100.
+        per_path
+            .iter()
+            .map(|bytes| Some((bytes.saturating_mul(100) / session) as u8))
+            .collect()
+    }
+
+    /// Drop all recorded bytes (structural change: leg re-dial,
+    /// retire, or add — the old window's per-index attribution
+    /// belongs to the old transport set).
+    fn reset(&mut self) {
+        self.buckets.clear();
+    }
+
+    /// Drop buckets at least [`Self::WINDOW_SECS`] old: a bucket
+    /// stamped `second` covers `[second, second + 1)` and leaves
+    /// the window once `now_secs - second >= WINDOW_SECS`.
+    fn prune(&mut self, now_secs: u64) {
+        while let Some(bucket) = self.buckets.front() {
+            if now_secs.saturating_sub(bucket.second) < Self::WINDOW_SECS {
+                break;
+            }
+            self.buckets.pop_front();
+        }
+    }
+}
+
 /// Build the per-transport signals for one packet's pin decision
 /// (4.52): RTT from the last heartbeat pong (0 = none measured yet),
 /// QUIC loss rate from the cumulative counters (none while sent is
@@ -829,11 +963,20 @@ impl SessionLoopSink for AndroidSessionSink {
     }
 
     fn note_outbound_sent(&self, packet_len: u64, sent_indices: &[usize]) {
+        // Send share (4.120): the window is fed the same
+        // once-per-packet / per-carrying-path attribution as the
+        // counters below, stamped with the live clock; only
+        // `sent_indices` are fed, so a failed send is never
+        // recorded (see `SendShareWindow::record`).
+        let now_secs = unix_now_secs();
         update_snapshot(&self.snapshot, |session_snapshot| {
             session_snapshot.outbound_packets =
                 session_snapshot.outbound_packets.saturating_add(1);
             session_snapshot.outbound_bytes =
                 session_snapshot.outbound_bytes.saturating_add(packet_len);
+            session_snapshot
+                .send_share
+                .record(now_secs, packet_len, sent_indices);
             // Session-level counters count the user packet once;
             // each path that carried a copy is credited its own
             // bytes, so a redundant packet shows once at the
@@ -1038,6 +1181,11 @@ struct AndroidSessionSnapshot {
     /// [`publish_path_stats`] wherever the transport set changes;
     /// counters are incremented in place by transport-vec index.
     path_stats: Vec<AndroidPathStat>,
+    /// Rolling per-path send-share window (4.120): outbound bytes
+    /// per path over the last 10 s, fed by `note_outbound_sent`
+    /// and reset by [`publish_path_stats`] on structural change.
+    /// Read at serialization time by [`snapshot_json`].
+    send_share: SendShareWindow,
     /// The most recent server-identity failure (possible interception)
     /// seen while establishing or re-dialing this session, if any. The
     /// app surfaces it as a dedicated warning naming the connection
@@ -1249,7 +1397,7 @@ fn grade_json(grade: &bonded_core::grade::Grade) -> String {
 }
 
 fn snapshot_json(
-    snapshot: &AndroidSessionSnapshot,
+    snapshot: &mut AndroidSessionSnapshot,
     grades: &[Option<bonded_core::grade::Grade>],
 ) -> String {
     let last_error = snapshot
@@ -1278,7 +1426,18 @@ fn snapshot_json(
             )
         })
         .unwrap_or_else(|| "null".to_owned());
-    let paths = snapshot
+    let paths = {
+        // Per-path send share (4.120): integer percents of the
+        // session's outbound bytes over the rolling 10 s window,
+        // computed fresh at serialization time (pruning by now),
+        // so the value is fresh on every UI poll and decays
+        // within 10 s of traffic stopping; `null` per path while
+        // the window total is zero. New field — existing fields
+        // are untouched.
+        let sent_share = snapshot
+            .send_share
+            .shares(unix_now_secs(), snapshot.path_stats.len());
+        snapshot
         .path_stats
         .iter()
         .enumerate()
@@ -1353,8 +1512,17 @@ fn snapshot_json(
                 .and_then(|grade| grade.as_ref())
                 .map(grade_json)
                 .unwrap_or_else(|| "null".to_owned());
+            // Per-path send share (4.120), from the window
+            // computed above: an integer percent, or `null`
+            // while the window total is zero.
+            let sent_share_json = sent_share
+                .get(index)
+                .copied()
+                .flatten()
+                .map(|share| share.to_string())
+                .unwrap_or_else(|| "null".to_owned());
             format!(
-                "{{\"pathIndex\":{},\"kind\":\"{}\",\"active\":{},\"paused\":{},\"outboundBytes\":{},\"inboundBytes\":{},\"wireTxBytes\":{},\"wireRxBytes\":{},\"quicPingFrames\":{},\"quicLostPackets\":{},\"quicLostBytes\":{},\"quicSentPackets\":{},\"lastRttMs\":{},\"serverSeenAddress\":{},\"bindAddress\":{},\"networkAsnOrg\":{},\"networkPtr\":{},\"peerId\":{},\"peerDeviceName\":{},\"grade\":{}}}",
+                "{{\"pathIndex\":{},\"kind\":\"{}\",\"active\":{},\"paused\":{},\"outboundBytes\":{},\"inboundBytes\":{},\"wireTxBytes\":{},\"wireRxBytes\":{},\"quicPingFrames\":{},\"quicLostPackets\":{},\"quicLostBytes\":{},\"quicSentPackets\":{},\"lastRttMs\":{},\"serverSeenAddress\":{},\"bindAddress\":{},\"networkAsnOrg\":{},\"networkPtr\":{},\"peerId\":{},\"peerDeviceName\":{},\"grade\":{},\"sentShare10s\":{}}}",
                 path_index,
                 escape_json(&stat.kind),
                 stat.active,
@@ -1375,10 +1543,12 @@ fn snapshot_json(
                 peer_id,
                 peer_device_name,
                 grade,
+                sent_share_json,
             )
         })
         .collect::<Vec<_>>()
-        .join(",");
+        .join(",")
+    };
 
     // Peers this device is currently providing for (4.91): one
     // entry per served consumer with its relayed byte totals, so
@@ -1634,6 +1804,13 @@ fn publish_path_stats(
     bind_addresses: &HashMap<usize, String>,
 ) {
     update_snapshot(snapshot, |session_snapshot| {
+        // Send share (4.120): the transport set changed (leg
+        // re-dial, retire, or add) — the old window's per-index
+        // attribution belongs to the old set, so reset it rather
+        // than carry stale bytes onto the new legs. Publish only
+        // runs on structural changes, never on the heartbeat tick,
+        // so this cannot wipe a live window mid-flow.
+        session_snapshot.send_share.reset();
         let previous = std::mem::take(&mut session_snapshot.path_stats);
         session_snapshot.path_stats = transports
             .iter()
@@ -1864,6 +2041,7 @@ fn start_session(
         last_error: None,
         peer_share_error: None,
         path_stats: Vec::new(),
+        send_share: SendShareWindow::default(),
         interception: None,
     }));
 
@@ -1977,7 +2155,7 @@ fn get_session_snapshot_json() -> Option<String> {
         .expect("android session slot lock poisoned")
         .as_ref()
         .map(|handle| {
-            let snapshot = handle
+            let mut snapshot = handle
                 .snapshot
                 .lock()
                 .expect("android session snapshot lock poisoned")
@@ -1994,7 +2172,7 @@ fn get_session_snapshot_json() -> Option<String> {
                     store.grades_in_order(&snapshot.path_stats)
                 })
                 .unwrap_or_default();
-            snapshot_json(&snapshot, &grades)
+            snapshot_json(&mut snapshot, &grades)
         })
 }
 
@@ -2710,7 +2888,7 @@ mod tests {
         wakeup_stats
             .supervisor_redial_attempts
             .fetch_add(5, super::Ordering::Relaxed);
-        let snapshot = AndroidSessionSnapshot {
+        let mut snapshot = AndroidSessionSnapshot {
             state: "connected".to_owned(),
             server_address: "example.test:443".to_owned(),
             active_transport: "QUIC".to_owned(),
@@ -2772,9 +2950,10 @@ mod tests {
                     peer_device_name: None,
                 },
             ],
+            send_share: Default::default(),
             interception: None,
         };
-        let json = super::snapshot_json(&snapshot, &[]);
+        let json = super::snapshot_json(&mut snapshot, &[]);
         assert!(
             json.contains("\"heartbeatPingsSent\":42"),
             "heartbeat pings missing: {json}"
@@ -2832,7 +3011,7 @@ mod tests {
         // 4.107: a path with a pong-derived network name serializes
         // both name fields; a path with no name yet serializes
         // explicit nulls, never an invented name.
-        let snapshot = AndroidSessionSnapshot {
+        let mut snapshot = AndroidSessionSnapshot {
             state: "connected".to_owned(),
             server_address: "example.test:443".to_owned(),
             active_transport: "QUIC".to_owned(),
@@ -2894,9 +3073,10 @@ mod tests {
                     peer_device_name: None,
                 },
             ],
+            send_share: Default::default(),
             interception: None,
         };
-        let json = super::snapshot_json(&snapshot, &[]);
+        let json = super::snapshot_json(&mut snapshot, &[]);
         assert!(
             json.contains("\"networkAsnOrg\":\"GOOGLE - Google LLC\""),
             "path should carry its ASN org name: {json}"
@@ -2935,7 +3115,7 @@ mod tests {
         // Wi-Fi, but summaries[0] is the Wi-Fi summary). A path
         // with no bind address (peer relay, unbound dial) carries
         // an explicit null, never an invented address.
-        let snapshot = AndroidSessionSnapshot {
+        let mut snapshot = AndroidSessionSnapshot {
             state: "connected".to_owned(),
             server_address: "example.test:443".to_owned(),
             active_transport: "QUIC".to_owned(),
@@ -2968,9 +3148,10 @@ mod tests {
                     ..Default::default()
                 },
             ],
+            send_share: Default::default(),
             interception: None,
         };
-        let json = super::snapshot_json(&snapshot, &[]);
+        let json = super::snapshot_json(&mut snapshot, &[]);
         assert!(
             json.contains("\"bindAddress\":\"192.0.0.4\""),
             "cellular row should carry its bind address: {json}"
@@ -2999,7 +3180,7 @@ mod tests {
         let relay_stats = Arc::new(PeerShareRelayStats::default());
         relay_stats.counters_for_consumer("consumer-a", Some("Pixel 6a".to_owned()));
         relay_stats.counters_for_consumer("consumer-b", None);
-        let snapshot = AndroidSessionSnapshot {
+        let mut snapshot = AndroidSessionSnapshot {
             state: "connected".to_owned(),
             server_address: "example.test:443".to_owned(),
             active_transport: "PeerRelay".to_owned(),
@@ -3037,9 +3218,10 @@ mod tests {
                 leg_id: None,
                 peer_device_name: Some("Pixel 7a".to_owned()),
             }],
+            send_share: Default::default(),
             interception: None,
         };
-        let json = super::snapshot_json(&snapshot, &[]);
+        let json = super::snapshot_json(&mut snapshot, &[]);
         assert!(
             json.contains("\"peerDeviceName\":\"Pixel 7a\""),
             "relay path should carry its provider name: {json}"
@@ -3270,6 +3452,7 @@ mod tests {
             last_error: None,
             peer_share_error: None,
             path_stats,
+            send_share: Default::default(),
             interception: None,
         }
     }
@@ -3512,11 +3695,11 @@ mod tests {
         let grade = bonded_core::grade::grade_path_detailed(&samples)
             .expect("samples should grade");
         assert_eq!(grade.total, 100);
-        let snapshot = grade_test_snapshot(vec![
+        let mut snapshot = grade_test_snapshot(vec![
             grade_test_stat(Some(0), None, None, 40, 0),
             grade_test_stat(None, Some(7), Some("abcdef12"), 300, 0),
         ]);
-        let json = super::snapshot_json(&snapshot, &[Some(grade), None]);
+        let json = super::snapshot_json(&mut snapshot, &[Some(grade), None]);
         assert!(
             json.contains(
                 "\"grade\":{\"total\":100,\"letter\":\"A\",\"latencyScore\":100,\
@@ -3534,6 +3717,166 @@ mod tests {
             json.contains("\"peerDeviceName\":null"),
             "existing path fields missing: {json}"
         );
+    }
+
+    // ── Send share (4.120) ──────────────────────────────────────────
+
+    #[test]
+    fn send_share_window_empty_is_all_none() {
+        use super::SendShareWindow;
+        let mut window = SendShareWindow::default();
+        assert_eq!(window.shares(1_000, 2), vec![None, None]);
+    }
+
+    #[test]
+    fn send_share_window_single_leg_is_100() {
+        use super::SendShareWindow;
+        let mut window = SendShareWindow::default();
+        window.record(1_000, 500, &[0]);
+        assert_eq!(window.shares(1_000, 1), vec![Some(100)]);
+    }
+
+    #[test]
+    fn send_share_window_two_leg_split() {
+        use super::SendShareWindow;
+        let mut window = SendShareWindow::default();
+        window.record(1_000, 700, &[0]);
+        window.record(1_000, 300, &[1]);
+        assert_eq!(window.shares(1_000, 2), vec![Some(70), Some(30)]);
+    }
+
+    #[test]
+    fn send_share_window_redundant_counts_session_once() {
+        use super::SendShareWindow;
+        let mut window = SendShareWindow::default();
+        // One packet, copied on both legs: the session total is
+        // 100 (counted once) while each leg carries 100.
+        window.record(1_000, 100, &[0, 1]);
+        assert_eq!(window.shares(1_000, 2), vec![Some(100), Some(100)]);
+        // Mixed: 100 redundant + 100 on leg 0 only -> session
+        // 200, leg 0 200, leg 1 100.
+        window.record(1_000, 100, &[0]);
+        assert_eq!(window.shares(1_000, 2), vec![Some(100), Some(50)]);
+    }
+
+    #[test]
+    fn send_share_window_failed_send_never_recorded() {
+        use super::SendShareWindow;
+        let mut window = SendShareWindow::default();
+        // A packet nobody carried contributes nothing — neither
+        // to the session total nor to any leg.
+        window.record(1_000, 500, &[]);
+        assert_eq!(window.shares(1_000, 2), vec![None, None]);
+        window.record(1_000, 100, &[0]);
+        assert_eq!(window.shares(1_000, 2), vec![Some(100), Some(0)]);
+        window.record(1_000, 500, &[]);
+        assert_eq!(window.shares(1_000, 2), vec![Some(100), Some(0)]);
+    }
+
+    #[test]
+    fn send_share_window_prunes_buckets_older_than_10s() {
+        use super::SendShareWindow;
+        let mut window = SendShareWindow::default();
+        window.record(1_000, 700, &[0]);
+        window.record(1_005, 300, &[1]);
+        // At t=1009 both seconds are inside the 10 s window.
+        assert_eq!(window.shares(1_009, 2), vec![Some(70), Some(30)]);
+        // At t=1010 the t=1000 bucket is exactly 10 s old and
+        // leaves the window; the t=1005 bucket stays.
+        assert_eq!(window.shares(1_010, 2), vec![Some(0), Some(100)]);
+        // At t=1015 the t=1005 bucket is 10 s old too: the
+        // window is empty and every share is None again.
+        assert_eq!(window.shares(1_015, 2), vec![None, None]);
+    }
+
+    #[test]
+    fn send_share_window_reset_clears() {
+        use super::SendShareWindow;
+        let mut window = SendShareWindow::default();
+        window.record(1_000, 700, &[0]);
+        window.record(1_000, 300, &[1]);
+        assert_eq!(window.shares(1_000, 2), vec![Some(70), Some(30)]);
+        window.reset();
+        assert_eq!(window.shares(1_000, 2), vec![None, None]);
+    }
+
+    #[test]
+    fn snapshot_json_carries_sent_share_10s() {
+        use super::unix_now_secs;
+        // Fed with the live clock (the window is stamped in
+        // whole seconds and snapshot_json reads it at build
+        // time, so a record made now is inside the window).
+        let now = unix_now_secs();
+        let mut snapshot = grade_test_snapshot(vec![
+            grade_test_stat(Some(0), None, None, 40, 0),
+            grade_test_stat(None, Some(7), Some("abcdef12"), 300, 0),
+        ]);
+        snapshot.send_share.record(now, 700, &[0]);
+        snapshot.send_share.record(now, 300, &[1]);
+        let json = super::snapshot_json(&mut snapshot, &[]);
+        assert!(
+            json.contains("\"sentShare10s\":70"),
+            "leg 0 share missing or wrong: {json}"
+        );
+        assert!(
+            json.contains("\"sentShare10s\":30"),
+            "leg 1 share missing or wrong: {json}"
+        );
+        // Idle: a fresh window serializes explicit nulls, never
+        // an invented share.
+        let mut idle = grade_test_snapshot(vec![
+            grade_test_stat(Some(0), None, None, 40, 0),
+            grade_test_stat(None, Some(7), Some("abcdef12"), 300, 0),
+        ]);
+        let idle_json = super::snapshot_json(&mut idle, &[]);
+        assert_eq!(
+            idle_json.matches("\"sentShare10s\":null").count(),
+            2,
+            "idle paths should carry null shares: {idle_json}"
+        );
+    }
+
+    #[test]
+    fn note_outbound_sent_feeds_only_successful_sends() {
+        use super::{AndroidSessionSink, SessionGrades, SessionWakeupStats};
+        use bonded_client::session_runtime::SessionLoopSink;
+        use std::collections::VecDeque;
+        use std::sync::{Arc, Mutex};
+        // The sink level: `note_outbound_sent` feeds the window
+        // exactly the `sent_indices` it is given, and a
+        // send that reached no path (empty indices) records
+        // nothing — the session total in the window stays the
+        // bytes actually sent, so the shares keep summing to
+        // ~100%.
+        let snapshot = Arc::new(Mutex::new(grade_test_snapshot(vec![
+            grade_test_stat(Some(0), None, None, 40, 0),
+            grade_test_stat(Some(1), None, None, 40, 0),
+        ])));
+        let sink = AndroidSessionSink {
+            snapshot: Arc::clone(&snapshot),
+            grades: Arc::new(Mutex::new(SessionGrades::new())),
+            inbound_queue: Arc::new(Mutex::new(VecDeque::new())),
+            wakeup_stats: Arc::new(SessionWakeupStats::default()),
+        };
+        sink.note_outbound_sent(700, &[0]);
+        sink.note_outbound_sent(300, &[1]);
+        sink.note_outbound_sent(999, &[]);
+        let shares = snapshot
+            .lock()
+            .expect("snapshot lock poisoned")
+            .send_share
+            .shares(super::unix_now_secs(), 2);
+        assert_eq!(shares, vec![Some(70), Some(30)]);
+        // A redundant copy credits both legs but the session
+        // total once: 700+300+1000 = 2000 session, leg 0 1700,
+        // leg 1 1300.
+        sink.note_outbound_sent(1_000, &[0, 1]);
+        let shares = snapshot
+            .lock()
+            .expect("snapshot lock poisoned")
+            .send_share
+            .shares(super::unix_now_secs(), 2);
+        assert_eq!(shares, vec![Some(85), Some(65)]);
     }
 
     use super::{
