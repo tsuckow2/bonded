@@ -1090,6 +1090,7 @@ class _PathRow extends StatelessWidget {
                     ?bindAddress,
                     path.kind,
                     formatSendShare(path.sentShare10s),
+                    formatLossRate(path.retransRate10s),
                     if (path.lastRttMs > 0) '${path.lastRttMs} ms',
                     'loss ${path.lossDisplay}',
                     '↓ ${_bytes(path.inboundBytes)} · ↑ ${_bytes(path.outboundBytes)}',
@@ -1308,6 +1309,7 @@ class _PeerRow extends StatelessWidget {
                     [
                       path.kind,
                       formatSendShare(path.sentShare10s),
+                      formatLossRate(path.retransRate10s),
                       if (path.lastRttMs > 0) '${path.lastRttMs} ms',
                       'loss ${path.lossDisplay}',
                       '↓ ${_PathRow._bytes(path.inboundBytes)} · ↑ ${_PathRow._bytes(path.outboundBytes)}',

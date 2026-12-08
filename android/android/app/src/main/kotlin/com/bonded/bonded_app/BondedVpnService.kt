@@ -206,6 +206,22 @@ data class SessionPathStat(
          * once, so a redundant leg reads ~100 and shares sum to
          * ~100 in non-redundant modes. */
         val sentShare10s: Int? = null,
+        /** TCP retransmitted / data segments sent on this path's
+         * connection (TCP_INFO `tcpi_total_retrans` /
+         * `tcpi_data_segs_out`, cumulative). Null when the
+         * transport has no TCP socket to read (QUIC, WireGuard)
+         * or the kernel does not expose the counters; a re-dialed
+         * path restarts from zero. */
+        val tcpRetransSegments: Long? = null,
+        val tcpDataSegments: Long? = null,
+        /** This path's TCP retransmit rate over the rolling 10 s
+         * window (4.121 slice 3), as a fraction 0–1 — NOT an
+         * integer percent: the grade/adaptive thresholds live at
+         * 0.1%/2%/5%/10%, so an int percent cannot show them.
+         * Null while the window holds no first transmissions for
+         * this path (idle, or a leg that cannot observe TCP
+         * retransmits). */
+        val retransRate10s: Double? = null,
 )
 
 /** Parse one path's grade object (4.117 slice 2). Null when the
@@ -304,6 +320,15 @@ internal fun parseSessionPaths(array: JSONArray?): List<SessionPathStat> {
                         sentShare10s =
                                 if (item.isNull("sentShare10s")) null
                                 else item.optInt("sentShare10s", 0),
+                        tcpRetransSegments =
+                                if (item.isNull("tcpRetransSegments")) null
+                                else item.optLong("tcpRetransSegments", 0),
+                        tcpDataSegments =
+                                if (item.isNull("tcpDataSegments")) null
+                                else item.optLong("tcpDataSegments", 0),
+                        retransRate10s =
+                                if (item.isNull("retransRate10s")) null
+                                else item.optDouble("retransRate10s", 0.0),
                 )
         )
     }
@@ -384,6 +409,9 @@ internal fun sessionPathStatToMap(path: SessionPathStat): Map<String, Any?> =
                 "quicSentPackets" to path.quicSentPackets,
                 "grade" to path.grade?.let(::sessionPathGradeToMap),
                 "sentShare10s" to path.sentShare10s,
+                "tcpRetransSegments" to path.tcpRetransSegments,
+                "tcpDataSegments" to path.tcpDataSegments,
+                "retransRate10s" to path.retransRate10s,
         )
 
 /** Serialize one per-served-peer stat for the Dart side (4.91).

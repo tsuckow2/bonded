@@ -326,6 +326,127 @@ impl SendShareWindow {
     }
 }
 
+/// One second's worth of TCP retransmit deltas for the retransmit
+/// window: per-path (retransmitted segments, data segments sent)
+/// deltas by transport vec index.
+#[derive(Clone, Debug, Default)]
+struct RetransmitBucket {
+    second: u64,
+    per_path: Vec<(u64, u64)>,
+}
+
+/// Per-path TCP retransmit rate over a rolling window (4.121 slice
+/// 3): retransmitted segments over first transmissions
+/// (`data_segs_out - total_retrans`, because `tcpi_data_segs_out`
+/// includes retransmissions) in the last 10 s, per path. TCP legs
+/// only — QUIC legs never record, so they read `None`, never a
+/// fabricated 0.
+///
+/// Pure time-injected state like [`SendShareWindow`]: `record` /
+/// `rates` take the current second explicitly, so the unit tests
+/// run on a deterministic clock. `record` prunes on write and
+/// `rates` prunes on read, so the deque holds at most one bucket
+/// per second inside the window and rates decay within
+/// [`Self::WINDOW_SECS`] of traffic stopping.
+///
+/// A tick's deltas always satisfy retransmitted <= sent (every
+/// retransmission is also a data segment sent; first transmissions
+/// only add to sent), so the summed denominator never underflows
+/// — a zero first-transmission sum means the window holds no first
+/// transmissions for that path, and the rate is `None`.
+#[derive(Clone, Debug, Default)]
+struct RetransmitWindow {
+    buckets: VecDeque<RetransmitBucket>,
+}
+
+impl RetransmitWindow {
+    /// Rolling window length, in seconds (4.121 slice 3).
+    const WINDOW_SECS: u64 = 10;
+
+    /// Record one tick's TCP deltas for the path at vec `index`.
+    /// A tick with no traffic (both deltas zero) records nothing.
+    fn record(&mut self, now_secs: u64, index: usize, retrans_delta: u64, segs_delta: u64) {
+        if retrans_delta == 0 && segs_delta == 0 {
+            return;
+        }
+        self.prune(now_secs);
+        // Buckets are appended in non-decreasing time order; a
+        // record stamped older than the last bucket (clock step)
+        // still lands in its own new bucket — the sums below are
+        // order-independent, so attribution stays correct.
+        let needs_new = match self.buckets.back() {
+            Some(bucket) => bucket.second != now_secs,
+            None => true,
+        };
+        if needs_new {
+            self.buckets.push_back(RetransmitBucket {
+                second: now_secs,
+                per_path: Vec::new(),
+            });
+        }
+        let bucket = self
+            .buckets
+            .back_mut()
+            .expect("retransmit bucket just pushed");
+        if index >= bucket.per_path.len() {
+            bucket.per_path.resize(index + 1, (0, 0));
+        }
+        let entry = &mut bucket.per_path[index];
+        entry.0 = entry.0.saturating_add(retrans_delta);
+        entry.1 = entry.1.saturating_add(segs_delta);
+    }
+
+    /// Per-path retransmit rates (fraction 0–1, NOT integer
+    /// percent: the grade/adaptive thresholds live at 0.1%/2%/5%/
+    /// 10%) in transport vec-index order, or `None` per path while
+    /// the window holds no first transmissions for it (idle, or a
+    /// leg that cannot observe TCP retransmits). A path with
+    /// traffic but no retransmits in the window reads `Some(0.0)`.
+    /// Prunes stale buckets first, so this is fresh at every call.
+    fn rates(&mut self, now_secs: u64, count: usize) -> Vec<Option<f64>> {
+        self.prune(now_secs);
+        let mut per_path = vec![(0u64, 0u64); count];
+        for bucket in &self.buckets {
+            for (index, (retrans, segs)) in bucket.per_path.iter().enumerate() {
+                if index < count {
+                    per_path[index].0 = per_path[index].0.saturating_add(*retrans);
+                    per_path[index].1 = per_path[index].1.saturating_add(*segs);
+                }
+            }
+        }
+        per_path
+            .iter()
+            .map(|(retrans, segs)| {
+                let first = segs.checked_sub(*retrans)?;
+                if first > 0 {
+                    Some(*retrans as f64 / first as f64)
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    /// Drop all recorded deltas (structural change: leg re-dial,
+    /// retire, or add — the old window's per-index attribution
+    /// belongs to the old transport set).
+    fn reset(&mut self) {
+        self.buckets.clear();
+    }
+
+    /// Drop buckets at least [`Self::WINDOW_SECS`] old: a bucket
+    /// stamped `second` covers `[second, second + 1)` and leaves
+    /// the window once `now_secs - second >= WINDOW_SECS`.
+    fn prune(&mut self, now_secs: u64) {
+        while let Some(bucket) = self.buckets.front() {
+            if now_secs.saturating_sub(bucket.second) < Self::WINDOW_SECS {
+                break;
+            }
+            self.buckets.pop_front();
+        }
+    }
+}
+
 /// Build the per-transport signals for one packet's pin decision
 /// (4.52): RTT from the last heartbeat pong (0 = none measured yet),
 /// the transport loss rate from the cumulative counters — QUIC
@@ -874,10 +995,11 @@ impl SessionLoopSink for AndroidSessionSink {
         // without this the snapshot's wire bytes would go stale
         // between republishes. Rows are in transport-vec order,
         // matching `transports`.
+        let now_secs = unix_now_secs();
         update_snapshot(&self.snapshot, |session_snapshot| {
             for (index, transport) in transports.iter().enumerate() {
+                let wire = transport.wire_stats();
                 if let Some(stat) = session_snapshot.path_stats.get_mut(index) {
-                    let wire = transport.wire_stats();
                     stat.wire_tx_bytes = wire.and_then(|stats| stats.tx_bytes);
                     stat.wire_rx_bytes = wire.and_then(|stats| stats.rx_bytes);
                     stat.quic_ping_frames = wire.map(|stats| stats.ping_frames_tx);
@@ -889,6 +1011,18 @@ impl SessionLoopSink for AndroidSessionSink {
                     stat.tcp_data_segments =
                         wire.and_then(|stats| stats.tcp_data_segments);
                 }
+                // Retransmit window (4.121 slice 3): delta this
+                // path's cumulative TCP counters into the current
+                // second's bucket, so `snapshot_json` can report a
+                // rolling 10 s retransmit rate per path. QUIC legs
+                // read `None` here and never feed the window.
+                let current = wire.and_then(|stats| {
+                    match (stats.tcp_retrans_segments, stats.tcp_data_segments) {
+                        (Some(retrans), Some(segs)) => Some((retrans, segs)),
+                        _ => None,
+                    }
+                });
+                session_snapshot.record_tcp_counters(index, now_secs, current);
             }
         });
     }
@@ -1212,11 +1346,61 @@ struct AndroidSessionSnapshot {
     /// and reset by [`publish_path_stats`] on structural change.
     /// Read at serialization time by [`snapshot_json`].
     send_share: SendShareWindow,
+    /// Rolling per-path TCP retransmit window (4.121 slice 3):
+    /// per-second (retransmitted, sent) segment deltas over the
+    /// last 10 s, fed by `refresh_wire_stats` via
+    /// [`AndroidSessionSnapshot::record_tcp_counters`] and reset by
+    /// [`publish_path_stats`] on structural change. Read at
+    /// serialization time by [`snapshot_json`].
+    retransmit: RetransmitWindow,
+    /// Previous cumulative TCP counters per transport vec index,
+    /// for the deltas `refresh_wire_stats` feeds into
+    /// `retransmit`. `None` per index while unmeasured (QUIC legs
+    /// never populate) or before the first tick; cleared by
+    /// [`publish_path_stats`] with the window, so a structural
+    /// change cannot delta a new leg against an old leg's base.
+    prev_tcp: Vec<Option<(u64, u64)>>,
     /// The most recent server-identity failure (possible interception)
     /// seen while establishing or re-dialing this session, if any. The
     /// app surfaces it as a dedicated warning naming the connection
     /// that presented the unverifiable credentials.
     interception: Option<InterceptionRecord>,
+}
+
+impl AndroidSessionSnapshot {
+    /// Feed one path's cumulative TCP counters for this tick into
+    /// the retransmit window (4.121 slice 3). Called by
+    /// `refresh_wire_stats` once per worker tick per path, with the
+    /// live counters (`None` while the transport cannot measure
+    /// them — QUIC, WireGuard — or the kernel does not expose
+    /// them). The first tick for a path only baselines (no delta
+    /// known yet); a counter reset (a re-dialed path restarts from
+    /// zero) saturates to a zero delta and re-baselines, never a
+    /// negative one; a path whose counters go unmeasured clears its
+    /// baseline, so a later measurement cannot delta against a
+    /// stale base. A tick with no traffic records nothing.
+    fn record_tcp_counters(&mut self, index: usize, now_secs: u64, current: Option<(u64, u64)>) {
+        if index >= self.prev_tcp.len() {
+            self.prev_tcp.resize(index + 1, None);
+        }
+        match (self.prev_tcp[index], current) {
+            (Some((prev_retrans, prev_segs)), Some((retrans, segs))) => {
+                self.retransmit.record(
+                    now_secs,
+                    index,
+                    retrans.saturating_sub(prev_retrans),
+                    segs.saturating_sub(prev_segs),
+                );
+                self.prev_tcp[index] = Some((retrans, segs));
+            }
+            (None, Some(current)) => {
+                self.prev_tcp[index] = Some(current);
+            }
+            (_, None) => {
+                self.prev_tcp[index] = None;
+            }
+        }
+    }
 }
 
 /// A server-identity verification failure attributed to a connection.
@@ -1288,8 +1472,9 @@ struct AndroidPathStat {
     /// `tcp_data_segments - tcp_retrans_segments`, because
     /// `tcpi_data_segs_out` includes retransmissions. Read live
     /// from the transport like the wire bytes; a re-dialed path
-    /// restarts from zero. NOT in the Dart snapshot JSON yet —
-    /// the UI slice for retransmit display adds it then.
+    /// restarts from zero. Carried in the Dart snapshot JSON as
+    /// `tcpRetransSegments` / `tcpDataSegments` (4.121 slice 3),
+    /// alongside the windowed `retransRate10s`.
     tcp_retrans_segments: Option<u64>,
     tcp_data_segments: Option<u64>,
     /// Most recent heartbeat RTT in ms (0 = none measured yet). All
@@ -1477,6 +1662,16 @@ fn snapshot_json(
         let sent_share = snapshot
             .send_share
             .shares(unix_now_secs(), snapshot.path_stats.len());
+        // Per-path TCP retransmit rate (4.121 slice 3): a JSON
+        // fraction 0–1 over the rolling 10 s window, computed
+        // fresh at serialization time like the send share — NOT an
+        // integer percent, because the grade/adaptive thresholds
+        // live at 0.1%/2%/5%/10% and an int percent cannot show
+        // them. `null` per path while the window holds no first
+        // transmissions for it.
+        let retrans_rates = snapshot
+            .retransmit
+            .rates(unix_now_secs(), snapshot.path_stats.len());
         snapshot
         .path_stats
         .iter()
@@ -1561,8 +1756,27 @@ fn snapshot_json(
                 .flatten()
                 .map(|share| share.to_string())
                 .unwrap_or_else(|| "null".to_owned());
+            // TCP retransmit counters + windowed rate (4.121 slice
+            // 3): the counters are cumulative, `null` when
+            // unmeasured; the rate is the fraction from the window
+            // computed above, `null` while it holds no first
+            // transmissions for this path.
+            let tcp_retrans_segments = stat
+                .tcp_retrans_segments
+                .map(|segments| segments.to_string())
+                .unwrap_or_else(|| "null".to_owned());
+            let tcp_data_segments = stat
+                .tcp_data_segments
+                .map(|segments| segments.to_string())
+                .unwrap_or_else(|| "null".to_owned());
+            let retrans_rate_json = retrans_rates
+                .get(index)
+                .copied()
+                .flatten()
+                .map(|rate| rate.to_string())
+                .unwrap_or_else(|| "null".to_owned());
             format!(
-                "{{\"pathIndex\":{},\"kind\":\"{}\",\"active\":{},\"paused\":{},\"outboundBytes\":{},\"inboundBytes\":{},\"wireTxBytes\":{},\"wireRxBytes\":{},\"quicPingFrames\":{},\"quicLostPackets\":{},\"quicLostBytes\":{},\"quicSentPackets\":{},\"lastRttMs\":{},\"serverSeenAddress\":{},\"bindAddress\":{},\"networkAsnOrg\":{},\"networkPtr\":{},\"peerId\":{},\"peerDeviceName\":{},\"grade\":{},\"sentShare10s\":{}}}",
+                "{{\"pathIndex\":{},\"kind\":\"{}\",\"active\":{},\"paused\":{},\"outboundBytes\":{},\"inboundBytes\":{},\"wireTxBytes\":{},\"wireRxBytes\":{},\"quicPingFrames\":{},\"quicLostPackets\":{},\"quicLostBytes\":{},\"quicSentPackets\":{},\"tcpRetransSegments\":{},\"tcpDataSegments\":{},\"retransRate10s\":{},\"lastRttMs\":{},\"serverSeenAddress\":{},\"bindAddress\":{},\"networkAsnOrg\":{},\"networkPtr\":{},\"peerId\":{},\"peerDeviceName\":{},\"grade\":{},\"sentShare10s\":{}}}",
                 path_index,
                 escape_json(&stat.kind),
                 stat.active,
@@ -1575,6 +1789,9 @@ fn snapshot_json(
                 quic_lost_packets,
                 quic_lost_bytes,
                 quic_sent_packets,
+                tcp_retrans_segments,
+                tcp_data_segments,
+                retrans_rate_json,
                 stat.last_rtt_ms,
                 server_seen,
                 bind_address,
@@ -1849,8 +2066,13 @@ fn publish_path_stats(
         // attribution belongs to the old set, so reset it rather
         // than carry stale bytes onto the new legs. Publish only
         // runs on structural changes, never on the heartbeat tick,
-        // so this cannot wipe a live window mid-flow.
+        // so this cannot wipe a live window mid-flow. The
+        // retransmit window (4.121 slice 3) resets with it, and
+        // its per-path counter baselines clear too, so the next
+        // tick cannot delta a new leg against an old leg's base.
         session_snapshot.send_share.reset();
+        session_snapshot.retransmit.reset();
+        session_snapshot.prev_tcp.clear();
         let previous = std::mem::take(&mut session_snapshot.path_stats);
         session_snapshot.path_stats = transports
             .iter()
@@ -2089,6 +2311,8 @@ fn start_session(
         peer_share_error: None,
         path_stats: Vec::new(),
         send_share: SendShareWindow::default(),
+        retransmit: RetransmitWindow::default(),
+        prev_tcp: Vec::new(),
         interception: None,
     }));
 
@@ -3002,6 +3226,8 @@ mod tests {
                 },
             ],
             send_share: Default::default(),
+            retransmit: Default::default(),
+            prev_tcp: Vec::new(),
             interception: None,
         };
         let json = super::snapshot_json(&mut snapshot, &[]);
@@ -3129,6 +3355,8 @@ mod tests {
                 },
             ],
             send_share: Default::default(),
+            retransmit: Default::default(),
+            prev_tcp: Vec::new(),
             interception: None,
         };
         let json = super::snapshot_json(&mut snapshot, &[]);
@@ -3204,6 +3432,8 @@ mod tests {
                 },
             ],
             send_share: Default::default(),
+            retransmit: Default::default(),
+            prev_tcp: Vec::new(),
             interception: None,
         };
         let json = super::snapshot_json(&mut snapshot, &[]);
@@ -3276,6 +3506,8 @@ mod tests {
                 peer_device_name: Some("Pixel 7a".to_owned()),
             }],
             send_share: Default::default(),
+            retransmit: Default::default(),
+            prev_tcp: Vec::new(),
             interception: None,
         };
         let json = super::snapshot_json(&mut snapshot, &[]);
@@ -3512,6 +3744,8 @@ mod tests {
             peer_share_error: None,
             path_stats,
             send_share: Default::default(),
+            retransmit: Default::default(),
+            prev_tcp: Vec::new(),
             interception: None,
         }
     }
@@ -3944,6 +4178,183 @@ mod tests {
             idle_json.matches("\"sentShare10s\":null").count(),
             2,
             "idle paths should carry null shares: {idle_json}"
+        );
+    }
+
+    // ── Retransmit window (4.121 slice 3) ───────────────────────
+
+    #[test]
+    fn retransmit_window_empty_is_all_none() {
+        use super::RetransmitWindow;
+        let mut window = RetransmitWindow::default();
+        assert_eq!(window.rates(1_000, 2), vec![None, None]);
+    }
+
+    #[test]
+    fn retransmit_window_known_deltas_give_expected_rate() {
+        use super::RetransmitWindow;
+        let mut window = RetransmitWindow::default();
+        // Leg 0: 25 retransmitted of 1025 sent -> 25 first
+        // transmissions short of 1025, rate 25/1000.
+        window.record(1_000, 0, 25, 1_025);
+        // Leg 1: traffic, no retransmits -> exactly 0.
+        window.record(1_000, 1, 0, 500);
+        // Leg 2 never records -> None.
+        assert_eq!(
+            window.rates(1_000, 3),
+            vec![Some(25.0 / 1000.0), Some(0.0), None]
+        );
+        // A second tick in the same window adds to the sums:
+        // leg 0 now 50 retransmitted of 2050 sent -> 50/2000.
+        window.record(1_001, 0, 25, 1_025);
+        assert_eq!(
+            window.rates(1_001, 3),
+            vec![Some(50.0 / 2000.0), Some(0.0), None]
+        );
+    }
+
+    #[test]
+    fn retransmit_window_zero_first_transmissions_is_none() {
+        use super::RetransmitWindow;
+        let mut window = RetransmitWindow::default();
+        // Every segment in the window was a retransmission: no
+        // first transmissions, so no rate — never 0 or infinity.
+        window.record(1_000, 0, 5, 5);
+        assert_eq!(window.rates(1_000, 1), vec![None]);
+    }
+
+    #[test]
+    fn retransmit_window_prunes_buckets_older_than_10s() {
+        use super::RetransmitWindow;
+        let mut window = RetransmitWindow::default();
+        window.record(1_000, 0, 10, 1_010);
+        window.record(1_005, 0, 10, 1_010);
+        // At t=1009 both seconds are inside the 10 s window:
+        // 20 retransmitted of 2020 sent -> 20/2000.
+        assert_eq!(window.rates(1_009, 1), vec![Some(20.0 / 2000.0)]);
+        // At t=1010 the t=1000 bucket is exactly 10 s old and
+        // leaves the window; the t=1005 bucket stays.
+        assert_eq!(window.rates(1_010, 1), vec![Some(10.0 / 1000.0)]);
+        // At t=1015 the t=1005 bucket is 10 s old too: the
+        // window is empty and the rate is None again.
+        assert_eq!(window.rates(1_015, 1), vec![None]);
+    }
+
+    #[test]
+    fn retransmit_window_reset_clears() {
+        use super::RetransmitWindow;
+        let mut window = RetransmitWindow::default();
+        window.record(1_000, 0, 25, 1_025);
+        assert_eq!(window.rates(1_000, 1), vec![Some(25.0 / 1000.0)]);
+        window.reset();
+        assert_eq!(window.rates(1_000, 1), vec![None]);
+    }
+
+    #[test]
+    fn record_tcp_counters_baselines_deltas_and_rebaselines() {
+        use super::unix_now_secs;
+        let now = unix_now_secs();
+        let mut snapshot = grade_test_snapshot(vec![
+            grade_test_stat(Some(0), None, None, 40, 0),
+            grade_test_stat(Some(1), None, None, 40, 0),
+        ]);
+        // First tick only baselines: no delta known yet, so no
+        // rate — never a rate computed against a zero base.
+        snapshot.record_tcp_counters(0, now, Some((100, 10_000)));
+        snapshot.record_tcp_counters(1, now, Some((0, 500)));
+        assert_eq!(
+            snapshot.retransmit.rates(now, 2),
+            vec![None, None]
+        );
+        // Second tick: leg 0 grew by (10, 1010) -> 10 first
+        // transmissions short of 1010, rate 10/1000; leg 1 grew
+        // by (0, 500) -> 0.
+        snapshot.record_tcp_counters(0, now, Some((110, 11_010)));
+        snapshot.record_tcp_counters(1, now, Some((0, 1_000)));
+        assert_eq!(
+            snapshot.retransmit.rates(now, 2),
+            vec![Some(10.0 / 1000.0), Some(0.0)]
+        );
+        // Counter reset (re-dial restarts from zero): the drop
+        // saturates to a zero delta and re-baselines — no
+        // negative rate, and the old base cannot leak into the
+        // next tick's delta.
+        snapshot.record_tcp_counters(0, now, Some((0, 0)));
+        assert_eq!(
+            snapshot.retransmit.rates(now, 2),
+            vec![Some(10.0 / 1000.0), Some(0.0)]
+        );
+        snapshot.record_tcp_counters(0, now, Some((20, 1_020)));
+        assert_eq!(
+            snapshot.retransmit.rates(now, 2),
+            vec![Some(30.0 / 2000.0), Some(0.0)]
+        );
+        // Unmeasured (QUIC leg, or the kernel stops exposing
+        // the counters) clears the baseline: a later measurement
+        // baselines again instead of deltas against the stale
+        // base.
+        snapshot.record_tcp_counters(0, now, None);
+        snapshot.record_tcp_counters(0, now, Some((1_000, 100_000)));
+        assert_eq!(
+            snapshot.retransmit.rates(now, 2),
+            vec![Some(30.0 / 2000.0), Some(0.0)]
+        );
+        snapshot.record_tcp_counters(0, now, Some((1_010, 101_010)));
+        assert_eq!(
+            snapshot.retransmit.rates(now, 2),
+            vec![Some(40.0 / 3000.0), Some(0.0)]
+        );
+    }
+
+    #[test]
+    fn snapshot_json_carries_tcp_retrans_fields() {
+        use super::unix_now_secs;
+        // Fed with the live clock (the window is stamped in
+        // whole seconds and snapshot_json reads it at build
+        // time, so a record made now is inside the window).
+        let now = unix_now_secs();
+        let mut snapshot = grade_test_snapshot(vec![
+            grade_test_stat(Some(0), None, None, 40, 0),
+            grade_test_stat(None, Some(7), Some("abcdef12"), 300, 0),
+        ]);
+        snapshot.path_stats[0].tcp_retrans_segments = Some(110);
+        snapshot.path_stats[0].tcp_data_segments = Some(11_010);
+        snapshot.record_tcp_counters(0, now, Some((100, 10_000)));
+        snapshot.record_tcp_counters(0, now, Some((110, 11_010)));
+        let json = super::snapshot_json(&mut snapshot, &[]);
+        assert!(
+            json.contains("\"tcpRetransSegments\":110"),
+            "cumulative retrans count missing or wrong: {json}"
+        );
+        assert!(
+            json.contains("\"tcpDataSegments\":11010"),
+            "cumulative data segments missing or wrong: {json}"
+        );
+        assert!(
+            json.contains("\"retransRate10s\":0.01"),
+            "windowed retransmit rate missing or wrong (10/1000): {json}"
+        );
+        // Idle / unmeasured: a fresh window and None counters
+        // serialize explicit nulls, never an invented rate.
+        let mut idle = grade_test_snapshot(vec![
+            grade_test_stat(Some(0), None, None, 40, 0),
+            grade_test_stat(None, Some(7), Some("abcdef12"), 300, 0),
+        ]);
+        let idle_json = super::snapshot_json(&mut idle, &[]);
+        assert_eq!(
+            idle_json.matches("\"tcpRetransSegments\":null").count(),
+            2,
+            "idle paths should carry null retrans counts: {idle_json}"
+        );
+        assert_eq!(
+            idle_json.matches("\"tcpDataSegments\":null").count(),
+            2,
+            "idle paths should carry null data segments: {idle_json}"
+        );
+        assert_eq!(
+            idle_json.matches("\"retransRate10s\":null").count(),
+            2,
+            "idle paths should carry null retrans rates: {idle_json}"
         );
     }
 

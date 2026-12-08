@@ -440,6 +440,128 @@ void main() {
     expect(formatSendShare(null), '— sent (10s)');
   });
 
+  test('PathStat reads its TCP retransmit fields, null when absent (4.121 slice 3)', () {
+    // The Rust window's per-path counters + windowed rate: the
+    // counters are cumulative, the rate a fraction 0–1 — and all
+    // three are null for unmeasured legs and old snapshots that
+    // predate the fields, never a fabricated 0.
+    final status = SessionStatus.fromMap(<String, dynamic>{
+      'state': 'connected',
+      'paths': <Map<String, dynamic>>[
+        <String, dynamic>{
+          'pathIndex': 0,
+          'kind': 'WebSocketTls',
+          'outboundBytes': 110,
+          'inboundBytes': 90,
+          'lastRttMs': 12,
+          'tcpRetransSegments': 110,
+          'tcpDataSegments': 11010,
+          'retransRate10s': 0.01,
+        },
+        <String, dynamic>{
+          'pathIndex': 1,
+          'kind': 'QUIC',
+          'outboundBytes': 0,
+          'inboundBytes': 0,
+          'lastRttMs': 0,
+          'tcpRetransSegments': null,
+          'tcpDataSegments': null,
+          'retransRate10s': null,
+        },
+        <String, dynamic>{
+          'pathIndex': 2,
+          'kind': 'WebSocketTls',
+          'outboundBytes': 0,
+          'inboundBytes': 0,
+          'lastRttMs': 0,
+        },
+      ],
+    });
+    expect(status.paths[0].tcpRetransSegments, 110);
+    expect(status.paths[0].tcpDataSegments, 11010);
+    expect(status.paths[0].retransRate10s, closeTo(0.01, 1e-9));
+    expect(status.paths[1].tcpRetransSegments, isNull);
+    expect(status.paths[1].tcpDataSegments, isNull);
+    expect(status.paths[1].retransRate10s, isNull);
+    expect(status.paths[2].tcpRetransSegments, isNull);
+    expect(status.paths[2].tcpDataSegments, isNull);
+    expect(status.paths[2].retransRate10s, isNull);
+  });
+
+  test('formatLossRate renders the loss token, em-dash when idle', () {
+    expect(formatLossRate(0.023), '2.3% lost (10s)');
+    expect(formatLossRate(0.001), '0.1% lost (10s)');
+    expect(formatLossRate(0), '0.0% lost (10s)');
+    expect(formatLossRate(null), '— lost (10s)');
+  });
+
+  test('session-wide lossRate includes TCP counters (4.121 slice 3)', () {
+    SessionStatus statusWith(List<Map<String, dynamic>> paths) {
+      return SessionStatus.fromMap(<String, dynamic>{
+        'state': 'connected',
+        'paths': paths,
+      });
+    }
+
+    // Mixed QUIC + TCP: QUIC 3/100, TCP 110 retransmitted of
+    // 11010 sent (10900 first) -> (3 + 110) / (100 + 10900).
+    final mixed = statusWith(<Map<String, dynamic>>[
+      <String, dynamic>{
+        'pathIndex': 0,
+        'kind': 'QUIC',
+        'quicLostPackets': 3,
+        'quicSentPackets': 100,
+      },
+      <String, dynamic>{
+        'pathIndex': 1,
+        'kind': 'WebSocketTls',
+        'tcpRetransSegments': 110,
+        'tcpDataSegments': 11010,
+      },
+    ]);
+    expect(mixed.lossRate, closeTo(113 / 11000, 1e-9));
+    expect(mixed.lossDisplay, '1.0%');
+
+    // TCP-only leg: 25 retransmitted of 1025 sent (1000 first).
+    final tcpOnly = statusWith(<Map<String, dynamic>>[
+      <String, dynamic>{
+        'pathIndex': 0,
+        'kind': 'WebSocketTls',
+        'tcpRetransSegments': 25,
+        'tcpDataSegments': 1025,
+      },
+    ]);
+    expect(tcpOnly.lossRate, closeTo(0.025, 1e-9));
+
+    // Degenerate TCP counters (every segment a retransmission:
+    // no first transmissions) contribute nothing — the session
+    // rate stays null, never 0 or infinity.
+    final degenerate = statusWith(<Map<String, dynamic>>[
+      <String, dynamic>{
+        'pathIndex': 0,
+        'kind': 'WebSocketTls',
+        'tcpRetransSegments': 100,
+        'tcpDataSegments': 100,
+      },
+    ]);
+    expect(degenerate.lossRate, isNull);
+
+    // QUIC wins when both pairs are present on one path (same
+    // preference as the core grade tracker — mixing would
+    // double-count): the TCP counters are ignored.
+    final both = statusWith(<Map<String, dynamic>>[
+      <String, dynamic>{
+        'pathIndex': 0,
+        'kind': 'QUIC',
+        'quicLostPackets': 3,
+        'quicSentPackets': 100,
+        'tcpRetransSegments': 110,
+        'tcpDataSegments': 11010,
+      },
+    ]);
+    expect(both.lossRate, closeTo(0.03, 1e-9));
+  });
+
   test('topSharePath is the max share, null when none is measured', () {
     SessionStatus statusWith(List<Map<String, dynamic>> paths) {
       return SessionStatus.fromMap(<String, dynamic>{

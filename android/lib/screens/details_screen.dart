@@ -129,6 +129,7 @@ class _DetailsScreenState extends State<DetailsScreen> {
                       [
                         path.kind,
                         formatSendShare(path.sentShare10s),
+                        formatLossRate(path.retransRate10s),
                         if (path.lastRttMs > 0) '${path.lastRttMs} ms',
                         '↓ ${_fmtBytes(path.inboundBytes)}',
                         '↑ ${_fmtBytes(path.outboundBytes)}',
@@ -255,6 +256,7 @@ class _DetailsScreenState extends State<DetailsScreen> {
         [
           path.kind,
           formatSendShare(path.sentShare10s),
+          formatLossRate(path.retransRate10s),
           if (path.lastRttMs > 0) '${path.lastRttMs} ms',
           '↓ ${_fmtBytes(path.inboundBytes)}',
           '↑ ${_fmtBytes(path.outboundBytes)}',

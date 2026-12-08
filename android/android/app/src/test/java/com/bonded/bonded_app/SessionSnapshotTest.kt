@@ -331,6 +331,80 @@ class SessionSnapshotTest {
     }
 
     @Test
+    fun parseSessionPathsAndForward_roundTripsTcpRetransFields() {
+        // 4.121 slice 3: the cumulative TCP counters and the
+        // windowed retransmit rate (a fraction 0–1, NOT an integer
+        // percent) must survive the Kotlin hop to Dart — parse
+        // reads them, the forward emits them under the same keys.
+        // A missing key or an explicit null both read as null,
+        // never a fabricated 0.
+        val paths =
+                parseSessionPaths(
+                        JSONArray(
+                                """[
+                                    {"pathIndex": 0, "kind": "WebSocketTls", "active": true,
+                                     "outboundBytes": 110, "inboundBytes": 90,
+                                     "lastRttMs": 12,
+                                     "tcpRetransSegments": 110, "tcpDataSegments": 11010,
+                                     "retransRate10s": 0.01},
+                                    {"pathIndex": 1, "kind": "QUIC", "active": false,
+                                     "outboundBytes": 0, "inboundBytes": 0,
+                                     "lastRttMs": 0,
+                                     "tcpRetransSegments": null, "tcpDataSegments": null,
+                                     "retransRate10s": null},
+                                    {"pathIndex": 2, "kind": "WebSocketTls", "active": false,
+                                     "outboundBytes": 0, "inboundBytes": 0,
+                                     "lastRttMs": 0}
+                                ]"""
+                        )
+                )
+        assertEquals(3, paths.size)
+        assertEquals(110L, paths[0].tcpRetransSegments)
+        assertEquals(11010L, paths[0].tcpDataSegments)
+        assertEquals(0.01, paths[0].retransRate10s!!, 1e-9)
+        assertNull(paths[1].tcpRetransSegments)
+        assertNull(paths[1].tcpDataSegments)
+        assertNull(paths[1].retransRate10s)
+        assertNull(paths[2].tcpRetransSegments)
+        assertNull(paths[2].tcpDataSegments)
+        assertNull(paths[2].retransRate10s)
+
+        val map0 = sessionPathStatToMap(paths[0])
+        assertEquals(110L, map0["tcpRetransSegments"])
+        assertEquals(11010L, map0["tcpDataSegments"])
+        assertEquals(0.01, map0["retransRate10s"] as Double, 1e-9)
+        assertNull(sessionPathStatToMap(paths[1])["tcpRetransSegments"])
+        assertNull(sessionPathStatToMap(paths[1])["tcpDataSegments"])
+        assertNull(sessionPathStatToMap(paths[1])["retransRate10s"])
+        assertNull(sessionPathStatToMap(paths[2])["tcpRetransSegments"])
+        assertNull(sessionPathStatToMap(paths[2])["tcpDataSegments"])
+        assertNull(sessionPathStatToMap(paths[2])["retransRate10s"])
+    }
+
+    @Test
+    fun sessionPathStatToMap_nullTcpRetransFields_forwardNull() {
+        // An unmeasured path (QUIC leg, or a snapshot that
+        // predates the counters) forwards all three fields as
+        // null, so Dart shows the em-dash token — never an
+        // invented 0% loss.
+        val map =
+                sessionPathStatToMap(
+                        SessionPathStat(
+                                pathIndex = 0,
+                                kind = "QUIC",
+                                active = false,
+                                outboundBytes = 0,
+                                inboundBytes = 0,
+                                lastRttMs = 0,
+                                serverSeenAddress = null,
+                        )
+                )
+        assertNull(map["tcpRetransSegments"])
+        assertNull(map["tcpDataSegments"])
+        assertNull(map["retransRate10s"])
+    }
+
+    @Test
     fun parseSessionPaths_ignoresStaleSentShareKey() {
         // Pinning test: the field is "sentShare10s" on the wire —
         // a fixture using any other key must NOT populate the

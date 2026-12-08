@@ -18,6 +18,18 @@ String formatSendShare(int? share) {
   return '$share% sent (10s)';
 }
 
+/// Display form of a path's windowed retransmit/loss rate (4.121
+/// slice 3): "2.3% lost (10s)" for a measured rate, "— lost (10s)"
+/// when the window holds no first transmissions (idle, or a leg
+/// that cannot observe retransmits). The rate is a fraction 0–1,
+/// rendered with one decimal like [PathStat.lossDisplay]. The
+/// single source both screens use, so the string can never drift
+/// between them.
+String formatLossRate(double? rate) {
+  if (rate == null) return '— lost (10s)';
+  return '${(rate * 100).toStringAsFixed(1)}% lost (10s)';
+}
+
 class PathStat {
   /// Supervisor path index; null for peer-relay transports.
   final int? pathIndex;
@@ -102,6 +114,23 @@ class PathStat {
   /// reads ~100 and shares sum to ~100 in non-redundant modes.
   final int? sentShare10s;
 
+  /// TCP retransmitted / data segments sent on this path's
+  /// connection (TCP_INFO `tcpi_total_retrans` /
+  /// `tcpi_data_segs_out`, cumulative). Null when the transport
+  /// has no TCP socket to read (QUIC, WireGuard) or the kernel
+  /// does not expose the counters; a re-dialed path restarts from
+  /// zero. Null also for snapshots from builds that predate the
+  /// field.
+  final int? tcpRetransSegments;
+  final int? tcpDataSegments;
+
+  /// This path's TCP retransmit rate over the rolling 10 s window
+  /// (4.121 slice 3), as a fraction 0–1 — NOT an integer percent:
+  /// the grade/adaptive thresholds live at 0.1%/2%/5%/10%. Null
+  /// while the window holds no first transmissions for this path
+  /// (idle, or a leg that cannot observe TCP retransmits).
+  final double? retransRate10s;
+
   const PathStat({
     required this.pathIndex,
     required this.kind,
@@ -123,6 +152,9 @@ class PathStat {
     this.quicSentPackets,
     this.grade,
     this.sentShare10s,
+    this.tcpRetransSegments,
+    this.tcpDataSegments,
+    this.retransRate10s,
   });
 
   factory PathStat.fromMap(Map<dynamic, dynamic> map) {
@@ -165,6 +197,9 @@ class PathStat {
         map['grade'] as Map<dynamic, dynamic>?,
       ),
       sentShare10s: (map['sentShare10s'] as num?)?.toInt(),
+      tcpRetransSegments: (map['tcpRetransSegments'] as num?)?.toInt(),
+      tcpDataSegments: (map['tcpDataSegments'] as num?)?.toInt(),
+      retransRate10s: (map['retransRate10s'] as num?)?.toDouble(),
     );
   }
 
@@ -465,7 +500,13 @@ class SessionStatus {
 
   /// Session-wide packet-loss rate: total lost / total sent over
   /// the paths that observe loss, or null when none do or nothing
-  /// has been sent yet.
+  /// has been sent yet. QUIC legs contribute lost/sent; TCP legs
+  /// (4.121 slice 3) contribute retransmitted segments over first
+  /// transmissions (`data - retrans`, because `tcpi_data_segs_out`
+  /// includes retransmissions). A path is one transport kind, so
+  /// at most one pair is set; when both are, QUIC wins (the same
+  /// preference as the core grade tracker — mixing the two would
+  /// double-count).
   double? get lossRate {
     var lost = 0;
     var sent = 0;
@@ -477,6 +518,17 @@ class SessionStatus {
         lost += l;
         sent += s;
         any = true;
+      } else {
+        final retrans = path.tcpRetransSegments;
+        final data = path.tcpDataSegments;
+        if (retrans != null && data != null) {
+          final first = data - retrans;
+          if (first > 0) {
+            lost += retrans;
+            sent += first;
+            any = true;
+          }
+        }
       }
     }
     if (!any || sent <= 0) return null;
