@@ -3064,6 +3064,7 @@ impl TcpRecentLossWindow {
     }
 }
 
+#[cfg(target_os = "linux")]
 /// Build the per-transport signals for one packet's pin decision
 /// on the Linux CLI (4.101): RTT from the heartbeat ping/pong
 /// round trip, loss from the counters in `wire_stats` — QUIC
