@@ -351,8 +351,12 @@ async fn transport_overhead_diagnostic_measures_fixed_payload() {
     let before = transport
         .wire_stats()
         .expect("naive tcp should measure wire bytes");
-    assert_eq!(before.tx_bytes, 0, "counters start at transport creation");
-    assert_eq!(before.rx_bytes, 0);
+    assert_eq!(
+        before.tx_bytes,
+        Some(0),
+        "counters start at transport creation"
+    );
+    assert_eq!(before.rx_bytes, Some(0));
 
     let header_len = SessionFrame {
         header: SessionHeader {
@@ -391,8 +395,16 @@ async fn transport_overhead_diagnostic_measures_fixed_payload() {
     let after = transport
         .wire_stats()
         .expect("naive tcp should measure wire bytes");
-    let wire_tx = after.tx_bytes - before.tx_bytes;
-    let wire_rx = after.rx_bytes - before.rx_bytes;
+    let before_tx = before
+        .tx_bytes
+        .expect("naive tcp should measure wire bytes");
+    let before_rx = before
+        .rx_bytes
+        .expect("naive tcp should measure wire bytes");
+    let after_tx = after.tx_bytes.expect("naive tcp should measure wire bytes");
+    let after_rx = after.rx_bytes.expect("naive tcp should measure wire bytes");
+    let wire_tx = after_tx - before_tx;
+    let wire_rx = after_rx - before_rx;
 
     // Exact framing: each frame costs its 4-byte length prefix plus
     // the session header on the wire; nothing else.

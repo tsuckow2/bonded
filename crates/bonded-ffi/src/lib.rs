@@ -856,8 +856,8 @@ impl SessionLoopSink for AndroidSessionSink {
             for (index, transport) in transports.iter().enumerate() {
                 if let Some(stat) = session_snapshot.path_stats.get_mut(index) {
                     let wire = transport.wire_stats();
-                    stat.wire_tx_bytes = wire.map(|stats| stats.tx_bytes);
-                    stat.wire_rx_bytes = wire.map(|stats| stats.rx_bytes);
+                    stat.wire_tx_bytes = wire.and_then(|stats| stats.tx_bytes);
+                    stat.wire_rx_bytes = wire.and_then(|stats| stats.rx_bytes);
                     stat.quic_ping_frames = wire.map(|stats| stats.ping_frames_tx);
                     stat.quic_lost_packets = wire.and_then(|stats| stats.quic_lost_packets);
                     stat.quic_lost_bytes = wire.and_then(|stats| stats.quic_lost_bytes);
@@ -1898,8 +1898,8 @@ fn publish_path_stats(
                     paused: prior.map(|stat| stat.paused).unwrap_or(false),
                     outbound_bytes: prior.map(|stat| stat.outbound_bytes).unwrap_or(0),
                     inbound_bytes: prior.map(|stat| stat.inbound_bytes).unwrap_or(0),
-                    wire_tx_bytes: wire.map(|stats| stats.tx_bytes),
-                    wire_rx_bytes: wire.map(|stats| stats.rx_bytes),
+                    wire_tx_bytes: wire.and_then(|stats| stats.tx_bytes),
+                    wire_rx_bytes: wire.and_then(|stats| stats.rx_bytes),
                     // QUIC keepalive PINGs per path (None when the
                     // transport cannot observe them, same rule as
                     // the wire bytes). Cumulative per connection;

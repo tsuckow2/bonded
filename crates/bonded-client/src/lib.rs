@@ -252,8 +252,10 @@ impl ClientTransport {
     }
 
     /// Socket byte counters for the overhead diagnostic, or None when
-    /// the transport cannot observe them (WebSocketTls today; see
-    /// [`bonded_core::transport::WireStats`]). Peer relays delegate to
+    /// the transport cannot observe them (see
+    /// [`bonded_core::transport::WireStats`]). WebSocketTls returns
+    /// `Some` with `None` bytes: it measures TCP retransmit counters
+    /// (4.121) but not wire bytes. Peer relays delegate to
     /// their inner QUIC transport's connection stats.
     pub fn wire_stats(&self) -> Option<bonded_core::transport::WireStats> {
         use bonded_core::transport::Transport as _;

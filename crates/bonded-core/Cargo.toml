@@ -23,3 +23,17 @@ toml.workspace = true
 quinn.workspace = true
 boringtun.workspace = true
 tracing.workspace = true
+# TCP_INFO (tcpi_total_retrans / tcpi_data_segs_out) for the TCP
+# retransmit counters (4.121 slice 1). Needs libc >= 0.2.190:
+# 0.2.183's tcp_info ends at tcpi_total_retrans.
+libc = "0.2"
+
+[dev-dependencies]
+# Test-only: self-signed certs for the TLS WebSocket variants
+# (ServerTls / Client-Rustls / ServerRoutedTls) in the
+# fd-reachability tests. Already in Cargo.lock via bonded-client.
+rcgen = "0.13"
+# Test-only: rustls needs a CryptoProvider for the TLS variants;
+# the core lib build has no provider feature enabled, so the test
+# binary enables `ring` here and installs it in the test helper.
+rustls = { version = "0.23", features = ["ring"] }

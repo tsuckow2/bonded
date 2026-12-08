@@ -38,6 +38,14 @@ impl<S> PrependedStream<S> {
             inner,
         }
     }
+
+    /// The wrapped stream, so callers that need the underlying socket
+    /// (e.g. the TCP_INFO retransmit read, 4.121) can reach it. The
+    /// replayed prefix is a read-side concern only; the socket is the
+    /// same one either way.
+    pub fn inner(&self) -> &S {
+        &self.inner
+    }
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for PrependedStream<S> {
@@ -105,15 +113,46 @@ pub enum TransportKind {
 /// - WireGuard: UDP datagram bytes sent/received on the socket
 ///   (WireGuard packets incl. handshake and keepalives; excludes
 ///   IP/UDP headers).
-/// - WebSocketTls: NOT measured (None). tokio-tungstenite owns the
-///   TCP+TLS stack behind a closed connector enum, so there is no hook
-///   at which socket bytes can be counted without reimplementing the
-///   client handshake; reporting message bytes as wire bytes would
-///   understate overhead (WS framing + TLS records excluded).
+/// - WebSocketTls: wire BYTES are NOT measured (None). tokio-tungstenite
+///   owns the TCP+TLS stack behind a closed connector enum, so there is
+///   no hook at which socket bytes can be counted without reimplementing
+///   the client handshake; reporting message bytes as wire bytes would
+///   understate overhead (WS framing + TLS records excluded). Its TCP
+///   retransmit counters ARE measured (4.121): the socket fd is
+///   reachable through `WebSocketStream::get_ref()`, so TCP_INFO works
+///   even though byte counting does not. This split is why `tx_bytes` /
+///   `rx_bytes` are `Option`: a transport may measure loss without
+///   measuring bytes, and the overhead diagnostic must never see a
+///   fabricated 0 in place of "unmeasured".
+///
+/// Loss counters, per transport:
+/// - QUIC: quinn `path.lost_packets` / `path.lost_bytes` /
+///   `path.sent_packets` — a lost QUIC packet is retransmitted by
+///   quinn, so `lost_packets` is effectively the retransmit count.
+///   The loss rate is lost / sent; no rate exists while sent is zero.
+/// - TCP (NaiveTcp, WebSocketTls): TCP_INFO `tcpi_total_retrans` /
+///   `tcpi_data_segs_out` (4.121), cumulative per connection.
+///   `tcpi_data_segs_out` INCLUDES retransmitted data segments (it
+///   counts every data segment `tcp_transmit_skb` sends, first
+///   transmissions and retransmissions alike — kernel commit
+///   "tcp: Add RFC4898 tcpEStatsPerfDataSegsOut/In", Martin KaFai Lau,
+///   2016-03-14: "they count segments sent/received containing a
+///   positive length data segment (that includes retransmission
+///   segments carrying data)"; the uapi header agrees,
+///   `TCP_NLA_DATA_SEGS_OUT, /* Data pkts sent including
+///   retransmission */`). So the first-transmission denominator for
+///   the retransmit rate is `data_segs_out - total_retrans`, not
+///   `data_segs_out` itself: rate = retrans / (sent - retrans).
+/// - WireGuard: no retransmits and boringtun counts no loss; loss
+///   stays QUIC-only there (4.49).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct WireStats {
-    pub tx_bytes: u64,
-    pub rx_bytes: u64,
+    /// Socket bytes, when the transport can observe them. `None`
+    /// means unmeasured (WebSocketTls), never zero-by-default: the
+    /// overhead diagnostic treats `None` as "cannot measure" and
+    /// must not see a fabricated 0.
+    pub tx_bytes: Option<u64>,
+    pub rx_bytes: Option<u64>,
     /// QUIC PING frames sent on this connection (quinn `frame_tx.ping`),
     /// cumulative like the byte counters. The 60 s keepalive PINGs are
     /// the transport's steady wakeup source; the battery profiler reads
@@ -124,15 +163,121 @@ pub struct WireStats {
     /// QUIC packets lost / bytes lost / packets sent on this connection
     /// (quinn `path.lost_packets` / `path.lost_bytes` /
     /// `path.sent_packets`), cumulative. `None` for transports that
-    /// cannot observe loss: only QUIC counts it — a lost QUIC packet
-    /// is retransmitted by quinn, so `lost_packets` is effectively the
-    /// retransmit count. TCP and WireGuard have no such counter, and
-    /// WebSocketTls reports no wire stats at all. The loss rate is
-    /// lost / sent; no rate exists while sent is zero.
+    /// cannot observe loss this way: only QUIC counts it.
     pub quic_lost_packets: Option<u64>,
     pub quic_lost_bytes: Option<u64>,
     pub quic_sent_packets: Option<u64>,
+    /// TCP retransmitted data segments / data segments sent on this
+    /// connection (TCP_INFO `tcpi_total_retrans` /
+    /// `tcpi_data_segs_out`), cumulative. `None` where the transport
+    /// has no TCP socket to read (QUIC, WireGuard) or the kernel does
+    /// not expose the counters. See the `tcpi_data_segs_out`
+    /// semantics note above: the denominator for the retransmit rate
+    /// is `tcp_data_segments - tcp_retrans_segments`.
+    pub tcp_retrans_segments: Option<u64>,
+    pub tcp_data_segments: Option<u64>,
 }
+
+/// Read the TCP retransmit counters for a socket fd via the
+/// `TCP_INFO` getsockopt: `(total_retrans, data_segs_out)`,
+/// cumulative for the life of the connection.
+///
+/// Linux + Android only. The kernel fills a `struct tcp_info` by
+/// offset, so this uses a local `#[repr(C)]` prefix of the kernel
+/// UAPI struct (through `tcpi_data_segs_out`) rather than
+/// `libc::tcp_info`: libc exposes that struct for glibc/musl Linux
+/// but NOT for Android (bionic), and the transports this serves run
+/// on Android phones. The prefix layout is byte-identical to
+/// libc 0.2.190's `tcp_info` up to `tcpi_data_segs_out` (the 7
+/// leading `u8`s plus the implicit padding byte match the kernel's
+/// 8th bitfield byte), and a Linux test cross-checks both structs
+/// against the same live socket. The getsockopt length the kernel
+/// writes back is checked: kernels older than the `data_segs_out`
+/// field (Linux 4.6+, RFC4898 counters) report a shorter struct,
+/// and then the counters are absent (`None`), not zero.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn tcp_info_retrans(fd: std::os::unix::io::RawFd) -> Option<(u64, u64)> {
+    /// Prefix of the kernel UAPI `struct tcp_info`
+    /// (`include/uapi/linux/tcp.h`), through `tcpi_data_segs_out`.
+    /// Fields past that point are never read and are omitted; the
+    /// kernel only fills up to the buffer length given.
+    #[repr(C)]
+    struct TcpInfoPrefix {
+        tcpi_state: u8,
+        tcpi_ca_state: u8,
+        tcpi_retransmits: u8,
+        tcpi_probes: u8,
+        tcpi_backoff: u8,
+        tcpi_options: u8,
+        /// Bitfields `tcpi_snd_wscale:4, tcpi_rcv_wscale:4`.
+        tcpi_snd_rcv_wscale: u8,
+        tcpi_rto: u32,
+        tcpi_ato: u32,
+        tcpi_snd_mss: u32,
+        tcpi_rcv_mss: u32,
+        tcpi_unacked: u32,
+        tcpi_sacked: u32,
+        tcpi_lost: u32,
+        tcpi_retrans: u32,
+        tcpi_fackets: u32,
+        tcpi_last_data_sent: u32,
+        tcpi_last_ack_sent: u32,
+        tcpi_last_data_recv: u32,
+        tcpi_last_ack_recv: u32,
+        tcpi_pmtu: u32,
+        tcpi_rcv_ssthresh: u32,
+        tcpi_rtt: u32,
+        tcpi_rttvar: u32,
+        tcpi_snd_ssthresh: u32,
+        tcpi_snd_cwnd: u32,
+        tcpi_advmss: u32,
+        tcpi_reordering: u32,
+        tcpi_rcv_rtt: u32,
+        tcpi_rcv_space: u32,
+        tcpi_total_retrans: u32,
+        tcpi_pacing_rate: u64,
+        tcpi_max_pacing_rate: u64,
+        tcpi_bytes_acked: u64,
+        tcpi_bytes_received: u64,
+        tcpi_segs_out: u32,
+        tcpi_segs_in: u32,
+        tcpi_notsent_bytes: u32,
+        tcpi_min_rtt: u32,
+        tcpi_data_segs_in: u32,
+        tcpi_data_segs_out: u32,
+    }
+
+    let mut info: TcpInfoPrefix = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<TcpInfoPrefix>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_INFO,
+            &mut info as *mut TcpInfoPrefix as *mut libc::c_void,
+            &mut len,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    // `data_segs_out` is the last field of the prefix; if the kernel
+    // wrote fewer bytes than its offset, the counter does not exist
+    // on this kernel — absent, not zero.
+    let needed =
+        std::mem::offset_of!(TcpInfoPrefix, tcpi_data_segs_out) + std::mem::size_of::<u32>();
+    if (len as usize) < needed {
+        return None;
+    }
+    Some((
+        info.tcpi_total_retrans as u64,
+        info.tcpi_data_segs_out as u64,
+    ))
+}
+
+/// Other targets have no TCP_INFO: call sites return `(None, None)`
+/// there (see the `#[cfg]` arms in each transport's `wire_stats`),
+/// never an error.
 
 #[async_trait]
 pub trait Transport: Send {
@@ -166,6 +311,37 @@ enum WebSocketStreamInner {
 
 pub struct WebSocketTlsTransport {
     stream: WebSocketStreamInner,
+}
+
+impl WebSocketStreamInner {
+    /// The underlying TCP socket fd, for the TCP_INFO retransmit
+    /// read (4.121). Every variant bottoms out at a `TcpStream`:
+    /// `Client` via `WebSocketStream::get_ref()` into
+    /// `MaybeTlsStream` (Plain is the socket; Rustls unwraps
+    /// `tokio_rustls::TlsStream::get_ref().0`), `Server` directly,
+    /// `ServerTls` via the server TLS stream's `get_ref().0`, and
+    /// the two routed variants via `PrependedStream::inner()`.
+    /// Linux + Android only; other targets have no TCP_INFO.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn socket_fd(&self) -> std::os::unix::io::RawFd {
+        use std::os::unix::io::AsRawFd;
+        match self {
+            WebSocketStreamInner::Client(stream) => match stream.get_ref() {
+                MaybeTlsStream::Plain(tcp) => tcp.as_raw_fd(),
+                MaybeTlsStream::Rustls(tls) => tls.get_ref().0.as_raw_fd(),
+                // `MaybeTlsStream` is `#[non_exhaustive]`; the only
+                // other variant is NativeTls, which is not compiled
+                // in (no native-tls feature on tokio-tungstenite).
+                _ => unreachable!("native-tls is not enabled"),
+            },
+            WebSocketStreamInner::Server(stream) => stream.get_ref().as_raw_fd(),
+            WebSocketStreamInner::ServerTls(stream) => stream.get_ref().get_ref().0.as_raw_fd(),
+            WebSocketStreamInner::ServerRoutedPlain(stream) => stream.get_ref().inner().as_raw_fd(),
+            WebSocketStreamInner::ServerRoutedTls(stream) => {
+                stream.get_ref().inner().get_ref().0.as_raw_fd()
+            }
+        }
+    }
 }
 
 impl NaiveTcpTransport {
@@ -372,15 +548,27 @@ impl Transport for NaiveTcpTransport {
     }
 
     fn wire_stats(&self) -> Option<WireStats> {
+        // TCP retransmit counters come straight from the kernel
+        // (TCP_INFO, 4.121); a failed read leaves them None, never 0.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let (tcp_retrans_segments, tcp_data_segments) = {
+            use std::os::unix::io::AsRawFd;
+            match tcp_info_retrans(self.stream.as_raw_fd()) {
+                Some((retrans, segs)) => (Some(retrans), Some(segs)),
+                None => (None, None),
+            }
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let (tcp_retrans_segments, tcp_data_segments) = (None, None);
         Some(WireStats {
-            tx_bytes: self.wire_tx_bytes,
-            rx_bytes: self.wire_rx_bytes,
+            tx_bytes: Some(self.wire_tx_bytes),
+            rx_bytes: Some(self.wire_rx_bytes),
             ping_frames_tx: 0,
-            // TCP retransmits exist in the kernel (TCP_INFO) but this
-            // transport does not read them; loss is QUIC-only (4.49).
             quic_lost_packets: None,
             quic_lost_bytes: None,
             quic_sent_packets: None,
+            tcp_retrans_segments,
+            tcp_data_segments,
         })
     }
 }
@@ -431,6 +619,33 @@ impl Transport for WebSocketTlsTransport {
 
     fn kind(&self) -> TransportKind {
         TransportKind::WebSocketTls
+    }
+
+    fn wire_stats(&self) -> Option<WireStats> {
+        // Wire BYTES stay unmeasured (None): tungstenite owns the
+        // TCP+TLS stack, so no byte hook exists. The TCP retransmit
+        // counters ARE measured (4.121) — the socket fd is reachable
+        // through `get_ref()` — so this returns `Some` with `None`
+        // bytes rather than `None` outright; a failed TCP_INFO read
+        // leaves the counters `None`, never 0.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let (tcp_retrans_segments, tcp_data_segments) =
+            match tcp_info_retrans(self.stream.socket_fd()) {
+                Some((retrans, segs)) => (Some(retrans), Some(segs)),
+                None => (None, None),
+            };
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let (tcp_retrans_segments, tcp_data_segments) = (None, None);
+        Some(WireStats {
+            tx_bytes: None,
+            rx_bytes: None,
+            ping_frames_tx: 0,
+            quic_lost_packets: None,
+            quic_lost_bytes: None,
+            quic_sent_packets: None,
+            tcp_retrans_segments,
+            tcp_data_segments,
+        })
     }
 }
 
@@ -603,8 +818,8 @@ impl Transport for QuicTransport {
         // wakeup count for the battery profiler.
         let stats = self._connection.stats();
         Some(WireStats {
-            tx_bytes: stats.udp_tx.bytes,
-            rx_bytes: stats.udp_rx.bytes,
+            tx_bytes: Some(stats.udp_tx.bytes),
+            rx_bytes: Some(stats.udp_rx.bytes),
             ping_frames_tx: stats.frame_tx.ping,
             // quinn counts loss per path; a lost packet is
             // retransmitted, so lost_packets is effectively the
@@ -612,6 +827,9 @@ impl Transport for QuicTransport {
             quic_lost_packets: Some(stats.path.lost_packets),
             quic_lost_bytes: Some(stats.path.lost_bytes),
             quic_sent_packets: Some(stats.path.sent_packets),
+            // QUIC runs over UDP: no TCP socket, no TCP_INFO.
+            tcp_retrans_segments: None,
+            tcp_data_segments: None,
         })
     }
 }
@@ -713,19 +931,21 @@ mod tests {
             let stats = server_transport
                 .wire_stats()
                 .expect("naive tcp should measure wire bytes");
-            assert_eq!(stats.rx_bytes, 4 + frame.encode().len() as u64);
+            assert_eq!(stats.rx_bytes, Some(4 + frame.encode().len() as u64));
             assert_eq!(
                 stats.tx_bytes,
-                4 + SessionFrame {
-                    header: SessionHeader {
-                        connection_id: 7,
-                        sequence: 1,
-                        flags: 0,
-                    },
-                    payload: Bytes::from_static(b"pong"),
-                }
-                .encode()
-                .len() as u64
+                Some(
+                    4 + SessionFrame {
+                        header: SessionHeader {
+                            connection_id: 7,
+                            sequence: 1,
+                            flags: 0,
+                        },
+                        payload: Bytes::from_static(b"pong"),
+                    }
+                    .encode()
+                    .len() as u64
+                )
             );
         });
 
@@ -753,16 +973,19 @@ mod tests {
         let stats = client_transport
             .wire_stats()
             .expect("naive tcp should measure wire bytes");
-        assert_eq!(stats.tx_bytes, 4 + request_len);
-        assert_eq!(stats.rx_bytes, 4 + response_len);
+        assert_eq!(stats.tx_bytes, Some(4 + request_len));
+        assert_eq!(stats.rx_bytes, Some(4 + response_len));
 
         server_task.await.expect("server task should join");
     }
 
     #[tokio::test]
-    async fn websocket_wire_stats_are_unmeasured() {
-        // Documents the WebSocketTls limitation: tungstenite owns the
-        // TCP+TLS stack, so no socket byte hook exists.
+    async fn websocket_wire_stats_measure_tcp_retrans_not_bytes() {
+        // WebSocketTls (4.121): wire BYTES stay unmeasured (None) —
+        // tungstenite owns the TCP+TLS stack, so no socket byte hook
+        // exists — but the TCP retransmit counters ARE measured via
+        // the socket fd, so `wire_stats` returns `Some` with `None`
+        // bytes rather than `None` outright.
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("listener should bind");
@@ -781,7 +1004,18 @@ mod tests {
         let mut client_transport = WebSocketTlsTransport::connect(&format!("ws://{address}"))
             .await
             .expect("client websocket should connect");
-        assert_eq!(client_transport.wire_stats(), None);
+        // The handshake alone sends data segments, so the counters
+        // are already live; loopback never retransmits.
+        let stats = client_transport
+            .wire_stats()
+            .expect("websocket should measure tcp retrans counters");
+        assert_eq!(stats.tx_bytes, None);
+        assert_eq!(stats.rx_bytes, None);
+        assert_eq!(stats.tcp_retrans_segments, Some(0));
+        assert!(
+            stats.tcp_data_segments.is_some_and(|segs| segs > 0),
+            "handshake should have sent data segments: {stats:?}"
+        );
         let request = SessionFrame {
             header: SessionHeader {
                 connection_id: 6,
@@ -794,11 +1028,12 @@ mod tests {
             .send(request)
             .await
             .expect("client should send websocket request");
-        assert_eq!(
-            client_transport.wire_stats(),
-            None,
-            "websocket wire bytes stay unmeasured even after traffic"
-        );
+        let stats = client_transport
+            .wire_stats()
+            .expect("websocket should measure tcp retrans counters");
+        assert_eq!(stats.tx_bytes, None, "websocket wire bytes stay unmeasured");
+        assert_eq!(stats.rx_bytes, None, "websocket wire bytes stay unmeasured");
+        assert_eq!(stats.tcp_retrans_segments, Some(0));
         server_task.await.expect("server task should join");
     }
 
@@ -813,16 +1048,18 @@ mod tests {
         use super::WireStats;
         assert_eq!(WireStats::default().ping_frames_tx, 0);
         let stats = WireStats {
-            tx_bytes: 10,
-            rx_bytes: 20,
+            tx_bytes: Some(10),
+            rx_bytes: Some(20),
             ping_frames_tx: 7,
             quic_lost_packets: None,
             quic_lost_bytes: None,
             quic_sent_packets: None,
+            tcp_retrans_segments: None,
+            tcp_data_segments: None,
         };
         assert_eq!(stats.ping_frames_tx, 7);
-        assert_eq!(stats.tx_bytes, 10);
-        assert_eq!(stats.rx_bytes, 20);
+        assert_eq!(stats.tx_bytes, Some(10));
+        assert_eq!(stats.rx_bytes, Some(20));
     }
 
     #[test]
@@ -839,17 +1076,25 @@ mod tests {
         assert_eq!(default.quic_lost_packets, None);
         assert_eq!(default.quic_lost_bytes, None);
         assert_eq!(default.quic_sent_packets, None);
+        assert_eq!(default.tcp_retrans_segments, None);
+        assert_eq!(default.tcp_data_segments, None);
+        assert_eq!(default.tx_bytes, None);
+        assert_eq!(default.rx_bytes, None);
         let stats = WireStats {
-            tx_bytes: 10,
-            rx_bytes: 20,
+            tx_bytes: Some(10),
+            rx_bytes: Some(20),
             ping_frames_tx: 7,
             quic_lost_packets: Some(3),
             quic_lost_bytes: Some(3600),
             quic_sent_packets: Some(100),
+            tcp_retrans_segments: Some(2),
+            tcp_data_segments: Some(1000),
         };
         assert_eq!(stats.quic_lost_packets, Some(3));
         assert_eq!(stats.quic_lost_bytes, Some(3600));
         assert_eq!(stats.quic_sent_packets, Some(100));
+        assert_eq!(stats.tcp_retrans_segments, Some(2));
+        assert_eq!(stats.tcp_data_segments, Some(1000));
     }
 
     #[tokio::test]
@@ -911,6 +1156,271 @@ mod tests {
         assert_eq!(&response.payload[..], b"world-ws");
 
         server_task.await.expect("server task should join");
+    }
+
+    /// The TCP_INFO helper on a real loopback pair (4.121): counters
+    /// are `Some`, `data_segs_out` is > 0 after sending, and
+    /// `total_retrans` is 0 on loopback.
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn tcp_info_retrans_on_loopback_pair() {
+        use std::io::Write;
+        use std::os::unix::io::AsRawFd;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener should bind");
+        let address = listener.local_addr().expect("local addr should resolve");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept should succeed");
+            let mut buf = [0u8; 64];
+            use std::io::Read;
+            let _ = stream.read(&mut buf).expect("server should read");
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        });
+        let mut client = std::net::TcpStream::connect(address).expect("client should connect");
+        client
+            .write_all(b"hello-tcp-info")
+            .expect("client should send");
+        let (retrans, segs) = super::tcp_info_retrans(client.as_raw_fd())
+            .expect("tcp_info should read counters on a live socket");
+        assert_eq!(retrans, 0, "loopback never retransmits");
+        assert!(segs > 0, "sent data should count data segments: {segs}");
+        drop(client);
+        server.join().expect("server thread should join");
+    }
+
+    /// The local `TcpInfoPrefix` layout matches libc's `tcp_info`
+    /// (4.121): both structs read from the same live socket must
+    /// agree on both counters. This is the proof the hand-written
+    /// prefix — needed because libc exposes no `tcp_info` on
+    /// Android — is byte-identical to the real struct where it
+    /// exists.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn tcp_info_prefix_matches_libc_tcp_info() {
+        use std::io::Write;
+        use std::os::unix::io::AsRawFd;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener should bind");
+        let address = listener.local_addr().expect("local addr should resolve");
+        let server = std::thread::spawn(move || {
+            let (_stream, _) = listener.accept().expect("accept should succeed");
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        });
+        let mut client = std::net::TcpStream::connect(address).expect("client should connect");
+        client
+            .write_all(b"hello-tcp-info")
+            .expect("client should send");
+        let (retrans, segs) = super::tcp_info_retrans(client.as_raw_fd())
+            .expect("helper should read counters on a live socket");
+        let mut info: libc::tcp_info = unsafe { std::mem::zeroed() };
+        let mut len = std::mem::size_of::<libc::tcp_info>() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                client.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                libc::TCP_INFO,
+                &mut info as *mut libc::tcp_info as *mut libc::c_void,
+                &mut len,
+            )
+        };
+        assert_eq!(rc, 0, "libc tcp_info getsockopt should succeed");
+        assert_eq!(
+            info.tcpi_total_retrans as u64, retrans,
+            "total_retrans must agree"
+        );
+        assert_eq!(
+            info.tcpi_data_segs_out as u64, segs,
+            "data_segs_out must agree"
+        );
+        assert!(segs > 0, "sent data should count data segments: {segs}");
+        drop(client);
+        server.join().expect("server thread should join");
+    }
+
+    /// Self-signed TLS configs for the TLS WebSocket variants, mirroring
+    /// the bonded-server test helper: the cert is for `localhost`, so
+    /// wss clients connect to `wss://localhost:<port>`.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn test_tls_configs() -> (tokio_rustls::TlsAcceptor, tokio_tungstenite::Connector) {
+        use std::sync::Arc;
+        // `rustls` itself is not a direct bonded-core dependency;
+        // tokio-rustls re-exports it.
+        use tokio_rustls::rustls;
+        // The core lib build enables no rustls CryptoProvider; the
+        // test binary enables `ring` (dev-dependency above) and must
+        // install it before any TLS config is built. Ignore
+        // AlreadyInstalled: the two TLS cases share one process.
+        let _ = rustls::crypto::CryptoProvider::install_default(
+            rustls::crypto::ring::default_provider(),
+        );
+        let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
+            .expect("test cert should generate");
+        let cert_der = certified.cert.der().to_vec();
+        let key_der = certified.key_pair.serialize_der();
+        let server_config = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![rustls::pki_types::CertificateDer::from(cert_der.clone())],
+                rustls::pki_types::PrivateKeyDer::Pkcs8(
+                    rustls::pki_types::PrivatePkcs8KeyDer::from(key_der),
+                ),
+            )
+            .expect("server config should build");
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(rustls::pki_types::CertificateDer::from(cert_der))
+            .expect("root cert should add");
+        let client_config = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        (
+            tokio_rustls::TlsAcceptor::from(Arc::new(server_config)),
+            tokio_tungstenite::Connector::Rustls(Arc::new(client_config)),
+        )
+    }
+
+    /// After a frame exchange, a WebSocket transport's counters must
+    /// be live: bytes stay `None`, retrans is `Some(0)` on loopback,
+    /// and `data_segs_out` strictly grows with traffic — proof the fd
+    /// reaches the socket carrying this connection, not some other
+    /// socket or a dead read.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    async fn assert_wss_tcp_counters_live(
+        client: &mut WebSocketTlsTransport,
+        server_done: tokio::task::JoinHandle<()>,
+    ) {
+        let before = client
+            .wire_stats()
+            .expect("websocket should measure tcp retrans counters");
+        assert_eq!(before.tx_bytes, None);
+        assert_eq!(before.rx_bytes, None);
+        assert_eq!(before.tcp_retrans_segments, Some(0));
+        let segs_before = before.tcp_data_segments.expect("data segments should read");
+        assert!(segs_before > 0, "handshake should have sent data segments");
+        let request = SessionFrame {
+            header: SessionHeader {
+                connection_id: 9,
+                sequence: 0,
+                flags: 0,
+            },
+            payload: Bytes::from_static(b"hello-ws"),
+        };
+        client
+            .send(request)
+            .await
+            .expect("client should send websocket request");
+        let after = client
+            .wire_stats()
+            .expect("websocket should measure tcp retrans counters");
+        assert_eq!(after.tcp_retrans_segments, Some(0));
+        let segs_after = after.tcp_data_segments.expect("data segments should read");
+        assert!(
+            segs_after > segs_before,
+            "data segments must grow with traffic: {segs_before} -> {segs_after}"
+        );
+        server_done.await.expect("server task should join");
+    }
+
+    /// Every `WebSocketStreamInner` variant reaches its socket fd
+    /// (4.121): Client (plain + Rustls), Server, ServerTls,
+    /// ServerRoutedPlain, ServerRoutedTls. Each case builds the real
+    /// variant end to end, then proves the counters are live on that
+    /// connection.
+    #[tokio::test]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    async fn websocket_fd_reachability_per_variant() {
+        use super::PrependedStream;
+
+        // Client (Plain) / Server.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("listener should bind");
+            let address = listener.local_addr().expect("local addr should resolve");
+            let server_task = tokio::spawn(async move {
+                let (server_stream, _) = listener.accept().await.expect("accept should succeed");
+                let mut server_transport = WebSocketTlsTransport::accept(server_stream)
+                    .await
+                    .expect("server websocket should accept");
+                let _ = server_transport.recv().await.expect("server should recv");
+            });
+            let mut client = WebSocketTlsTransport::connect(&format!("ws://{address}"))
+                .await
+                .expect("client websocket should connect");
+            assert_wss_tcp_counters_live(&mut client, server_task).await;
+        }
+
+        // Client (Rustls) / ServerTls.
+        {
+            let (tls_acceptor, tls_connector) = test_tls_configs();
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("listener should bind");
+            let address = listener.local_addr().expect("local addr should resolve");
+            let server_task = tokio::spawn(async move {
+                let (server_stream, _) = listener.accept().await.expect("accept should succeed");
+                let mut server_transport =
+                    WebSocketTlsTransport::accept_tls(server_stream, tls_acceptor)
+                        .await
+                        .expect("server tls websocket should accept");
+                let _ = server_transport.recv().await.expect("server should recv");
+            });
+            let mut client = WebSocketTlsTransport::connect_with_connector(
+                &format!("wss://localhost:{}", address.port()),
+                tls_connector,
+            )
+            .await
+            .expect("client tls websocket should connect");
+            assert_wss_tcp_counters_live(&mut client, server_task).await;
+        }
+
+        // ServerRoutedPlain (client is plain).
+        {
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("listener should bind");
+            let address = listener.local_addr().expect("local addr should resolve");
+            let server_task = tokio::spawn(async move {
+                let (server_stream, _) = listener.accept().await.expect("accept should succeed");
+                let mut server_transport = WebSocketTlsTransport::from_routed_plain(
+                    PrependedStream::new(vec![], server_stream),
+                )
+                .await
+                .expect("server routed websocket should accept");
+                let _ = server_transport.recv().await.expect("server should recv");
+            });
+            let mut client = WebSocketTlsTransport::connect(&format!("ws://{address}"))
+                .await
+                .expect("client websocket should connect");
+            assert_wss_tcp_counters_live(&mut client, server_task).await;
+        }
+
+        // ServerRoutedTls (client is Rustls).
+        {
+            let (tls_acceptor, tls_connector) = test_tls_configs();
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("listener should bind");
+            let address = listener.local_addr().expect("local addr should resolve");
+            let server_task = tokio::spawn(async move {
+                let (server_stream, _) = listener.accept().await.expect("accept should succeed");
+                let tls_stream = tls_acceptor
+                    .accept(server_stream)
+                    .await
+                    .expect("tls accept should succeed");
+                let mut server_transport = WebSocketTlsTransport::from_routed_tls(
+                    PrependedStream::new(vec![], tls_stream),
+                )
+                .await
+                .expect("server routed tls websocket should accept");
+                let _ = server_transport.recv().await.expect("server should recv");
+            });
+            let mut client = WebSocketTlsTransport::connect_with_connector(
+                &format!("wss://localhost:{}", address.port()),
+                tls_connector,
+            )
+            .await
+            .expect("client tls websocket should connect");
+            assert_wss_tcp_counters_live(&mut client, server_task).await;
+        }
     }
 }
 
@@ -1298,14 +1808,17 @@ impl Transport for WireGuardTransport {
 
     fn wire_stats(&self) -> Option<WireStats> {
         Some(WireStats {
-            tx_bytes: self.wire_tx_bytes,
-            rx_bytes: self.wire_rx_bytes,
+            tx_bytes: Some(self.wire_tx_bytes),
+            rx_bytes: Some(self.wire_rx_bytes),
             ping_frames_tx: 0,
             // WireGuard has no retransmits and boringtun counts no
-            // loss; loss is QUIC-only (4.49).
+            // loss; loss is QUIC-only (4.49). No TCP socket either,
+            // so no TCP_INFO counters.
             quic_lost_packets: None,
             quic_lost_bytes: None,
             quic_sent_packets: None,
+            tcp_retrans_segments: None,
+            tcp_data_segments: None,
         })
     }
 }
