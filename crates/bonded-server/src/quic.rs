@@ -340,7 +340,7 @@ async fn handle_quic_connection(
                 Arc::new(AtomicU64::new(0)),
                 bootstrap_ctx.dns_server,
             ));
-            let ctx = Arc::new(SessionContext { forwarder, router });
+            let ctx = Arc::new(SessionContext::new(forwarder, router));
             guard.insert(handle.session_id, ctx.clone());
             ctx
         }
@@ -372,6 +372,13 @@ async fn handle_quic_connection(
                 if let Some(epoch) = parse_session_epoch(&frame) {
                     session_ctx.router.adopt_epoch(transport_id, epoch);
                 }
+                // 4.121 slice 4: count the PING and refresh the
+                // downlink loss counters.
+                crate::transport_loss::note_heartbeat_ping(
+                    &session_ctx.loss,
+                    transport_id,
+                    &transport,
+                );
                 let pong = SessionFrame {
                     header: SessionHeader {
                         connection_id: handle.session_id as u32,
@@ -445,6 +452,13 @@ async fn handle_quic_connection(
                             if let Some(epoch) = parse_session_epoch(&frame) {
                                 session_ctx.router.adopt_epoch(transport_id, epoch);
                             }
+                            // 4.121 slice 4: count the PING and refresh
+                            // the downlink loss counters.
+                            crate::transport_loss::note_heartbeat_ping(
+                                &session_ctx.loss,
+                                transport_id,
+                                &transport,
+                            );
                             let pong = SessionFrame {
                                 header: SessionHeader {
                                     // Stamp the real session id, not the
@@ -487,6 +501,10 @@ async fn handle_quic_connection(
     }
 
     session_ctx.router.remove_transport(transport_id);
+    // 4.121 slice 4: drop the dead leg's loss entry so the router
+    // never reads a stale rate for it. Every exit path reaches this
+    // teardown, so the mid-loop remove_transport sites need no edit.
+    session_ctx.loss.remove(transport_id);
     // Only tear down the session when its last path disconnects; otherwise
     // the surviving path keeps the flow state and sequence space alive.
     if session_ctx.router.transport_count() == 0 {

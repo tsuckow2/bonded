@@ -401,6 +401,20 @@ pub fn alloc_transport_id() -> u64 {
 pub struct SessionContext {
     pub forwarder: Arc<SmoltcpForwarder>,
     pub router: SessionOutboundRouter,
+    /// Per-transport downlink loss + uplink PING liveness (4.121
+    /// slice 4). Written by the connection task that owns each
+    /// transport, read by the session router (later slices).
+    pub loss: Arc<crate::transport_loss::TransportLossStore>,
+}
+
+impl SessionContext {
+    pub fn new(forwarder: Arc<SmoltcpForwarder>, router: SessionOutboundRouter) -> Self {
+        Self {
+            forwarder,
+            router,
+            loss: Arc::new(crate::transport_loss::TransportLossStore::new()),
+        }
+    }
 }
 
 #[derive(Clone)]

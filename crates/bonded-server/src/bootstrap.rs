@@ -1387,7 +1387,7 @@ async fn handle_transport_session<T: Transport>(
                     Arc::new(AtomicU64::new(0)),
                     ctx.dns_server,
                 ));
-                let ctx = Arc::new(SessionContext { forwarder, router });
+                let ctx = Arc::new(SessionContext::new(forwarder, router));
                 // Acquire write lock and insert (double-check for race)
                 let mut guard = forwarders
                     .write()
@@ -1435,6 +1435,13 @@ async fn handle_transport_session<T: Transport>(
                 if let Some(epoch) = parse_session_epoch(&frame) {
                     session_ctx.router.adopt_epoch(transport_id, epoch);
                 }
+                // 4.121 slice 4: count the PING and refresh the
+                // downlink loss counters.
+                crate::transport_loss::note_heartbeat_ping(
+                    &session_ctx.loss,
+                    transport_id,
+                    &transport,
+                );
                 let pong = SessionFrame {
                     header: SessionHeader {
                         connection_id: handle.session_id as u32,
@@ -1530,6 +1537,13 @@ async fn handle_transport_session<T: Transport>(
                             if let Some(epoch) = parse_session_epoch(&frame) {
                                 session_ctx.router.adopt_epoch(transport_id, epoch);
                             }
+                            // 4.121 slice 4: count the PING and refresh
+                            // the downlink loss counters.
+                            crate::transport_loss::note_heartbeat_ping(
+                                &session_ctx.loss,
+                                transport_id,
+                                &transport,
+                            );
                             let pong = SessionFrame {
                                 header: SessionHeader {
                                     connection_id: handle.session_id as u32,
@@ -1568,6 +1582,10 @@ async fn handle_transport_session<T: Transport>(
     }
 
     session_ctx.router.remove_transport(transport_id);
+    // 4.121 slice 4: drop the dead leg's loss entry so the router
+    // never reads a stale rate for it. Every exit path reaches this
+    // teardown, so the mid-loop remove_transport sites need no edit.
+    session_ctx.loss.remove(transport_id);
     // Only tear down the session when its last path disconnects; otherwise
     // the surviving path keeps the flow state and sequence space alive.
     let remaining = session_ctx.router.transport_count();
@@ -2399,17 +2417,11 @@ mod tests {
             Arc::new(RwLock::new(HashMap::from([
                 (
                     provider_handle.session_id,
-                    Arc::new(SessionContext {
-                        forwarder: provider_forwarder,
-                        router: provider_router,
-                    }),
+                    Arc::new(SessionContext::new(provider_forwarder, provider_router)),
                 ),
                 (
                     consumer_handle.session_id,
-                    Arc::new(SessionContext {
-                        forwarder: consumer_forwarder,
-                        router: consumer_router,
-                    }),
+                    Arc::new(SessionContext::new(consumer_forwarder, consumer_router)),
                 ),
             ])));
         let push = Arc::new(crate::dial_back::DialBackPush::new(
@@ -2638,7 +2650,7 @@ mod tests {
         let forwarders: Arc<RwLock<HashMap<u64, Arc<SessionContext>>>> =
             Arc::new(RwLock::new(HashMap::from([(
                 handle.session_id,
-                Arc::new(SessionContext { forwarder, router }),
+                Arc::new(SessionContext::new(forwarder, router)),
             )])));
         let push = Arc::new(crate::dial_back::DialBackPush::new(
             sessions,
@@ -2766,17 +2778,11 @@ mod tests {
             Arc::new(RwLock::new(HashMap::from([
                 (
                     provider_handle.session_id,
-                    Arc::new(SessionContext {
-                        forwarder: provider_forwarder,
-                        router: provider_router,
-                    }),
+                    Arc::new(SessionContext::new(provider_forwarder, provider_router)),
                 ),
                 (
                     consumer_handle.session_id,
-                    Arc::new(SessionContext {
-                        forwarder: consumer_forwarder,
-                        router: consumer_router,
-                    }),
+                    Arc::new(SessionContext::new(consumer_forwarder, consumer_router)),
                 ),
             ])));
         let push = Arc::new(crate::dial_back::DialBackPush::new(
@@ -2918,17 +2924,11 @@ mod tests {
             Arc::new(RwLock::new(HashMap::from([
                 (
                     provider_handle.session_id,
-                    Arc::new(SessionContext {
-                        forwarder: provider_forwarder,
-                        router: provider_router,
-                    }),
+                    Arc::new(SessionContext::new(provider_forwarder, provider_router)),
                 ),
                 (
                     consumer_handle.session_id,
-                    Arc::new(SessionContext {
-                        forwarder: consumer_forwarder,
-                        router: consumer_router,
-                    }),
+                    Arc::new(SessionContext::new(consumer_forwarder, consumer_router)),
                 ),
             ])));
         let push = Arc::new(crate::dial_back::DialBackPush::new(

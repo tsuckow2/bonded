@@ -18,6 +18,7 @@ mod reported_device_names;
 mod session_registry;
 mod smoltcp_forwarder;
 mod status;
+mod transport_loss;
 mod tun_bridge;
 mod tunnel_echo;
 mod tunnel_pcap;
@@ -762,7 +763,7 @@ async fn run_server(
                                     Arc::new(AtomicU64::new(0)),
                                     dns_server,
                                 ));
-                                let ctx = Arc::new(SessionContext { forwarder, router });
+                                let ctx = Arc::new(SessionContext::new(forwarder, router));
                                 guard.insert(handle.session_id, ctx.clone());
                                 ctx
                             }
@@ -847,6 +848,13 @@ async fn run_server(
                                     if let Some(epoch) = parse_session_epoch(&frame) {
                                         ctx.router.adopt_epoch(transport_id, epoch);
                                     }
+                                    // 4.121 slice 4: count the PING and
+                                    // refresh the downlink loss counters.
+                                    crate::transport_loss::note_heartbeat_ping(
+                                        &ctx.loss,
+                                        transport_id,
+                                        &transport,
+                                    );
                                 }
                                 info!(
                                     peer = %peer,
@@ -978,6 +986,14 @@ async fn run_server(
                                                 if let Some(epoch) = parse_session_epoch(&frame) {
                                                     ctx.router.adopt_epoch(transport_id, epoch);
                                                 }
+                                                // 4.121 slice 4: count the
+                                                // PING and refresh the
+                                                // downlink loss counters.
+                                                crate::transport_loss::note_heartbeat_ping(
+                                                    &ctx.loss,
+                                                    transport_id,
+                                                    &transport,
+                                                );
                                             }
                                             info!(
                                                 peer = %peer,
@@ -1086,6 +1102,9 @@ async fn run_server(
                     }
                     if let Some(ctx) = session_ctx {
                         ctx.router.remove_transport(transport_id);
+                        // 4.121 slice 4: drop the dead leg's loss entry
+                        // so the router never reads a stale rate for it.
+                        ctx.loss.remove(transport_id);
                         // Only tear down the session when its last path
                         // disconnects; otherwise the surviving path keeps the
                         // flow state and sequence space alive for failover.

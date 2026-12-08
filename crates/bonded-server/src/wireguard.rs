@@ -740,7 +740,7 @@ async fn ensure_peer_runtime(
                     Arc::new(AtomicU64::new(0)),
                     dns_server,
                 ));
-                let ctx = Arc::new(SessionContext { forwarder, router });
+                let ctx = Arc::new(SessionContext::new(forwarder, router));
                 guard.insert(handle.session_id, ctx.clone());
                 ctx
             }

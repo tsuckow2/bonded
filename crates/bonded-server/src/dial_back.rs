@@ -308,7 +308,7 @@ mod tests {
             Arc::new(AtomicU64::new(0)),
             std::net::SocketAddr::from(([192, 0, 2, 53], 53)),
         ));
-        (Arc::new(SessionContext { forwarder, router }), transport_rx)
+        (Arc::new(SessionContext::new(forwarder, router)), transport_rx)
     }
 
     #[tokio::test]
