@@ -498,9 +498,11 @@ struct FlowReturn {
 /// Server redundancy policy thresholds (4.121 slice 6, approved by
 /// Tom 2026-12-07 — the same ON ≥ 5% / OFF < 1% sustained 30 s /
 /// duplicate candidate ≤ 2% as the client's sustained-duplication
-/// policy in slice 5). The server decides unilaterally from its own
-/// loss store; the fan-out is capped at 2 legs (return leg +
-/// healthiest alternative).
+/// policy in slice 5). The rates are the 10 s windowed rates
+/// (4.122 slice 3), not the cumulative rates — the window is what
+/// lets a leg dilute below OFF after heavy early loss. The server
+/// decides unilaterally from its own loss store; the fan-out is
+/// capped at 2 legs (return leg + healthiest alternative).
 const SERVER_REDUNDANT_ON_RATE: f64 = 0.05;
 const SERVER_REDUNDANT_OFF_RATE: f64 = 0.01;
 const SERVER_REDUNDANT_CANDIDATE_MAX_RATE: f64 = 0.02;
@@ -919,13 +921,19 @@ impl SessionOutboundRouter {
     }
 
     /// Healthiest live alternative to `return_id` for server-side
-    /// duplication: a measured downlink retransmit rate at or below
-    /// the candidate cap, lowest rate wins. A transport with no
-    /// measured rate is not a candidate — no evidence of loss is not
-    /// evidence of health (same stance as the client's slice-5
-    /// target selection, where a leg with no measured loss is not
-    /// known-healthy). Cellular targets are allowed: the server has
-    /// no leg-type view, and duplication (not migration) is the safe
+    /// duplication: a measured windowed downlink retransmit rate
+    /// (4.122 slice 3 — the 10 s rolling rate from
+    /// `TransportLossStore::windowed_rate`, not the cumulative
+    /// rate) at or below the candidate cap, lowest rate wins. A
+    /// transport with no measured rate is not a candidate — no
+    /// evidence of loss is not evidence of health (same stance as
+    /// the client's slice-5 target selection, where a leg with no
+    /// measured loss is not known-healthy). `None` here also
+    /// covers the window gate (< 100 first transmissions in the
+    /// window) and an idle window, so a leg whose refresh cadence
+    /// exceeds the window is never picked on stale evidence.
+    /// Cellular targets are allowed: the server has no leg-type
+    /// view, and duplication (not migration) is the safe
     /// direction for an unproven leg.
     fn best_redundancy_alternative(&self, inner: &RouterInner, return_id: u64) -> Option<u64> {
         inner
@@ -933,10 +941,7 @@ impl SessionOutboundRouter {
             .keys()
             .filter(|&&id| id != return_id)
             .filter_map(|&id| {
-                let rate = self
-                    .loss
-                    .snapshot(id)
-                    .and_then(|entry| entry.retransmit_rate)?;
+                let rate = self.loss.windowed_rate(id)?;
                 if rate <= SERVER_REDUNDANT_CANDIDATE_MAX_RATE {
                     Some((id, rate))
                 } else {
@@ -954,25 +959,42 @@ impl SessionOutboundRouter {
     /// should be duplicated, or `None` for the normal
     /// single-transport path.
     ///
-    /// Entry: the flow's return leg has a measured downlink
-    /// retransmit rate at or above ON (5%) and a healthy alternative
-    /// (≤ 2%) exists. The rate is the store's latest cumulative
-    /// rate, refreshed on each heartbeat PING (5–10 s on an active
-    /// leg) — the server has no windowed rate, so unlike the
-    /// client's slice-5 policy there is no two-decide entry
-    /// requirement and no 10 s window; one degraded refresh at
-    /// deliver time marks the flow. Exit: the return leg's rate
-    /// below OFF (1%) sustained 30 s clears the server half. An
-    /// unmeasured return leg (no rate) neither enters nor starts
-    /// the OFF clock — unknown loss keeps duplicating, it does not
-    /// stop it. A flow with no uplink yet (no return leg known) or
-    /// a session that never advertised multipath capability never
-    /// fans out here: an old client only reads its active transport.
-    /// While the server half is set but no healthy alternative
-    /// exists, delivery stays single-transport and the half is
-    /// kept, so duplication resumes when a healthy leg appears.
-    /// Entry and exit log at INFO per flow so the bench can
-    /// attribute behaviour from the Dell server log.
+    /// Entry: the flow's return leg has a measured windowed
+    /// downlink retransmit rate at or above ON (5%) and a healthy
+    /// alternative (≤ 2%) exists. The rate is the store's 10 s
+    /// rolling windowed rate (4.122 slice 3), refreshed on each
+    /// heartbeat PING (5–10 s on an active leg) — the window plus
+    /// its 100-first-transmissions gate are the smoothing, so
+    /// unlike the client's slice-5 policy there is no two-decide
+    /// entry requirement (two consecutive deliver evaluations
+    /// would pass within milliseconds at frame granularity). This
+    /// is the fix for the 4.121 bench latching: the cumulative rate
+    /// could never dilute below OFF after heavy early loss (148 ON
+    /// lines, 0 OFF lines); the windowed rate forgets it in 10 s.
+    /// Exit: the return leg's windowed rate below OFF (1%)
+    /// sustained 30 s clears the server half. An unmeasured return
+    /// leg (no rate) neither enters nor starts the OFF clock —
+    /// unknown loss keeps duplicating, it does not stop it. A
+    /// `None` windowed rate while the flag is set PAUSES the OFF
+    /// clock instead of resetting it (4.122 slice 3): `None` also
+    /// means "window empty" — an idle leg, a 60 s refresh cadence
+    /// longer than the 10 s window, or under the gate — and
+    /// resetting on it would make OFF unreachable for any leg
+    /// whose refresh cadence exceeds the window; only a measured
+    /// rate ≥ OFF resets the clock. RISK: a leg whose counters go
+    /// dark entirely keeps its flag — bounded by the 90 s
+    /// transport reap plus entry removal on teardown
+    /// (`bootstrap.rs:1585-1588`, `main.rs:1105-1107`), so the
+    /// flag cannot outlive the transport. A flow with no uplink
+    /// yet (no return leg known) or a session that never
+    /// advertised multipath capability never fans out here: an old
+    /// client only reads its active transport. While the server
+    /// half is set but no healthy alternative exists, delivery
+    /// stays single-transport and the half is kept, so duplication
+    /// resumes when a healthy leg appears. Entry and exit log at
+    /// INFO per flow with BOTH the windowed and the cumulative
+    /// rates, so the bench can attribute behaviour from the Dell
+    /// server log.
     fn server_redundancy_targets(
         &self,
         frame: &SessionFrame,
@@ -985,16 +1007,25 @@ impl SessionOutboundRouter {
         let record = inner.flow_last_transport.get(&key).copied()?;
         let return_id = record.transport;
         let return_tx = inner.transports.get(&return_id)?.clone();
-        let return_rate = self
+        // Windowed rate drives the policy (4.122 slice 3); the
+        // cumulative rate is diagnostics only, carried on the ON /
+        // OFF log lines so the bench can attribute behaviour.
+        let return_rate = self.loss.windowed_rate(return_id);
+        let return_cumulative_rate = self
             .loss
             .snapshot(return_id)
             .and_then(|entry| entry.retransmit_rate);
         let now = Instant::now();
         if record.server_redundant {
             // The OFF hysteresis lives here: the clock starts when
-            // the return leg's loss first drops below OFF, resets on
-            // any lossy or unmeasured refresh, and only fires after
-            // 30 s sustained below OFF. The clock update is scoped
+            // the return leg's windowed loss first drops below OFF,
+            // resets on any measured lossy refresh, and only fires
+            // after 30 s sustained below OFF. A `None` windowed rate
+            // PAUSES the clock (4.122 slice 3) — it also means an
+            // empty window (idle leg, refresh cadence longer than
+            // the 10 s window, under the gate), and resetting on it
+            // would make OFF unreachable for those legs; only a
+            // measured rate ≥ OFF resets. The clock update is scoped
             // so its mutable borrow ends before the alternative
             // lookup borrows `inner` again.
             let cleared = {
@@ -1022,6 +1053,7 @@ impl SessionOutboundRouter {
                                 flow_key = key,
                                 return_transport = return_id,
                                 return_loss = rate,
+                                return_loss_cumulative = ?return_cumulative_rate,
                                 redundant_for = ?held_for,
                                 "router: server redundancy OFF for flow, return leg below 1% for 30s"
                             );
@@ -1030,8 +1062,14 @@ impl SessionOutboundRouter {
                             false
                         }
                     }
-                    _ => {
+                    Some(_) => {
                         entry.below_off_since = None;
+                        false
+                    }
+                    None => {
+                        // Unmeasured window: pause, do not reset —
+                        // the clock resumes from where it stopped
+                        // on the next measured below-OFF refresh.
                         false
                     }
                 }
@@ -1046,7 +1084,8 @@ impl SessionOutboundRouter {
             match return_rate {
                 Some(rate) if rate >= SERVER_REDUNDANT_ON_RATE => {
                     let alternative = self.best_redundancy_alternative(&inner, return_id)?;
-                    let alternative_rate = self
+                    let alternative_rate = self.loss.windowed_rate(alternative);
+                    let alternative_cumulative_rate = self
                         .loss
                         .snapshot(alternative)
                         .and_then(|entry| entry.retransmit_rate);
@@ -1061,8 +1100,10 @@ impl SessionOutboundRouter {
                         flow_key = key,
                         return_transport = return_id,
                         return_loss = rate,
+                        return_loss_cumulative = ?return_cumulative_rate,
                         alternative_transport = alternative,
                         alternative_loss = ?alternative_rate,
+                        alternative_loss_cumulative = ?alternative_cumulative_rate,
                         "router: server redundancy ON for flow, return leg loss >= 5%"
                     );
                     let alternative_tx = inner.transports.get(&alternative)?.clone();
@@ -3175,6 +3216,7 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
     use std::net::Ipv4Addr;
+    use std::time::UNIX_EPOCH;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tokio::sync::mpsc;
@@ -3965,6 +4007,84 @@ mod tests {
         }
     }
 
+    /// Wall-clock seconds now, for anchoring injected-time loss
+    /// records at the live clock: the router reads the windowed
+    /// rate on the live clock, so injected stamps must sit within
+    /// 10 s of it.
+    fn router_now_secs() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("wall clock")
+            .as_secs()
+    }
+
+    /// Successive heartbeat refreshes on one transport, driving
+    /// its windowed rate with cumulative counters and one injected
+    /// second per refresh (4.122 slice 3). A single absolute
+    /// `record_wire_stats` no longer drives a rate — the first
+    /// refresh only baselines, the second records the delta — so
+    /// the server-redundancy tests drive the window this way. The
+    /// stamps are anchored at the live wall clock, so the router's
+    /// live-clock windowed read sees the buckets: a bucket stamped
+    /// in the near future is still counted (`LossWindow::prune`
+    /// only drops buckets 10 s older than the read time), and the
+    /// test's handful of refreshes all land inside the window.
+    struct RouterLossDriver {
+        retrans: u64,
+        segs: u64,
+        next_secs: u64,
+    }
+
+    impl RouterLossDriver {
+        fn new(now_secs: u64) -> Self {
+            Self {
+                retrans: 0,
+                segs: 0,
+                next_secs: now_secs,
+            }
+        }
+
+        /// One heartbeat refresh adding `retrans_delta`
+        /// retransmits over `segs_delta` segments to the
+        /// transport's cumulative counters, at the next injected
+        /// second. The first call only baselines (no delta is
+        /// recorded without a previous refresh), so a rate needs
+        /// two calls; the windowed rate after a call is the sum of
+        /// the recorded deltas' retrans over their first
+        /// transmissions.
+        fn refresh(
+            &mut self,
+            router: &SessionOutboundRouter,
+            transport: u64,
+            retrans_delta: u64,
+            segs_delta: u64,
+        ) {
+            self.retrans += retrans_delta;
+            self.segs += segs_delta;
+            router.loss_store().record_wire_stats_at(
+                transport,
+                &router_tcp_loss_stats(self.retrans, self.segs),
+                self.next_secs,
+            );
+            self.next_secs += 1;
+        }
+    }
+
+    /// Drive one transport's windowed rate to
+    /// `retrans` / (`segs` - `retrans`) with a single heartbeat
+    /// refresh: baseline at `t`, then the delta at `t + 1`.
+    fn router_set_windowed_loss(
+        router: &SessionOutboundRouter,
+        transport: u64,
+        now_secs: u64,
+        retrans: u64,
+        segs: u64,
+    ) {
+        let mut driver = RouterLossDriver::new(now_secs);
+        driver.refresh(router, transport, 0, 0);
+        driver.refresh(router, transport, retrans, segs);
+    }
+
     /// Distinct IPv4/TCP packet per index, for filling the router's
     /// flow map: the source port cycles and the destination octet
     /// carries the high bits, so indices stay distinct well past
@@ -4303,14 +4423,11 @@ mod tests {
         let uplink = router_test_packet(client, server, 51000, 443);
         let downlink = router_test_packet(server, client, 443, 51000);
 
-        // Unflagged uplink on 1; leg 1 lossy at 8%, leg 2 clean.
+        // Unflagged uplink on 1; leg 1 lossy at 8% windowed, leg 2 clean.
         router.note_frame(1, &router_test_frame(uplink));
-        router
-            .loss_store()
-            .record_wire_stats(1, &router_tcp_loss_stats(80, 1080));
-        router
-            .loss_store()
-            .record_wire_stats(2, &router_tcp_loss_stats(0, 1000));
+        let t0 = router_now_secs();
+        router_set_windowed_loss(&router, 1, t0, 80, 1080);
+        router_set_windowed_loss(&router, 2, t0, 0, 1000);
         router.deliver(router_test_frame(downlink.clone()));
         let got1 = rx1.try_recv().expect("degraded return leg must get its copy");
         let got2 = rx2.try_recv().expect("healthy alternative must get the duplicate");
@@ -4336,12 +4453,9 @@ mod tests {
         let downlink = router_test_packet(server, client, 443, 51000);
 
         router.note_frame(1, &router_test_frame(uplink));
-        router
-            .loss_store()
-            .record_wire_stats(1, &router_tcp_loss_stats(5, 1005));
-        router
-            .loss_store()
-            .record_wire_stats(2, &router_tcp_loss_stats(0, 1000));
+        let t0 = router_now_secs();
+        router_set_windowed_loss(&router, 1, t0, 5, 1005);
+        router_set_windowed_loss(&router, 2, t0, 0, 1000);
         router.deliver(router_test_frame(downlink));
         assert!(rx1.try_recv().is_ok(), "healthy reply must return on 1");
         assert!(rx2.try_recv().is_err(), "healthy reply must not fan out to 2");
@@ -4350,7 +4464,11 @@ mod tests {
     /// The OFF hysteresis: once the server half is set, a return
     /// leg recovering below 1% keeps duplicating until it has stayed
     /// below 1% for 30 s, and a lossy refresh in between restarts
-    /// the clock.
+    /// the clock. The rates are windowed (4.122 slice 3), so a
+    /// recovery is a dilution, not a counter reset: the 8% bucket
+    /// stays in the 10 s window until it ages out, and only a clean
+    /// refresh carrying enough traffic pulls the windowed rate
+    /// below 1%.
     #[tokio::test]
     async fn deliver_server_redundancy_hysteresis_on_then_off() {
         let (router, _tx) = SessionOutboundRouter::new();
@@ -4366,35 +4484,37 @@ mod tests {
         let key = bonded_core::flow::flow_key(&uplink).expect("flow key");
 
         router.note_frame(1, &router_test_frame(uplink.clone()));
-        let set_leg1 = |router: &SessionOutboundRouter, retrans: u64, segs: u64| {
-            router
-                .loss_store()
-                .record_wire_stats(1, &router_tcp_loss_stats(retrans, segs));
-        };
-        router
-            .loss_store()
-            .record_wire_stats(2, &router_tcp_loss_stats(0, 1000));
-        // Mark ON at 8%.
-        set_leg1(&router, 80, 1080);
+        let t0 = router_now_secs();
+        let mut leg1 = RouterLossDriver::new(t0);
+        let mut leg2 = RouterLossDriver::new(t0);
+        // Baselines: the first refresh on each leg records no delta.
+        leg1.refresh(&router, 1, 0, 0);
+        leg2.refresh(&router, 2, 0, 0);
+        // Mark ON at 8% windowed (80 retrans / 1000 first).
+        leg1.refresh(&router, 1, 80, 1080);
+        leg2.refresh(&router, 2, 0, 1000);
         router.deliver(router_test_frame(downlink.clone()));
         assert!(rx1.try_recv().is_ok(), "ON: return leg must get its copy");
         assert!(rx2.try_recv().is_ok(), "ON: alternative must get the duplicate");
 
-        // Recover to 0.5%: still duplicating, the 30 s clock has
-        // only just started.
-        set_leg1(&router, 5, 1005);
+        // Recover to 0.8% windowed: one clean refresh with a big
+        // delta dilutes the 8% bucket (80 retrans over 10_000
+        // first) — still duplicating, the 30 s clock has only just
+        // started.
+        leg1.refresh(&router, 1, 0, 9000);
         router.deliver(router_test_frame(downlink.clone()));
         assert!(rx1.try_recv().is_ok(), "recovering: still duplicating");
         assert!(rx2.try_recv().is_ok(), "recovering: still duplicating");
 
-        // A lossy refresh restarts the clock: back above 5%, then
-        // below 1% again — still duplicating, the fresh clock has
-        // not run 30 s.
-        set_leg1(&router, 80, 1080);
+        // A lossy refresh restarts the clock: back over the 1% OFF
+        // threshold (160 retrans / 11_000 first = 1.45%), then
+        // below 1% again (160 / 20_000 = 0.8%) — still duplicating,
+        // the fresh clock has not run 30 s.
+        leg1.refresh(&router, 1, 80, 1080);
         router.deliver(router_test_frame(downlink.clone()));
         assert!(rx1.try_recv().is_ok(), "relapse: still duplicating");
         assert!(rx2.try_recv().is_ok(), "relapse: still duplicating");
-        set_leg1(&router, 5, 1005);
+        leg1.refresh(&router, 1, 0, 9000);
         router.deliver(router_test_frame(downlink.clone()));
         assert!(rx1.try_recv().is_ok(), "re-recovering: still duplicating");
         assert!(rx2.try_recv().is_ok(), "re-recovering: still duplicating");
@@ -4440,9 +4560,7 @@ mod tests {
         let downlink = router_test_packet(server, client, 443, 51000);
 
         router.note_frame(1, &router_test_frame(uplink));
-        router
-            .loss_store()
-            .record_wire_stats(1, &router_tcp_loss_stats(80, 1080));
+        router_set_windowed_loss(&router, 1, router_now_secs(), 80, 1080);
         router.deliver(router_test_frame(downlink));
         assert!(rx1.try_recv().is_ok(), "single transport must get the reply");
         assert!(rx1.try_recv().is_err(), "single transport must get exactly one copy");
@@ -4465,12 +4583,9 @@ mod tests {
         let downlink = router_test_packet(server, client, 443, 51000);
 
         router.note_frame(2, &router_test_frame(uplink));
-        router
-            .loss_store()
-            .record_wire_stats(2, &router_tcp_loss_stats(80, 1080));
-        router
-            .loss_store()
-            .record_wire_stats(1, &router_tcp_loss_stats(0, 1000));
+        let t0 = router_now_secs();
+        router_set_windowed_loss(&router, 2, t0, 80, 1080);
+        router_set_windowed_loss(&router, 1, t0, 0, 1000);
         router.deliver(router_test_frame(downlink));
         assert!(rx2.try_recv().is_ok(), "reply must go to the last-active transport");
         assert!(rx1.try_recv().is_err(), "no server fan-out without multipath capability");
@@ -4494,14 +4609,11 @@ mod tests {
         let downlink = router_test_packet(server, client, 443, 51000);
         let key = bonded_core::flow::flow_key(&uplink).expect("flow key");
 
-        // Unflagged uplink throughout: mark ON at 8% loss.
+        // Unflagged uplink throughout: mark ON at 8% windowed.
         router.note_frame(1, &router_test_frame(uplink.clone()));
-        router
-            .loss_store()
-            .record_wire_stats(1, &router_tcp_loss_stats(80, 1080));
-        router
-            .loss_store()
-            .record_wire_stats(2, &router_tcp_loss_stats(0, 1000));
+        let t0 = router_now_secs();
+        router_set_windowed_loss(&router, 1, t0, 80, 1080);
+        router_set_windowed_loss(&router, 2, t0, 0, 1000);
         router.deliver(router_test_frame(downlink.clone()));
         assert!(rx1.try_recv().is_ok(), "ON: return leg must get its copy");
         assert!(rx2.try_recv().is_ok(), "ON: alternative must get the duplicate");
@@ -4541,12 +4653,9 @@ mod tests {
         let key = bonded_core::flow::flow_key(&uplink).expect("flow key");
 
         router.note_frame(1, &router_test_frame(uplink));
-        router
-            .loss_store()
-            .record_wire_stats(1, &router_tcp_loss_stats(80, 1080));
-        router
-            .loss_store()
-            .record_wire_stats(2, &router_tcp_loss_stats(50, 1050));
+        let t0 = router_now_secs();
+        router_set_windowed_loss(&router, 1, t0, 80, 1080);
+        router_set_windowed_loss(&router, 2, t0, 50, 1050);
         router.deliver(router_test_frame(downlink));
         assert!(rx1.try_recv().is_ok(), "reply must return on 1");
         assert!(rx2.try_recv().is_err(), "no fan-out onto a 5% leg");
@@ -4579,15 +4688,10 @@ mod tests {
         let downlink = router_test_packet(server, client, 443, 51000);
 
         router.note_frame(1, &router_test_frame(uplink));
-        router
-            .loss_store()
-            .record_wire_stats(1, &router_tcp_loss_stats(80, 1080));
-        router
-            .loss_store()
-            .record_wire_stats(2, &router_tcp_loss_stats(15, 1015));
-        router
-            .loss_store()
-            .record_wire_stats(3, &router_tcp_loss_stats(2, 1002));
+        let t0 = router_now_secs();
+        router_set_windowed_loss(&router, 1, t0, 80, 1080);
+        router_set_windowed_loss(&router, 2, t0, 15, 1015);
+        router_set_windowed_loss(&router, 3, t0, 2, 1002);
         router.deliver(router_test_frame(downlink));
         assert!(rx1.try_recv().is_ok(), "return leg must get its copy");
         assert!(rx2.try_recv().is_err(), "1.5% leg must not get a copy");
@@ -4628,14 +4732,11 @@ mod tests {
             );
         }
 
-        // Degraded return leg (8%), healthy alternative: every
-        // flow's return traffic fans out, marking all of them.
-        router
-            .loss_store()
-            .record_wire_stats(1, &router_tcp_loss_stats(80, 1080));
-        router
-            .loss_store()
-            .record_wire_stats(2, &router_tcp_loss_stats(0, 1000));
+        // Degraded return leg (8% windowed), healthy alternative:
+        // every flow's return traffic fans out, marking all of them.
+        let t0 = router_now_secs();
+        router_set_windowed_loss(&router, 1, t0, 80, 1080);
+        router_set_windowed_loss(&router, 2, t0, 0, 1000);
         for i in 0..4096u32 {
             // Tuple-reversed packet: same direction-independent key.
             let downlink = router_test_packet(

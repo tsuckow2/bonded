@@ -326,10 +326,7 @@ impl TransportLossStore {
     /// Windowed retransmit rate (fraction 0–1) for a transport
     /// over the last 10 s, or `None` while the window holds fewer
     /// than 100 first transmissions or the transport is unknown.
-    /// The read side for the 4.122 slice-3 router policy switch;
-    /// no production reader yet, so the dead-code lint is silenced
-    /// here rather than on the whole module.
-    #[allow(dead_code)]
+    /// The read side for the 4.122 slice-3 router policy.
     pub fn windowed_rate(&self, transport_id: u64) -> Option<f64> {
         self.windowed_rate_at(transport_id, unix_now_secs())
     }
