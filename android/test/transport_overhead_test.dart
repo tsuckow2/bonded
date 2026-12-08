@@ -18,7 +18,6 @@ PathStat stat({
 }) => PathStat(
   pathIndex: 0,
   kind: kind,
-  active: true,
   outboundBytes: outbound,
   inboundBytes: inbound,
   wireTxBytes: wireTx,

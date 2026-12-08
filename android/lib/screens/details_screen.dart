@@ -110,7 +110,7 @@ class _DetailsScreenState extends State<DetailsScreen> {
               rows: [
                 ('Status', _statusText),
                 ('Server', _status.serverAddress.isEmpty ? '—' : _status.serverAddress),
-                ('Active transport', _status.activeTransport),
+                ('Default transport', _status.activeTransport),
                 ('Session transports', '${_status.transportCount}'),
                 ('Network paths', '${_status.networkPathCount}'),
                 ('Uptime', _uptime(isConnected)),
@@ -128,7 +128,7 @@ class _DetailsScreenState extends State<DetailsScreen> {
                       _pathLabel(path),
                       [
                         path.kind,
-                        if (path.active) 'active',
+                        formatSendShare(path.sentShare10s),
                         if (path.lastRttMs > 0) '${path.lastRttMs} ms',
                         '↓ ${_fmtBytes(path.inboundBytes)}',
                         '↑ ${_fmtBytes(path.outboundBytes)}',
@@ -159,7 +159,6 @@ class _DetailsScreenState extends State<DetailsScreen> {
                         ? 'Auto'
                         : _pairedServer!.supportedProtocols.join(', '),
                   ),
-                  ('Current transport', _status.activeTransport),
                 ],
               ),
               const SizedBox(height: 12),
@@ -255,7 +254,7 @@ class _DetailsScreenState extends State<DetailsScreen> {
         label,
         [
           path.kind,
-          if (path.active) 'active',
+          formatSendShare(path.sentShare10s),
           if (path.lastRttMs > 0) '${path.lastRttMs} ms',
           '↓ ${_fmtBytes(path.inboundBytes)}',
           '↑ ${_fmtBytes(path.outboundBytes)}',

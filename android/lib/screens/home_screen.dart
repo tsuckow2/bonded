@@ -193,7 +193,7 @@ class _HomeScreenState extends State<HomeScreen> {
           RateSample(down < 0 ? 0 : down, up < 0 ? 0 : up),
         );
         if (_rateSamples.length > 180) _rateSamples.removeAt(0);
-        final rtt = status.activePath?.lastRttMs ?? 0;
+        final rtt = status.topSharePath?.lastRttMs ?? 0;
         _rttSamples.add(rtt.toDouble());
         if (_rttSamples.length > 180) _rttSamples.removeAt(0);
         if (_lastRelayedUpBytes != null && _lastRelayedDownBytes != null) {
@@ -922,7 +922,7 @@ class _HomeScreenState extends State<HomeScreen> {
         ? _rateSamples.last.downBps
         : 0.0;
     final currentUp = _rateSamples.isNotEmpty ? _rateSamples.last.upBps : 0.0;
-    final activeRtt = _status.activePath?.lastRttMs ?? 0;
+    final topShareRtt = _status.topSharePath?.lastRttMs ?? 0;
     // The graphs card is read-only (no buttons), so like the peer rows
     // it had no D-pad focus stop and could never be scrolled into view
     // on a TV. One focus stop for the whole card: it is short enough
@@ -955,12 +955,12 @@ class _HomeScreenState extends State<HomeScreen> {
               Row(
                 children: [
                   const Text(
-                    'Latency (active path)',
+                    'Latency (most sent)',
                     style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
                   ),
                   const Spacer(),
                   Text(
-                    activeRtt > 0 ? '$activeRtt ms' : '—',
+                    topShareRtt > 0 ? '$topShareRtt ms' : '—',
                     style: TextStyle(color: Colors.grey[700], fontSize: 13),
                   ),
                 ],
@@ -1074,7 +1074,7 @@ class _PathRow extends StatelessWidget {
                 ? Icons.signal_cellular_alt
                 : Icons.alt_route,
             size: 20,
-            color: path.active ? Colors.teal : Colors.grey,
+            color: Colors.grey,
           ),
           const SizedBox(width: 10),
           Expanded(
@@ -1089,6 +1089,7 @@ class _PathRow extends StatelessWidget {
                   [
                     ?bindAddress,
                     path.kind,
+                    formatSendShare(path.sentShare10s),
                     if (path.lastRttMs > 0) '${path.lastRttMs} ms',
                     'loss ${path.lossDisplay}',
                     '↓ ${_bytes(path.inboundBytes)} · ↑ ${_bytes(path.outboundBytes)}',
@@ -1110,12 +1111,6 @@ class _PathRow extends StatelessWidget {
             TransportGradeChip(grade: grade!),
             const SizedBox(width: 8),
           ],
-          if (path.active)
-            const Chip(
-              label: Text('Active', style: TextStyle(fontSize: 11)),
-              visualDensity: VisualDensity.compact,
-              padding: EdgeInsets.zero,
-            ),
           if (path.paused)
             const Chip(
               label: Text('Paused', style: TextStyle(fontSize: 11)),
@@ -1298,7 +1293,7 @@ class _PeerRow extends StatelessWidget {
             Icon(
               Icons.people,
               size: 20,
-              color: path.active ? Colors.teal : Colors.grey,
+              color: Colors.grey,
             ),
             const SizedBox(width: 10),
             Expanded(
@@ -1312,6 +1307,7 @@ class _PeerRow extends StatelessWidget {
                   Text(
                     [
                       path.kind,
+                      formatSendShare(path.sentShare10s),
                       if (path.lastRttMs > 0) '${path.lastRttMs} ms',
                       'loss ${path.lossDisplay}',
                       '↓ ${_PathRow._bytes(path.inboundBytes)} · ↑ ${_PathRow._bytes(path.outboundBytes)}',
@@ -1333,12 +1329,6 @@ class _PeerRow extends StatelessWidget {
               TransportGradeChip(grade: grade!),
               const SizedBox(width: 8),
             ],
-            if (path.active)
-              const Chip(
-                label: Text('Active', style: TextStyle(fontSize: 11)),
-                visualDensity: VisualDensity.compact,
-                padding: EdgeInsets.zero,
-              ),
           ],
         ),
         ),

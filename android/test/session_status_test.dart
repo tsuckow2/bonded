@@ -387,6 +387,94 @@ void main() {
     expect(grade.bandwidthDetail, isNull);
   });
 
+  test('PathStat reads its send share, null when absent (4.120)', () {
+    // The Rust window's per-path share: an integer percent while
+    // the session is sending, null while idle — and null for old
+    // snapshots that predate the field, never a fabricated 0.
+    final status = SessionStatus.fromMap(<String, dynamic>{
+      'state': 'connected',
+      'paths': <Map<String, dynamic>>[
+        <String, dynamic>{
+          'pathIndex': 0,
+          'kind': 'QUIC',
+          'outboundBytes': 700,
+          'inboundBytes': 90,
+          'lastRttMs': 12,
+          'sentShare10s': 70,
+        },
+        <String, dynamic>{
+          'pathIndex': 1,
+          'kind': 'WebSocketTls',
+          'outboundBytes': 300,
+          'inboundBytes': 0,
+          'lastRttMs': 0,
+          'sentShare10s': 30,
+        },
+        <String, dynamic>{
+          'pathIndex': 2,
+          'kind': 'QUIC',
+          'outboundBytes': 0,
+          'inboundBytes': 0,
+          'lastRttMs': 0,
+          'sentShare10s': null,
+        },
+        <String, dynamic>{
+          'pathIndex': 3,
+          'kind': 'QUIC',
+          'outboundBytes': 0,
+          'inboundBytes': 0,
+          'lastRttMs': 0,
+        },
+      ],
+    });
+    expect(status.paths[0].sentShare10s, 70);
+    expect(status.paths[1].sentShare10s, 30);
+    expect(status.paths[2].sentShare10s, isNull);
+    expect(status.paths[3].sentShare10s, isNull);
+  });
+
+  test('formatSendShare renders the share token, em-dash when idle', () {
+    expect(formatSendShare(82), '82% sent (10s)');
+    expect(formatSendShare(100), '100% sent (10s)');
+    expect(formatSendShare(0), '0% sent (10s)');
+    expect(formatSendShare(null), '— sent (10s)');
+  });
+
+  test('topSharePath is the max share, null when none is measured', () {
+    SessionStatus statusWith(List<Map<String, dynamic>> paths) {
+      return SessionStatus.fromMap(<String, dynamic>{
+        'state': 'connected',
+        'paths': paths,
+      });
+    }
+
+    // Max wins; the first in snapshot order wins a tie.
+    final split = statusWith(<Map<String, dynamic>>[
+      <String, dynamic>{'pathIndex': 0, 'kind': 'QUIC', 'sentShare10s': 30},
+      <String, dynamic>{'pathIndex': 1, 'kind': 'QUIC', 'sentShare10s': 70},
+      <String, dynamic>{'pathIndex': 2, 'kind': 'QUIC', 'sentShare10s': 70},
+    ]);
+    expect(split.topSharePath?.pathIndex, 1);
+
+    // A single measured leg wins over unmeasured ones.
+    final one = statusWith(<Map<String, dynamic>>[
+      <String, dynamic>{'pathIndex': 0, 'kind': 'QUIC', 'sentShare10s': null},
+      <String, dynamic>{'pathIndex': 1, 'kind': 'QUIC', 'sentShare10s': 100},
+    ]);
+    expect(one.topSharePath?.pathIndex, 1);
+
+    // All null (idle session): no top leg, so the latency row and
+    // sparkline show the em-dash / zero, never a stale leg.
+    final idle = statusWith(<Map<String, dynamic>>[
+      <String, dynamic>{'pathIndex': 0, 'kind': 'QUIC', 'sentShare10s': null},
+      <String, dynamic>{'pathIndex': 1, 'kind': 'QUIC'},
+    ]);
+    expect(idle.topSharePath, isNull);
+
+    // No paths at all: also null.
+    expect(statusWith(<Map<String, dynamic>>[]).topSharePath, isNull);
+  });
+
   test('late-added Wi-Fi row is labelled Wi-Fi, not Cellular (regression 3)', () {
     // v419 session: cellular-only start (path 0), Wi-Fi joined
     // late (path 1). The platform sorts summaries by transport

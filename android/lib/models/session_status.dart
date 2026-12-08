@@ -9,11 +9,19 @@ import 'transport_grade.dart';
 // grade tracker that needed `PathStat` is deleted); this file
 // imports it only for `TransportGrade`, the snapshot's per-path
 // grade.
+/// Display form of a path's send share (4.120): "82% sent (10s)"
+/// for a measured share, "— sent (10s)" when the session window is
+/// idle (null share). The single source both screens use, so the
+/// string can never drift between them.
+String formatSendShare(int? share) {
+  if (share == null) return '— sent (10s)';
+  return '$share% sent (10s)';
+}
+
 class PathStat {
   /// Supervisor path index; null for peer-relay transports.
   final int? pathIndex;
   final String kind;
-  final bool active;
   final bool paused;
   final int outboundBytes;
   final int inboundBytes;
@@ -86,10 +94,17 @@ class PathStat {
   /// reads — no Dart-side grading anymore.
   final TransportGrade? grade;
 
+  /// This path's share of outbound bytes over the rolling 10 s
+  /// window (4.120), as an integer percent 0–100. Null while the
+  /// session window is idle (no traffic to share) and for snapshots
+  /// from builds that predate the field — never a fabricated 0.
+  /// The denominator counts each packet once, so a redundant leg
+  /// reads ~100 and shares sum to ~100 in non-redundant modes.
+  final int? sentShare10s;
+
   const PathStat({
     required this.pathIndex,
     required this.kind,
-    required this.active,
     this.paused = false,
     required this.outboundBytes,
     required this.inboundBytes,
@@ -107,13 +122,13 @@ class PathStat {
     this.quicLostBytes,
     this.quicSentPackets,
     this.grade,
+    this.sentShare10s,
   });
 
   factory PathStat.fromMap(Map<dynamic, dynamic> map) {
     return PathStat(
       pathIndex: (map['pathIndex'] as num?)?.toInt(),
       kind: map['kind'] as String? ?? 'Unknown',
-      active: map['active'] == true,
       paused: map['paused'] == true,
       outboundBytes: (map['outboundBytes'] as num?)?.toInt() ?? 0,
       inboundBytes: (map['inboundBytes'] as num?)?.toInt() ?? 0,
@@ -149,6 +164,7 @@ class PathStat {
       grade: TransportGrade.fromMap(
         map['grade'] as Map<dynamic, dynamic>?,
       ),
+      sentShare10s: (map['sentShare10s'] as num?)?.toInt(),
     );
   }
 
@@ -430,11 +446,21 @@ class SessionStatus {
   List<PathStat> get peerTransports =>
       paths.where((p) => p.isPeerRelay).toList();
 
-  PathStat? get activePath {
+  /// The path carrying the largest share of outbound bytes over
+  /// the rolling 10 s window (4.120) — the leg the latency row and
+  /// sparkline sample. First in snapshot order wins a tie. Null
+  /// when no path has a measured share (idle session, or snapshots
+  /// from builds that predate the field).
+  PathStat? get topSharePath {
+    PathStat? top;
     for (final path in paths) {
-      if (path.active) return path;
+      final share = path.sentShare10s;
+      if (share == null) continue;
+      if (top == null || share > top.sentShare10s!) {
+        top = path;
+      }
     }
-    return null;
+    return top;
   }
 
   /// Session-wide packet-loss rate: total lost / total sent over
