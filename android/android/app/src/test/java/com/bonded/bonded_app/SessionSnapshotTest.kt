@@ -273,6 +273,82 @@ class SessionSnapshotTest {
     }
 
     @Test
+    fun parseSessionPathsAndForward_roundTripsSendShare10s() {
+        // 4.120: the per-path send share (rolling 10 s window,
+        // integer percent, null while idle) must survive the
+        // Kotlin hop to Dart — parse reads it, the forward emits
+        // it under the same key. A missing key or an explicit null
+        // both read as null, never a fabricated 0.
+        val paths =
+                parseSessionPaths(
+                        JSONArray(
+                                """[
+                                    {"pathIndex": 0, "kind": "QUIC", "active": false,
+                                     "outboundBytes": 700, "inboundBytes": 90,
+                                     "lastRttMs": 12, "sentShare10s": 70},
+                                    {"pathIndex": 1, "kind": "WebSocketTls", "active": false,
+                                     "outboundBytes": 300, "inboundBytes": 0,
+                                     "lastRttMs": 0, "sentShare10s": 30},
+                                    {"pathIndex": 2, "kind": "QUIC", "active": false,
+                                     "outboundBytes": 0, "inboundBytes": 0,
+                                     "lastRttMs": 0, "sentShare10s": null},
+                                    {"pathIndex": 3, "kind": "QUIC", "active": false,
+                                     "outboundBytes": 0, "inboundBytes": 0,
+                                     "lastRttMs": 0}
+                                ]"""
+                        )
+                )
+        assertEquals(4, paths.size)
+        assertEquals(70, paths[0].sentShare10s)
+        assertEquals(30, paths[1].sentShare10s)
+        assertNull(paths[2].sentShare10s)
+        assertNull(paths[3].sentShare10s)
+
+        assertEquals(70, sessionPathStatToMap(paths[0])["sentShare10s"])
+        assertEquals(30, sessionPathStatToMap(paths[1])["sentShare10s"])
+        assertNull(sessionPathStatToMap(paths[2])["sentShare10s"])
+        assertNull(sessionPathStatToMap(paths[3])["sentShare10s"])
+    }
+
+    @Test
+    fun sessionPathStatToMap_nullSendShare10s_forwardsNull() {
+        // An idle session (no traffic in the window) forwards
+        // "sentShare10s" as null, so Dart shows the em-dash token
+        // — never an invented 0%.
+        val map =
+                sessionPathStatToMap(
+                        SessionPathStat(
+                                pathIndex = 0,
+                                kind = "QUIC",
+                                active = false,
+                                outboundBytes = 0,
+                                inboundBytes = 0,
+                                lastRttMs = 0,
+                                serverSeenAddress = null,
+                        )
+                )
+        assertNull(map["sentShare10s"])
+    }
+
+    @Test
+    fun parseSessionPaths_ignoresStaleSentShareKey() {
+        // Pinning test: the field is "sentShare10s" on the wire —
+        // a fixture using any other key must NOT populate the
+        // model, or a masking fixture hides a key drift again.
+        val paths =
+                parseSessionPaths(
+                        JSONArray(
+                                """[
+                                    {"kind": "QUIC", "sendShare": 70,
+                                     "sentShare": 70, "share10s": 70}
+                                ]"""
+                        )
+                )
+        assertEquals(1, paths.size)
+        assertNull(paths[0].sentShare10s)
+    }
+
+    @Test
     fun parseRelayedPeers_readsEntries() {
         val peers =
                 parseRelayedPeers(

@@ -138,6 +138,10 @@ data class SessionPathStat(
         /** Supervisor path index; null for peer-relay transports. */
         val pathIndex: Int?,
         val kind: String,
+        /** Which leg the scheduler currently prefers. Retained for
+         * [BatteryProfiler.activeNetworkKind]; no longer displayed
+         * (4.120 replaces the "active" tag with the per-path send
+         * share — see [sentShare10s]). */
         val active: Boolean,
         /** Debug-paused via long-press: still connected, but outbound
          * assignment treats the path as last resort. */
@@ -195,6 +199,13 @@ data class SessionPathStat(
          * Null when the path has no samples yet — the UI shows no
          * grade chip for an ungraded path. */
         val grade: SessionPathGrade? = null,
+        /** This path's share of outbound bytes over the rolling
+         * 10 s window (4.120), as an integer percent 0–100. Null
+         * while the session window is idle (no traffic to share),
+         * never a fabricated 0. The denominator counts each packet
+         * once, so a redundant leg reads ~100 and shares sum to
+         * ~100 in non-redundant modes. */
+        val sentShare10s: Int? = null,
 )
 
 /** Parse one path's grade object (4.117 slice 2). Null when the
@@ -290,6 +301,9 @@ internal fun parseSessionPaths(array: JSONArray?): List<SessionPathStat> {
                                 if (item.isNull("quicSentPackets")) null
                                 else item.optLong("quicSentPackets", 0),
                         grade = parseSessionPathGrade(item.optJSONObject("grade")),
+                        sentShare10s =
+                                if (item.isNull("sentShare10s")) null
+                                else item.optInt("sentShare10s", 0),
                 )
         )
     }
@@ -369,6 +383,7 @@ internal fun sessionPathStatToMap(path: SessionPathStat): Map<String, Any?> =
                 "quicLostBytes" to path.quicLostBytes,
                 "quicSentPackets" to path.quicSentPackets,
                 "grade" to path.grade?.let(::sessionPathGradeToMap),
+                "sentShare10s" to path.sentShare10s,
         )
 
 /** Serialize one per-served-peer stat for the Dart side (4.91).
