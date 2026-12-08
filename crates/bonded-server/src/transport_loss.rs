@@ -16,7 +16,16 @@
 //!   `TCP_INFO` read. The rate is retransmitted / first
 //!   transmissions, mirroring the client grade tracker (slice 2):
 //!   a path is one transport kind, so at most one counter pair is
-//!   `Some`; if both are `Some`, QUIC wins.
+//!   `Some`; if both are `Some`, QUIC wins. The cumulative rate is
+//!   diagnostics only since 4.122 slice 2: the redundancy policy
+//!   reads the 10 s rolling windowed rate instead (see
+//!   [`TransportLossStore::windowed_rate_at`]), because a leg with
+//!   heavy early loss can never dilute a cumulative rate below the
+//!   OFF threshold — 148 ON lines, 0 OFF lines in the 4.121 bench.
+//!   Each refresh also feeds its counter delta into the window, so
+//!   the window holds one delta per heartbeat refresh (5-10 s
+//!   active, 60 s idle): effectively "loss over the last heartbeat
+//!   interval(s)", coarser than the client's per-second buckets.
 //! * **Uplink liveness** — heartbeat PING arrivals per transport.
 //!   The server's receive loop sees `FLAG_PING` directly, so this
 //!   counts arrivals against the expected cadence instead of
@@ -37,8 +46,10 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::RwLock;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use bonded_core::grade::MIN_LOSS_SENT_PACKETS;
+use bonded_core::loss_window::LossWindow;
 use bonded_core::transport::{Transport, WireStats};
 
 /// How long PING arrival instants are retained per transport. Covers
@@ -80,7 +91,20 @@ pub struct TransportLoss {
     pub quic_sent_packets: Option<u64>,
     /// Latest downlink retransmit rate as a fraction 0..1, or `None`
     /// while no transport on this leg reports loss counters.
+    /// Cumulative, so diagnostics only since 4.122 slice 2 — the
+    /// redundancy policy reads [`TransportLossStore::windowed_rate_at`].
     pub retransmit_rate: Option<f64>,
+    /// Rolling 10 s window of per-refresh retransmit deltas
+    /// (4.122 slice 2), fed by [`TransportLossStore::record_wire_stats`].
+    /// Read at read time, never stored as a rate: the stored
+    /// cumulative rate above goes stale as buckets age out.
+    pub window: LossWindow,
+    /// Baseline cumulative counters for the window deltas: the
+    /// pair [`retransmit_rate_for`] selects from the last refresh
+    /// (QUIC wins if both pairs are present). One pair per
+    /// transport, since a transport is one kind. `None` before the
+    /// first measured refresh, or while the counters are unmeasured.
+    pub prev_counters: Option<(u64, u64)>,
     /// Cumulative heartbeat PINGs seen on this transport.
     pub ping_count: u64,
     /// When the last heartbeat PING arrived on this transport.
@@ -99,6 +123,8 @@ impl Default for TransportLoss {
             quic_lost_packets: None,
             quic_sent_packets: None,
             retransmit_rate: None,
+            window: LossWindow::default(),
+            prev_counters: None,
             ping_count: 0,
             last_ping_at: None,
             ping_arrivals: VecDeque::new(),
@@ -108,6 +134,24 @@ impl Default for TransportLoss {
 }
 
 impl TransportLoss {
+    /// Windowed retransmit rate (fraction 0–1) over the last
+    /// [`LossWindow::WINDOW_SECS`], or `None` while the window
+    /// holds fewer than [`MIN_LOSS_SENT_PACKETS`] first
+    /// transmissions (the same 100-packet gate the client grade
+    /// tracker applies) or no first transmissions at all. Computed
+    /// at read time from a clone of the window — the stored
+    /// cumulative rate goes stale as buckets age out, and read-time
+    /// computation is cheap (at most 10 buckets). The gate lives
+    /// here, in the accessor, not in the core type.
+    fn windowed_rate_at(&self, now_secs: u64) -> Option<f64> {
+        let (retrans, segs) = self.window.clone().totals(now_secs);
+        let first = segs.checked_sub(retrans)?;
+        if first < MIN_LOSS_SENT_PACKETS {
+            return None;
+        }
+        Some(retrans as f64 / first as f64)
+    }
+
     /// PING arrivals within `window` of `now`, oldest pruned.
     /// Pure over the stored instants, so tests can pass a fake `now`.
     // Read side for the 4.121 redundancy-policy slice; see PingLiveness.
@@ -144,6 +188,30 @@ pub fn retransmit_rate_for(stats: &WireStats) -> Option<f64> {
     None
 }
 
+/// The cumulative counter pair [`retransmit_rate_for`] selects from
+/// one `wire_stats` snapshot — the pair the window deltas are
+/// computed against. QUIC wins when both pairs are present (same
+/// preference as the rate: mixing would double-count one leg's
+/// loss). `None` while neither pair is fully measured.
+fn selected_counters(stats: &WireStats) -> Option<(u64, u64)> {
+    if let (Some(lost), Some(sent)) = (stats.quic_lost_packets, stats.quic_sent_packets) {
+        return Some((lost, sent));
+    }
+    if let (Some(retrans), Some(segs)) = (stats.tcp_retrans_segments, stats.tcp_data_segments) {
+        return Some((retrans, segs));
+    }
+    None
+}
+
+/// Unix time in whole seconds (wall clock, for the window's
+/// per-second buckets — same shape as the FFI's `unix_now_secs`).
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 /// Shared per-transport loss store, keyed by transport id. One store
 /// per session, owned by the [`SessionContext`]; connection tasks
 /// write their own transport's entry, the router reads.
@@ -162,7 +230,24 @@ impl TransportLossStore {
     /// deploy can confirm the store is being populated from the
     /// server log.
     pub fn record_wire_stats(&self, transport_id: u64, stats: &WireStats) {
+        self.record_wire_stats_at(transport_id, stats, unix_now_secs());
+    }
+
+    /// `record_wire_stats` with an injectable clock (tests).
+    /// The cumulative counters and `retransmit_rate` keep updating
+    /// as before (diagnostics); the refresh also feeds its counter
+    /// delta into the transport's 10 s rolling window, mirroring
+    /// the FFI's `record_tcp_counters` (4.121 slice 3) exactly: the
+    /// first refresh only baselines (no delta known yet); a counter
+    /// reset (a re-dialed transport restarts from zero) saturates
+    /// to a zero delta and re-baselines, never a negative one;
+    /// unmeasured counters clear the baseline, so a later
+    /// measurement cannot delta against a stale base. A tick with
+    /// no traffic records nothing (`LossWindow::record` drops
+    /// all-zero deltas). The delta is stamped with `now_secs`.
+    pub fn record_wire_stats_at(&self, transport_id: u64, stats: &WireStats, now_secs: u64) {
         let rate = retransmit_rate_for(stats);
+        let current = selected_counters(stats);
         let mut guard = self.inner.write().expect("loss store lock poisoned");
         let entry = guard.entry(transport_id).or_default();
         let first_record = entry.last_updated.is_none();
@@ -172,10 +257,34 @@ impl TransportLossStore {
         entry.quic_sent_packets = stats.quic_sent_packets;
         entry.retransmit_rate = rate;
         entry.last_updated = Some(Instant::now());
+        match (entry.prev_counters, current) {
+            (Some((prev_retrans, prev_segs)), Some((retrans, segs))) => {
+                entry.window.record(
+                    now_secs,
+                    retrans.saturating_sub(prev_retrans),
+                    segs.saturating_sub(prev_segs),
+                );
+                entry.prev_counters = Some((retrans, segs));
+            }
+            (None, Some(current)) => {
+                entry.prev_counters = Some(current);
+            }
+            (_, None) => {
+                entry.prev_counters = None;
+            }
+        }
         if first_record {
+            // The windowed rate is read here for the log schema, not
+            // because it is informative yet: the first refresh only
+            // baselines, so the window is necessarily empty and this
+            // reads None. The window fills from the second refresh
+            // on; a deploy confirms that through the windowed-rate
+            // accessor (the slice-3 bench), not this one line.
+            let windowed_rate = entry.windowed_rate_at(now_secs);
             tracing::info!(
                 transport_id,
                 retransmit_rate = ?rate,
+                windowed_rate = ?windowed_rate,
                 tcp_retrans_segments = ?stats.tcp_retrans_segments,
                 tcp_data_segments = ?stats.tcp_data_segments,
                 quic_lost_packets = ?stats.quic_lost_packets,
@@ -212,6 +321,36 @@ impl TransportLossStore {
             .expect("loss store lock poisoned")
             .get(&transport_id)
             .cloned()
+    }
+
+    /// Windowed retransmit rate (fraction 0–1) for a transport
+    /// over the last 10 s, or `None` while the window holds fewer
+    /// than 100 first transmissions or the transport is unknown.
+    /// The read side for the 4.122 slice-3 router policy switch;
+    /// no production reader yet, so the dead-code lint is silenced
+    /// here rather than on the whole module.
+    #[allow(dead_code)]
+    pub fn windowed_rate(&self, transport_id: u64) -> Option<f64> {
+        self.windowed_rate_at(transport_id, unix_now_secs())
+    }
+
+    /// `windowed_rate` with an injectable clock (tests). Computed
+    /// at read time from a clone of the entry's window (pruned by
+    /// `now_secs`), never stored — the stored cumulative rate goes
+    /// stale as buckets age out. Cadence note: the window is fed
+    /// once per heartbeat refresh (5-10 s active, 60 s idle), so it
+    /// typically holds 1–2 refresh deltas — effectively "loss over
+    /// the last heartbeat interval(s)", coarser than the client's
+    /// per-second buckets.
+    // Read side for the 4.122 slice-3 router policy switch; see
+    // windowed_rate.
+    #[allow(dead_code)]
+    pub fn windowed_rate_at(&self, transport_id: u64, now_secs: u64) -> Option<f64> {
+        self.inner
+            .read()
+            .expect("loss store lock poisoned")
+            .get(&transport_id)
+            .and_then(|entry| entry.windowed_rate_at(now_secs))
     }
 
     /// PING arrivals on a transport within `window` of now.
@@ -388,6 +527,189 @@ mod tests {
         assert_eq!(snap.retransmit_rate, Some(25.0 / 1000.0));
         assert!(snap.last_updated.is_some());
         assert!(store.snapshot(8).is_none());
+    }
+
+    fn unmeasured_stats() -> WireStats {
+        WireStats {
+            tx_bytes: None,
+            rx_bytes: None,
+            ping_frames_tx: 0,
+            quic_lost_packets: None,
+            quic_lost_bytes: None,
+            quic_sent_packets: None,
+            tcp_retrans_segments: None,
+            tcp_data_segments: None,
+        }
+    }
+
+    #[test]
+    fn record_wire_stats_feeds_window_deltas() {
+        let store = TransportLossStore::new();
+        // First refresh only baselines: the window is empty, so no
+        // windowed rate yet (the cumulative rate is still stored).
+        store.record_wire_stats_at(7, &tcp_stats(100, 10_000), 1_000);
+        assert_eq!(store.windowed_rate_at(7, 1_000), None);
+        assert_eq!(
+            store.snapshot(7).expect("entry recorded").retransmit_rate,
+            Some(100.0 / 9_900.0)
+        );
+        // Second refresh deltas (10 retrans / 1010 sent -> 1000
+        // first transmissions) into the window.
+        store.record_wire_stats_at(7, &tcp_stats(110, 11_010), 1_005);
+        assert_eq!(store.windowed_rate_at(7, 1_005), Some(10.0 / 1000.0));
+        // Cumulative keeps updating as before (diagnostics).
+        assert_eq!(
+            store.snapshot(7).expect("entry recorded").retransmit_rate,
+            Some(110.0 / 10_900.0)
+        );
+    }
+
+    #[test]
+    fn quic_counters_feed_window_and_win_over_tcp() {
+        let store = TransportLossStore::new();
+        store.record_wire_stats_at(7, &quic_stats(50, 5_000), 1_000);
+        store.record_wire_stats_at(7, &quic_stats(60, 6_000), 1_005);
+        assert_eq!(store.windowed_rate_at(7, 1_005), Some(10.0 / 990.0));
+        // Both pairs present: QUIC wins, so the next delta is
+        // against the QUIC baseline, not the TCP counters.
+        let mut both = quic_stats(70, 7_000);
+        both.tcp_retrans_segments = Some(500);
+        both.tcp_data_segments = Some(1_000);
+        store.record_wire_stats_at(7, &both, 1_010);
+        assert_eq!(store.windowed_rate_at(7, 1_010), Some(20.0 / 1_980.0));
+    }
+
+    #[test]
+    fn counter_reset_saturates_and_rebaselines() {
+        let store = TransportLossStore::new();
+        store.record_wire_stats_at(7, &tcp_stats(100, 10_000), 1_000);
+        store.record_wire_stats_at(7, &tcp_stats(110, 11_000), 1_005);
+        assert_eq!(store.windowed_rate_at(7, 1_005), Some(10.0 / 990.0));
+        // Re-dial restarts the counters from zero: the delta
+        // saturates to (0, 0) — nothing recorded, never negative —
+        // and the baseline moves to the reset counters.
+        store.record_wire_stats_at(7, &tcp_stats(0, 0), 1_010);
+        assert_eq!(store.windowed_rate_at(7, 1_010), Some(10.0 / 990.0));
+        // The next refresh deltas against the re-baselined (0, 0),
+        // not the pre-reset (110, 11000) — which would saturate to
+        // a zero delta and leave the windowed rate None once the
+        // 1005 bucket ages out at t=1015.
+        store.record_wire_stats_at(7, &tcp_stats(20, 1_020), 1_015);
+        assert_eq!(store.windowed_rate_at(7, 1_015), Some(20.0 / 1000.0));
+    }
+
+    #[test]
+    fn unmeasured_clears_baseline() {
+        let store = TransportLossStore::new();
+        store.record_wire_stats_at(7, &tcp_stats(100, 10_000), 1_000);
+        // Unmeasured refresh: no rate, and the baseline is cleared.
+        store.record_wire_stats_at(7, &unmeasured_stats(), 1_005);
+        assert_eq!(
+            store.snapshot(7).expect("entry recorded").retransmit_rate,
+            None
+        );
+        assert_eq!(store.windowed_rate_at(7, 1_005), None);
+        // The next measurement only baselines — it cannot delta
+        // against the stale (100, 10000) base.
+        store.record_wire_stats_at(7, &tcp_stats(0, 500), 1_010);
+        assert_eq!(store.windowed_rate_at(7, 1_010), None);
+        // And the refresh after that deltas against the new base:
+        // (10, 1000) -> 10/990. Against the stale base the delta
+        // would have saturated to (0, 0) and the rate stayed None.
+        store.record_wire_stats_at(7, &tcp_stats(10, 1_500), 1_015);
+        assert_eq!(store.windowed_rate_at(7, 1_015), Some(10.0 / 990.0));
+    }
+
+    #[test]
+    fn windowed_rate_at_with_injected_time() {
+        let store = TransportLossStore::new();
+        store.record_wire_stats_at(7, &tcp_stats(0, 0), 1_000);
+        store.record_wire_stats_at(7, &tcp_stats(50, 5_050), 1_001);
+        assert_eq!(store.windowed_rate_at(7, 1_001), Some(50.0 / 5_000.0));
+        // Still inside the 10 s window at t=1006...
+        assert_eq!(store.windowed_rate_at(7, 1_006), Some(50.0 / 5_000.0));
+        // ...but the bucket is exactly 10 s old at t=1011, so the
+        // window is empty and the rate is None again.
+        assert_eq!(store.windowed_rate_at(7, 1_011), None);
+        // Unknown transport: no window at all.
+        assert_eq!(store.windowed_rate_at(99, 1_001), None);
+    }
+
+    #[test]
+    fn windowed_diverges_from_cumulative_after_clean_recent_window() {
+        // The 4.121 bench shape: heavy early loss, then clean
+        // traffic. The cumulative rate can never dilute below the
+        // OFF threshold; the windowed rate can.
+        let store = TransportLossStore::new();
+        store.record_wire_stats_at(7, &tcp_stats(1_000, 10_000), 1_000);
+        store.record_wire_stats_at(7, &tcp_stats(1_100, 11_000), 1_005);
+        assert!((store.windowed_rate_at(7, 1_005).unwrap() - 100.0 / 900.0).abs() < 1e-9);
+        // Clean traffic dilutes the window but barely moves the
+        // cumulative rate.
+        store.record_wire_stats_at(7, &tcp_stats(1_100, 12_000), 1_010);
+        assert!((store.windowed_rate_at(7, 1_010).unwrap() - 100.0 / 1_900.0).abs() < 1e-9);
+        // Once the lossy bucket ages out, the window reads clean
+        // while the cumulative rate is still above the 5% ON band.
+        store.record_wire_stats_at(7, &tcp_stats(1_100, 13_000), 1_016);
+        let snap = store.snapshot(7).expect("entry recorded");
+        let cumulative = snap.retransmit_rate.expect("cumulative rate stored");
+        assert!(cumulative >= 0.05, "cumulative {cumulative} stays >= 5%");
+        let windowed = store.windowed_rate_at(7, 1_016).expect("windowed rate gated in");
+        assert!(windowed < 0.01, "windowed {windowed} drops below 1%");
+        assert_eq!(windowed, 0.0);
+    }
+
+    #[test]
+    fn minimum_sample_gate() {
+        let store = TransportLossStore::new();
+        store.record_wire_stats_at(7, &tcp_stats(0, 0), 1_000);
+        // 50 first transmissions in the window: below the 100
+        // gate, so no windowed rate — even though the core window
+        // itself would read 1/50 and the cumulative rate is stored.
+        store.record_wire_stats_at(7, &tcp_stats(1, 51), 1_001);
+        assert_eq!(store.windowed_rate_at(7, 1_001), None);
+        assert_eq!(
+            store.snapshot(7).expect("entry recorded").retransmit_rate,
+            Some(1.0 / 50.0)
+        );
+        // Exactly 100 first transmissions: the gate opens.
+        store.record_wire_stats_at(7, &tcp_stats(1, 101), 1_002);
+        assert_eq!(store.windowed_rate_at(7, 1_002), Some(1.0 / 100.0));
+    }
+
+    #[test]
+    fn remove_drops_window_and_baseline() {
+        let store = TransportLossStore::new();
+        store.record_wire_stats_at(7, &tcp_stats(100, 10_000), 1_000);
+        store.record_wire_stats_at(7, &tcp_stats(110, 11_000), 1_005);
+        assert_eq!(store.windowed_rate_at(7, 1_005), Some(10.0 / 990.0));
+        store.remove(7);
+        assert!(store.snapshot(7).is_none());
+        assert_eq!(store.windowed_rate_at(7, 1_005), None);
+        // A later transport reusing the id starts from a fresh
+        // baseline: the next delta is (1, 200) -> 1/199, not a
+        // delta against the removed (110, 11000) base (which would
+        // read ~891/8309).
+        store.record_wire_stats_at(7, &tcp_stats(1_000, 20_000), 1_010);
+        store.record_wire_stats_at(7, &tcp_stats(1_001, 20_200), 1_015);
+        let rate = store.windowed_rate_at(7, 1_015).expect("windowed rate");
+        assert!((rate - 1.0 / 199.0).abs() < 1e-9, "rate {rate} is 1/199");
+    }
+
+    #[test]
+    fn ping_and_loss_signals_stay_independent() {
+        let store = TransportLossStore::new();
+        let t0 = Instant::now();
+        store.note_ping_at(3, t0);
+        store.record_wire_stats_at(3, &tcp_stats(100, 10_000), 1_000);
+        store.record_wire_stats_at(3, &tcp_stats(110, 11_010), 1_005);
+        assert_eq!(store.snapshot(3).expect("entry recorded").ping_count, 1);
+        assert_eq!(store.pings_in_last_at(3, Duration::from_secs(60), t0), 1);
+        assert_eq!(store.windowed_rate_at(3, 1_005), Some(10.0 / 1000.0));
+        // A ping-only transport has no windowed rate.
+        store.note_ping_at(4, t0);
+        assert_eq!(store.windowed_rate_at(4, 1_005), None);
+        assert_eq!(store.pings_in_last_at(4, Duration::from_secs(60), t0), 1);
     }
 
     #[test]

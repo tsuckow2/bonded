@@ -94,6 +94,22 @@ impl LossWindow {
     /// retransmits reads `Some(0.0)`. Prunes stale buckets first,
     /// so this is fresh at every call.
     pub fn rate(&mut self, now_secs: u64) -> Option<f64> {
+        let (retrans, segs) = self.totals(now_secs);
+        let first = segs.checked_sub(retrans)?;
+        if first > 0 {
+            Some(retrans as f64 / first as f64)
+        } else {
+            None
+        }
+    }
+
+    /// (retransmitted, sent) segment sums over the window, after
+    /// pruning stale buckets. The server accessor (4.122 slice 2)
+    /// derives the first-transmission count from these sums and
+    /// applies its own minimum-sample gate there; the gate itself
+    /// does not live here, so the client's `recent_loss_rate`
+    /// keeps its current behavior.
+    pub fn totals(&mut self, now_secs: u64) -> (u64, u64) {
         self.prune(now_secs);
         let mut retrans: u64 = 0;
         let mut segs: u64 = 0;
@@ -101,12 +117,7 @@ impl LossWindow {
             retrans = retrans.saturating_add(bucket.retrans);
             segs = segs.saturating_add(bucket.segs);
         }
-        let first = segs.checked_sub(retrans)?;
-        if first > 0 {
-            Some(retrans as f64 / first as f64)
-        } else {
-            None
-        }
+        (retrans, segs)
     }
 
     /// Drop all recorded deltas (structural change: leg re-dial,
