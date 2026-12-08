@@ -409,10 +409,15 @@ pub struct SessionContext {
 
 impl SessionContext {
     pub fn new(forwarder: Arc<SmoltcpForwarder>, router: SessionOutboundRouter) -> Self {
+        // The router owns the session's loss store (4.121 slice 6):
+        // the connection tasks write it through `ctx.loss` and the
+        // router reads it for the server redundancy policy, so both
+        // sides must share one store, not two.
+        let loss = router.loss_store();
         Self {
             forwarder,
             router,
-            loss: Arc::new(crate::transport_loss::TransportLossStore::new()),
+            loss,
         }
     }
 }
@@ -424,6 +429,12 @@ pub struct SessionOutboundRouter {
     /// whose connection just died hands its undelivered response frame
     /// back here (see `requeue`) instead of dropping it.
     tx: mpsc::UnboundedSender<SessionFrame>,
+    /// Per-transport downlink loss + uplink PING liveness for this
+    /// session (4.121 slice 4 store, slice 6 reader). Owned here so
+    /// the router's redundancy policy can read it in `deliver`;
+    /// `SessionContext::new` clones this same Arc into `ctx.loss`,
+    /// so the connection tasks write the store the router reads.
+    loss: Arc<crate::transport_loss::TransportLossStore>,
 }
 
 struct RouterInner {
@@ -462,11 +473,38 @@ struct RouterInner {
 /// a flow's redundancy is refreshed on every uplink data frame
 /// alongside its last-used transport, so a live rule change on the
 /// client takes effect on the flow's next uplink packet.
+///
+/// The server half (4.121 slice 6) lives in the same entry but
+/// under its own rule: `server_redundant` is set and cleared by the
+/// router's loss policy in `deliver`, never by the client's flag.
+/// An unflagged uplink refreshes `redundant` (the client half) and
+/// the last-used transport but leaves the server half alone, so a
+/// client that stops marking a flow redundant does not cancel a
+/// server-side duplication the loss policy still wants. The two
+/// halves are independent: a flow fans out when EITHER is set.
+/// `server_redundant_since` is when the server half was marked (for
+/// the exit log line); `below_off_since` is when the return leg's
+/// loss first dropped below the OFF rate while the server half was
+/// set, and is what the 30 s sustained-recovery hysteresis times.
 #[derive(Clone, Copy)]
 struct FlowReturn {
     transport: u64,
     redundant: bool,
+    server_redundant: bool,
+    server_redundant_since: Option<Instant>,
+    below_off_since: Option<Instant>,
 }
+
+/// Server redundancy policy thresholds (4.121 slice 6, approved by
+/// Tom 2026-12-07 — the same ON ≥ 5% / OFF < 1% sustained 30 s /
+/// duplicate candidate ≤ 2% as the client's sustained-duplication
+/// policy in slice 5). The server decides unilaterally from its own
+/// loss store; the fan-out is capped at 2 legs (return leg +
+/// healthiest alternative).
+const SERVER_REDUNDANT_ON_RATE: f64 = 0.05;
+const SERVER_REDUNDANT_OFF_RATE: f64 = 0.01;
+const SERVER_REDUNDANT_CANDIDATE_MAX_RATE: f64 = 0.02;
+const SERVER_REDUNDANT_OFF_SUSTAIN: Duration = Duration::from_secs(30);
 
 /// Cap on the per-flow last-transport map (4.52). When the map is
 /// full, recording a new flow evicts one arbitrary entry — the
@@ -489,12 +527,20 @@ impl SessionOutboundRouter {
                 epoch: 0,
             })),
             tx: tx.clone(),
+            loss: Arc::new(crate::transport_loss::TransportLossStore::new()),
         };
         let task_router = router.clone();
         tokio::spawn(async move {
             task_router.run(rx).await;
         });
         (router, tx)
+    }
+
+    /// The session's shared per-transport loss store, written by the
+    /// connection tasks through `SessionContext::loss` and read by
+    /// the router's redundancy policy in `deliver`.
+    pub fn loss_store(&self) -> Arc<crate::transport_loss::TransportLossStore> {
+        self.loss.clone()
     }
 
     /// Hand a response frame back to the router for delivery to another
@@ -657,9 +703,26 @@ impl SessionOutboundRouter {
                     inner.flow_last_transport.remove(&victim);
                 }
             }
-            inner
-                .flow_last_transport
-                .insert(key, FlowReturn { transport: id, redundant });
+            // The refresh replaces the client half (`redundant`) and
+            // the last-used transport, but preserves the server half
+            // (4.121 slice 6): an unflagged uplink must not clear a
+            // server-side duplication the loss policy still wants.
+            // The server half is re-validated against the (possibly
+            // new) return leg's loss on the next `deliver`, so a leg
+            // move cannot leave a stale duplication running past the
+            // 30 s OFF hysteresis. Eviction above drops the whole
+            // entry, server half included.
+            let prev = inner.flow_last_transport.get(&key).copied();
+            inner.flow_last_transport.insert(
+                key,
+                FlowReturn {
+                    transport: id,
+                    redundant,
+                    server_redundant: prev.map(|r| r.server_redundant).unwrap_or(false),
+                    server_redundant_since: prev.and_then(|r| r.server_redundant_since),
+                    below_off_since: prev.and_then(|r| r.below_off_since),
+                },
+            );
         }
     }
 
@@ -703,49 +766,17 @@ impl SessionOutboundRouter {
                     .filter_map(|id| inner.transports.get(&id).map(|tx| (id, tx.clone())))
                     .collect()
             };
-            // Clone per target except the last, which takes the
-            // original: SessionFrame clones are cheap (the Bytes
-            // payload is refcounted), and every transport must
-            // receive the SAME frame (same sequence — the client
-            // deduplicates, or tolerates, by sequence). On a failed
-            // send the returned frame is the clone that was sent,
-            // except on the last target where it is the original —
-            // restore `pending` only in that case.
-            let mut pending = Some(frame);
-            let mut delivered = false;
-            let target_count = targets.len();
-            for (i, (id, tx)) in targets.into_iter().enumerate() {
-                let is_last = i + 1 == target_count;
-                let f = if is_last {
-                    pending.take().expect("pending frame should be present")
-                } else {
-                    pending
-                        .as_ref()
-                        .expect("pending frame should be present")
-                        .clone()
-                };
-                match tx.send(f) {
-                    Ok(()) => delivered = true,
-                    Err(tokio::sync::mpsc::error::SendError(returned)) => {
-                        tracing::debug!(
-                            transport_id = id,
-                            "ROUTER deliver: redundant fan-out sender closed, pruning"
-                        );
-                        let mut inner = self.inner.write().expect("router lock poisoned");
-                        inner.transports.remove(&id);
-                        inner.flow_last_transport.retain(|_, r| r.transport != id);
-                        if inner.last_active == Some(id) {
-                            inner.last_active = None;
-                        }
-                        if is_last {
-                            pending = Some(returned);
-                        }
-                    }
-                }
-            }
-            if !delivered {
-                tracing::warn!("ROUTER deliver: no live transports, frame dropped");
-            }
+            self.fan_out_to(frame, targets);
+            return;
+        }
+        // Server redundancy (4.121 slice 6): when the client's flag
+        // is not set, the router's own loss policy may still fan a
+        // flow out — see `server_redundancy_targets`. This runs after
+        // the client half above, so a client-flagged flow keeps the
+        // all-transports fan-out and the server policy only ever
+        // adds a second leg to an otherwise single-transport flow.
+        if let Some(targets) = self.server_redundancy_targets(&frame) {
+            self.fan_out_to(frame, targets);
             return;
         }
         // Build an ordered candidate list. For a multipath-capable
@@ -831,6 +862,214 @@ impl SessionOutboundRouter {
         }
         if pending.is_some() {
             tracing::warn!("ROUTER deliver: no live transports, frame dropped");
+        }
+    }
+
+    /// Send the SAME frame (same sequence — the client deduplicates
+    /// by sequence, or tolerates the duplicate as non-fatal) to each
+    /// target. Clone per target except the last, which takes the
+    /// original: SessionFrame clones are cheap (the Bytes payload is
+    /// refcounted). A closed sender is pruned and the fan-out
+    /// continues on the rest; the frame is dropped only when no live
+    /// transport remains. On a failed send the returned frame is the
+    /// clone that was sent, except on the last target where it is
+    /// the original — restore `pending` only in that case. Shared by
+    /// the client-flagged (4.54, all live transports) and the
+    /// server-policy (4.121 slice 6, exactly two legs) fan-outs.
+    fn fan_out_to(
+        &self,
+        frame: SessionFrame,
+        targets: Vec<(u64, mpsc::UnboundedSender<SessionFrame>)>,
+    ) {
+        let mut pending = Some(frame);
+        let mut delivered = false;
+        let target_count = targets.len();
+        for (i, (id, tx)) in targets.into_iter().enumerate() {
+            let is_last = i + 1 == target_count;
+            let f = if is_last {
+                pending.take().expect("pending frame should be present")
+            } else {
+                pending
+                    .as_ref()
+                    .expect("pending frame should be present")
+                    .clone()
+            };
+            match tx.send(f) {
+                Ok(()) => delivered = true,
+                Err(tokio::sync::mpsc::error::SendError(returned)) => {
+                    tracing::debug!(
+                        transport_id = id,
+                        "ROUTER deliver: redundant fan-out sender closed, pruning"
+                    );
+                    let mut inner = self.inner.write().expect("router lock poisoned");
+                    inner.transports.remove(&id);
+                    inner.flow_last_transport.retain(|_, r| r.transport != id);
+                    if inner.last_active == Some(id) {
+                        inner.last_active = None;
+                    }
+                    if is_last {
+                        pending = Some(returned);
+                    }
+                }
+            }
+        }
+        if !delivered {
+            tracing::warn!("ROUTER deliver: no live transports, frame dropped");
+        }
+    }
+
+    /// Healthiest live alternative to `return_id` for server-side
+    /// duplication: a measured downlink retransmit rate at or below
+    /// the candidate cap, lowest rate wins. A transport with no
+    /// measured rate is not a candidate — no evidence of loss is not
+    /// evidence of health (same stance as the client's slice-5
+    /// target selection, where a leg with no measured loss is not
+    /// known-healthy). Cellular targets are allowed: the server has
+    /// no leg-type view, and duplication (not migration) is the safe
+    /// direction for an unproven leg.
+    fn best_redundancy_alternative(&self, inner: &RouterInner, return_id: u64) -> Option<u64> {
+        inner
+            .transports
+            .keys()
+            .filter(|&&id| id != return_id)
+            .filter_map(|&id| {
+                let rate = self
+                    .loss
+                    .snapshot(id)
+                    .and_then(|entry| entry.retransmit_rate)?;
+                if rate <= SERVER_REDUNDANT_CANDIDATE_MAX_RATE {
+                    Some((id, rate))
+                } else {
+                    None
+                }
+            })
+            .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+            .map(|(id, _)| id)
+    }
+
+    /// Server redundancy policy (4.121 slice 6, decided by the
+    /// server unilaterally from its own loss store — no client
+    /// signalling). Returns the two fan-out targets [return leg,
+    /// healthiest alternative] when this flow's return traffic
+    /// should be duplicated, or `None` for the normal
+    /// single-transport path.
+    ///
+    /// Entry: the flow's return leg has a measured downlink
+    /// retransmit rate at or above ON (5%) and a healthy alternative
+    /// (≤ 2%) exists. The rate is the store's latest cumulative
+    /// rate, refreshed on each heartbeat PING (5–10 s on an active
+    /// leg) — the server has no windowed rate, so unlike the
+    /// client's slice-5 policy there is no two-decide entry
+    /// requirement and no 10 s window; one degraded refresh at
+    /// deliver time marks the flow. Exit: the return leg's rate
+    /// below OFF (1%) sustained 30 s clears the server half. An
+    /// unmeasured return leg (no rate) neither enters nor starts
+    /// the OFF clock — unknown loss keeps duplicating, it does not
+    /// stop it. A flow with no uplink yet (no return leg known) or
+    /// a session that never advertised multipath capability never
+    /// fans out here: an old client only reads its active transport.
+    /// While the server half is set but no healthy alternative
+    /// exists, delivery stays single-transport and the half is
+    /// kept, so duplication resumes when a healthy leg appears.
+    /// Entry and exit log at INFO per flow so the bench can
+    /// attribute behaviour from the Dell server log.
+    fn server_redundancy_targets(
+        &self,
+        frame: &SessionFrame,
+    ) -> Option<Vec<(u64, mpsc::UnboundedSender<SessionFrame>)>> {
+        let key = bonded_core::flow::flow_key(&frame.payload)?;
+        let mut inner = self.inner.write().expect("router lock poisoned");
+        if !inner.multipath_capable {
+            return None;
+        }
+        let record = inner.flow_last_transport.get(&key).copied()?;
+        let return_id = record.transport;
+        let return_tx = inner.transports.get(&return_id)?.clone();
+        let return_rate = self
+            .loss
+            .snapshot(return_id)
+            .and_then(|entry| entry.retransmit_rate);
+        let now = Instant::now();
+        if record.server_redundant {
+            // The OFF hysteresis lives here: the clock starts when
+            // the return leg's loss first drops below OFF, resets on
+            // any lossy or unmeasured refresh, and only fires after
+            // 30 s sustained below OFF. The clock update is scoped
+            // so its mutable borrow ends before the alternative
+            // lookup borrows `inner` again.
+            let cleared = {
+                let entry = inner
+                    .flow_last_transport
+                    .get_mut(&key)
+                    .expect("flow record present");
+                match return_rate {
+                    Some(rate) if rate < SERVER_REDUNDANT_OFF_RATE => {
+                        let since = match entry.below_off_since {
+                            Some(since) => since,
+                            None => {
+                                entry.below_off_since = Some(now);
+                                now
+                            }
+                        };
+                        if now.duration_since(since) >= SERVER_REDUNDANT_OFF_SUSTAIN {
+                            let held_for = entry
+                                .server_redundant_since
+                                .map(|marked| now.duration_since(marked));
+                            entry.server_redundant = false;
+                            entry.server_redundant_since = None;
+                            entry.below_off_since = None;
+                            tracing::info!(
+                                flow_key = key,
+                                return_transport = return_id,
+                                return_loss = rate,
+                                redundant_for = ?held_for,
+                                "router: server redundancy OFF for flow, return leg below 1% for 30s"
+                            );
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    _ => {
+                        entry.below_off_since = None;
+                        false
+                    }
+                }
+            };
+            if cleared {
+                return None;
+            }
+            let alternative = self.best_redundancy_alternative(&inner, return_id)?;
+            let alternative_tx = inner.transports.get(&alternative)?.clone();
+            Some(vec![(return_id, return_tx), (alternative, alternative_tx)])
+        } else {
+            match return_rate {
+                Some(rate) if rate >= SERVER_REDUNDANT_ON_RATE => {
+                    let alternative = self.best_redundancy_alternative(&inner, return_id)?;
+                    let alternative_rate = self
+                        .loss
+                        .snapshot(alternative)
+                        .and_then(|entry| entry.retransmit_rate);
+                    let entry = inner
+                        .flow_last_transport
+                        .get_mut(&key)
+                        .expect("flow record present");
+                    entry.server_redundant = true;
+                    entry.server_redundant_since = Some(now);
+                    entry.below_off_since = None;
+                    tracing::info!(
+                        flow_key = key,
+                        return_transport = return_id,
+                        return_loss = rate,
+                        alternative_transport = alternative,
+                        alternative_loss = ?alternative_rate,
+                        "router: server redundancy ON for flow, return leg loss >= 5%"
+                    );
+                    let alternative_tx = inner.transports.get(&alternative)?.clone();
+                    Some(vec![(return_id, return_tx), (alternative, alternative_tx)])
+                }
+                _ => None,
+            }
         }
     }
 
@@ -3710,6 +3949,35 @@ mod tests {
         packet
     }
 
+    /// TCP wire-stats snapshot with a chosen retransmit rate for
+    /// server-redundancy tests: rate = retrans / (segs - retrans),
+    /// the same shape as `transport_loss`'s own test helper.
+    fn router_tcp_loss_stats(retrans: u64, segs: u64) -> bonded_core::transport::WireStats {
+        bonded_core::transport::WireStats {
+            tx_bytes: Some(0),
+            rx_bytes: Some(0),
+            ping_frames_tx: 0,
+            quic_lost_packets: None,
+            quic_lost_bytes: None,
+            quic_sent_packets: None,
+            tcp_retrans_segments: Some(retrans),
+            tcp_data_segments: Some(segs),
+        }
+    }
+
+    /// Distinct IPv4/TCP packet per index, for filling the router's
+    /// flow map: the source port cycles and the destination octet
+    /// carries the high bits, so indices stay distinct well past
+    /// the 4096-entry cap.
+    fn router_test_packet_indexed(i: u32) -> Vec<u8> {
+        router_test_packet(
+            Ipv4Addr::new(10, 8, 0, 2),
+            Ipv4Addr::new(93, 184, 216, 34 + (i / 60000) as u8),
+            1024 + (i % 60000) as u16,
+            443,
+        )
+    }
+
     fn router_test_frame(payload: Vec<u8>) -> SessionFrame {
         router_test_frame_flags(payload, 0)
     }
@@ -4016,6 +4284,431 @@ mod tests {
             2,
         )];
         assert_eq!(got1, expected == 1, "reply must stay on its hash pin");
+    }
+
+    /// Server redundancy (4.121 slice 6): a flow whose return leg
+    /// has a measured downlink retransmit rate at or above 5% fans
+    /// out to [return leg + healthiest alternative] even though the
+    /// client's uplink never carried FLAG_REDUNDANT.
+    #[tokio::test]
+    async fn deliver_server_redundancy_fans_out_on_degraded_return_leg() {
+        let (router, _tx) = SessionOutboundRouter::new();
+        let (tx1, mut rx1) = mpsc::unbounded_channel::<SessionFrame>();
+        let (tx2, mut rx2) = mpsc::unbounded_channel::<SessionFrame>();
+        router.add_transport(1, tx1);
+        router.add_transport(2, tx2);
+        router.note_frame_flags(bonded_core::session::FLAG_MULTIPATH_RECV);
+        let client = Ipv4Addr::new(10, 8, 0, 2);
+        let server = Ipv4Addr::new(93, 184, 216, 34);
+        let uplink = router_test_packet(client, server, 51000, 443);
+        let downlink = router_test_packet(server, client, 443, 51000);
+
+        // Unflagged uplink on 1; leg 1 lossy at 8%, leg 2 clean.
+        router.note_frame(1, &router_test_frame(uplink));
+        router
+            .loss_store()
+            .record_wire_stats(1, &router_tcp_loss_stats(80, 1080));
+        router
+            .loss_store()
+            .record_wire_stats(2, &router_tcp_loss_stats(0, 1000));
+        router.deliver(router_test_frame(downlink.clone()));
+        let got1 = rx1.try_recv().expect("degraded return leg must get its copy");
+        let got2 = rx2.try_recv().expect("healthy alternative must get the duplicate");
+        assert_eq!(got1.header.sequence, got2.header.sequence);
+        assert_eq!(got1.payload, got2.payload);
+        assert!(rx1.try_recv().is_err(), "exactly one copy per transport");
+        assert!(rx2.try_recv().is_err(), "exactly one copy per transport");
+    }
+
+    /// Server redundancy does not fire on a healthy return leg:
+    /// 0.5% loss stays single-transport on the return leg.
+    #[tokio::test]
+    async fn deliver_server_redundancy_no_fan_out_when_healthy() {
+        let (router, _tx) = SessionOutboundRouter::new();
+        let (tx1, mut rx1) = mpsc::unbounded_channel::<SessionFrame>();
+        let (tx2, mut rx2) = mpsc::unbounded_channel::<SessionFrame>();
+        router.add_transport(1, tx1);
+        router.add_transport(2, tx2);
+        router.note_frame_flags(bonded_core::session::FLAG_MULTIPATH_RECV);
+        let client = Ipv4Addr::new(10, 8, 0, 2);
+        let server = Ipv4Addr::new(93, 184, 216, 34);
+        let uplink = router_test_packet(client, server, 51000, 443);
+        let downlink = router_test_packet(server, client, 443, 51000);
+
+        router.note_frame(1, &router_test_frame(uplink));
+        router
+            .loss_store()
+            .record_wire_stats(1, &router_tcp_loss_stats(5, 1005));
+        router
+            .loss_store()
+            .record_wire_stats(2, &router_tcp_loss_stats(0, 1000));
+        router.deliver(router_test_frame(downlink));
+        assert!(rx1.try_recv().is_ok(), "healthy reply must return on 1");
+        assert!(rx2.try_recv().is_err(), "healthy reply must not fan out to 2");
+    }
+
+    /// The OFF hysteresis: once the server half is set, a return
+    /// leg recovering below 1% keeps duplicating until it has stayed
+    /// below 1% for 30 s, and a lossy refresh in between restarts
+    /// the clock.
+    #[tokio::test]
+    async fn deliver_server_redundancy_hysteresis_on_then_off() {
+        let (router, _tx) = SessionOutboundRouter::new();
+        let (tx1, mut rx1) = mpsc::unbounded_channel::<SessionFrame>();
+        let (tx2, mut rx2) = mpsc::unbounded_channel::<SessionFrame>();
+        router.add_transport(1, tx1);
+        router.add_transport(2, tx2);
+        router.note_frame_flags(bonded_core::session::FLAG_MULTIPATH_RECV);
+        let client = Ipv4Addr::new(10, 8, 0, 2);
+        let server = Ipv4Addr::new(93, 184, 216, 34);
+        let uplink = router_test_packet(client, server, 51000, 443);
+        let downlink = router_test_packet(server, client, 443, 51000);
+        let key = bonded_core::flow::flow_key(&uplink).expect("flow key");
+
+        router.note_frame(1, &router_test_frame(uplink.clone()));
+        let set_leg1 = |router: &SessionOutboundRouter, retrans: u64, segs: u64| {
+            router
+                .loss_store()
+                .record_wire_stats(1, &router_tcp_loss_stats(retrans, segs));
+        };
+        router
+            .loss_store()
+            .record_wire_stats(2, &router_tcp_loss_stats(0, 1000));
+        // Mark ON at 8%.
+        set_leg1(&router, 80, 1080);
+        router.deliver(router_test_frame(downlink.clone()));
+        assert!(rx1.try_recv().is_ok(), "ON: return leg must get its copy");
+        assert!(rx2.try_recv().is_ok(), "ON: alternative must get the duplicate");
+
+        // Recover to 0.5%: still duplicating, the 30 s clock has
+        // only just started.
+        set_leg1(&router, 5, 1005);
+        router.deliver(router_test_frame(downlink.clone()));
+        assert!(rx1.try_recv().is_ok(), "recovering: still duplicating");
+        assert!(rx2.try_recv().is_ok(), "recovering: still duplicating");
+
+        // A lossy refresh restarts the clock: back above 5%, then
+        // below 1% again — still duplicating, the fresh clock has
+        // not run 30 s.
+        set_leg1(&router, 80, 1080);
+        router.deliver(router_test_frame(downlink.clone()));
+        assert!(rx1.try_recv().is_ok(), "relapse: still duplicating");
+        assert!(rx2.try_recv().is_ok(), "relapse: still duplicating");
+        set_leg1(&router, 5, 1005);
+        router.deliver(router_test_frame(downlink.clone()));
+        assert!(rx1.try_recv().is_ok(), "re-recovering: still duplicating");
+        assert!(rx2.try_recv().is_ok(), "re-recovering: still duplicating");
+
+        // Age the OFF clock past 30 s: the next deliver clears the
+        // server half and returns to a single copy.
+        {
+            let mut inner = router.inner.write().expect("router lock poisoned");
+            let entry = inner
+                .flow_last_transport
+                .get_mut(&key)
+                .expect("flow record present");
+            entry.below_off_since = Some(Instant::now() - Duration::from_secs(31));
+        }
+        router.deliver(router_test_frame(downlink.clone()));
+        assert!(rx1.try_recv().is_ok(), "OFF: reply must return on 1");
+        assert!(rx2.try_recv().is_err(), "OFF: reply must stop fanning out to 2");
+        {
+            let inner = router.inner.read().expect("router lock poisoned");
+            let entry = inner
+                .flow_last_transport
+                .get(&key)
+                .expect("flow record present");
+            assert!(!entry.server_redundant, "server half must be cleared");
+        }
+        // And it stays off while the leg stays healthy.
+        router.deliver(router_test_frame(downlink));
+        assert!(rx1.try_recv().is_ok(), "stays off: reply on 1");
+        assert!(rx2.try_recv().is_err(), "stays off: no fan-out to 2");
+    }
+
+    /// Server redundancy on a single-transport session is exactly
+    /// one copy: there is no alternative leg to duplicate onto.
+    #[tokio::test]
+    async fn deliver_server_redundancy_single_transport_gets_exactly_one_copy() {
+        let (router, _tx) = SessionOutboundRouter::new();
+        let (tx1, mut rx1) = mpsc::unbounded_channel::<SessionFrame>();
+        router.add_transport(1, tx1);
+        router.note_frame_flags(bonded_core::session::FLAG_MULTIPATH_RECV);
+        let client = Ipv4Addr::new(10, 8, 0, 2);
+        let server = Ipv4Addr::new(93, 184, 216, 34);
+        let uplink = router_test_packet(client, server, 51000, 443);
+        let downlink = router_test_packet(server, client, 443, 51000);
+
+        router.note_frame(1, &router_test_frame(uplink));
+        router
+            .loss_store()
+            .record_wire_stats(1, &router_tcp_loss_stats(80, 1080));
+        router.deliver(router_test_frame(downlink));
+        assert!(rx1.try_recv().is_ok(), "single transport must get the reply");
+        assert!(rx1.try_recv().is_err(), "single transport must get exactly one copy");
+    }
+
+    /// No server fan-out without multipath capability: the gate is
+    /// the same as the client-flagged fan-out — an old client only
+    /// reads its active transport.
+    #[tokio::test]
+    async fn deliver_server_redundancy_no_fan_out_without_multipath_capable() {
+        let (router, _tx) = SessionOutboundRouter::new();
+        let (tx1, mut rx1) = mpsc::unbounded_channel::<SessionFrame>();
+        let (tx2, mut rx2) = mpsc::unbounded_channel::<SessionFrame>();
+        router.add_transport(1, tx1);
+        router.add_transport(2, tx2);
+        // Deliberately no note_frame_flags(FLAG_MULTIPATH_RECV).
+        let client = Ipv4Addr::new(10, 8, 0, 2);
+        let server = Ipv4Addr::new(93, 184, 216, 34);
+        let uplink = router_test_packet(client, server, 51000, 443);
+        let downlink = router_test_packet(server, client, 443, 51000);
+
+        router.note_frame(2, &router_test_frame(uplink));
+        router
+            .loss_store()
+            .record_wire_stats(2, &router_tcp_loss_stats(80, 1080));
+        router
+            .loss_store()
+            .record_wire_stats(1, &router_tcp_loss_stats(0, 1000));
+        router.deliver(router_test_frame(downlink));
+        assert!(rx2.try_recv().is_ok(), "reply must go to the last-active transport");
+        assert!(rx1.try_recv().is_err(), "no server fan-out without multipath capability");
+    }
+
+    /// The server half is NOT cleared by an unflagged uplink: the
+    /// client half would clear (see the 4.54 test above), but the
+    /// server policy keeps duplicating while the return leg stays
+    /// lossy.
+    #[tokio::test]
+    async fn deliver_server_redundancy_not_cleared_by_unflagged_uplink() {
+        let (router, _tx) = SessionOutboundRouter::new();
+        let (tx1, mut rx1) = mpsc::unbounded_channel::<SessionFrame>();
+        let (tx2, mut rx2) = mpsc::unbounded_channel::<SessionFrame>();
+        router.add_transport(1, tx1);
+        router.add_transport(2, tx2);
+        router.note_frame_flags(bonded_core::session::FLAG_MULTIPATH_RECV);
+        let client = Ipv4Addr::new(10, 8, 0, 2);
+        let server = Ipv4Addr::new(93, 184, 216, 34);
+        let uplink = router_test_packet(client, server, 51000, 443);
+        let downlink = router_test_packet(server, client, 443, 51000);
+        let key = bonded_core::flow::flow_key(&uplink).expect("flow key");
+
+        // Unflagged uplink throughout: mark ON at 8% loss.
+        router.note_frame(1, &router_test_frame(uplink.clone()));
+        router
+            .loss_store()
+            .record_wire_stats(1, &router_tcp_loss_stats(80, 1080));
+        router
+            .loss_store()
+            .record_wire_stats(2, &router_tcp_loss_stats(0, 1000));
+        router.deliver(router_test_frame(downlink.clone()));
+        assert!(rx1.try_recv().is_ok(), "ON: return leg must get its copy");
+        assert!(rx2.try_recv().is_ok(), "ON: alternative must get the duplicate");
+
+        // Another unflagged uplink on the same leg: the server half
+        // survives it, the client half stays clear.
+        router.note_frame(1, &router_test_frame(uplink));
+        {
+            let inner = router.inner.read().expect("router lock poisoned");
+            let entry = inner
+                .flow_last_transport
+                .get(&key)
+                .expect("flow record present");
+            assert!(!entry.redundant, "client half must be clear after unflagged uplink");
+            assert!(entry.server_redundant, "server half must survive unflagged uplink");
+        }
+        router.deliver(router_test_frame(downlink));
+        assert!(rx1.try_recv().is_ok(), "still ON: return leg must get its copy");
+        assert!(rx2.try_recv().is_ok(), "still ON: alternative must get the duplicate");
+    }
+
+    /// A degraded return leg with no healthy alternative stays
+    /// single-transport and does not mark the flow: duplicating
+    /// onto a 5% leg would waste bytes, not buy reliability.
+    #[tokio::test]
+    async fn deliver_server_redundancy_no_healthy_alternative_stays_single() {
+        let (router, _tx) = SessionOutboundRouter::new();
+        let (tx1, mut rx1) = mpsc::unbounded_channel::<SessionFrame>();
+        let (tx2, mut rx2) = mpsc::unbounded_channel::<SessionFrame>();
+        router.add_transport(1, tx1);
+        router.add_transport(2, tx2);
+        router.note_frame_flags(bonded_core::session::FLAG_MULTIPATH_RECV);
+        let client = Ipv4Addr::new(10, 8, 0, 2);
+        let server = Ipv4Addr::new(93, 184, 216, 34);
+        let uplink = router_test_packet(client, server, 51000, 443);
+        let downlink = router_test_packet(server, client, 443, 51000);
+        let key = bonded_core::flow::flow_key(&uplink).expect("flow key");
+
+        router.note_frame(1, &router_test_frame(uplink));
+        router
+            .loss_store()
+            .record_wire_stats(1, &router_tcp_loss_stats(80, 1080));
+        router
+            .loss_store()
+            .record_wire_stats(2, &router_tcp_loss_stats(50, 1050));
+        router.deliver(router_test_frame(downlink));
+        assert!(rx1.try_recv().is_ok(), "reply must return on 1");
+        assert!(rx2.try_recv().is_err(), "no fan-out onto a 5% leg");
+        {
+            let inner = router.inner.read().expect("router lock poisoned");
+            let entry = inner
+                .flow_last_transport
+                .get(&key)
+                .expect("flow record present");
+            assert!(!entry.server_redundant, "flow must not be marked without a candidate");
+        }
+    }
+
+    /// With several healthy alternatives the fan-out is exactly two
+    /// legs — return leg + the healthiest alternative — never all
+    /// live transports.
+    #[tokio::test]
+    async fn deliver_server_redundancy_picks_healthiest_alternative() {
+        let (router, _tx) = SessionOutboundRouter::new();
+        let (tx1, mut rx1) = mpsc::unbounded_channel::<SessionFrame>();
+        let (tx2, mut rx2) = mpsc::unbounded_channel::<SessionFrame>();
+        let (tx3, mut rx3) = mpsc::unbounded_channel::<SessionFrame>();
+        router.add_transport(1, tx1);
+        router.add_transport(2, tx2);
+        router.add_transport(3, tx3);
+        router.note_frame_flags(bonded_core::session::FLAG_MULTIPATH_RECV);
+        let client = Ipv4Addr::new(10, 8, 0, 2);
+        let server = Ipv4Addr::new(93, 184, 216, 34);
+        let uplink = router_test_packet(client, server, 51000, 443);
+        let downlink = router_test_packet(server, client, 443, 51000);
+
+        router.note_frame(1, &router_test_frame(uplink));
+        router
+            .loss_store()
+            .record_wire_stats(1, &router_tcp_loss_stats(80, 1080));
+        router
+            .loss_store()
+            .record_wire_stats(2, &router_tcp_loss_stats(15, 1015));
+        router
+            .loss_store()
+            .record_wire_stats(3, &router_tcp_loss_stats(2, 1002));
+        router.deliver(router_test_frame(downlink));
+        assert!(rx1.try_recv().is_ok(), "return leg must get its copy");
+        assert!(rx2.try_recv().is_err(), "1.5% leg must not get a copy");
+        assert!(rx3.try_recv().is_ok(), "healthiest leg (0.2%) must get the duplicate");
+    }
+
+    /// Flow-entry eviction clears the server half with the entry:
+    /// an evicted flow falls back to its hash pin (one copy), it
+    /// does not keep fanning out on a stale policy mark. Which entry
+    /// `note_frame` evicts is arbitrary (HashMap iteration order —
+    /// probed: a given entry may survive ~200k notes under some map
+    /// seeds), so this test does not wait for one chosen flow to be
+    /// evicted: it marks EVERY entry server-redundant, evicts one,
+    /// finds it by diffing, and shows that flow no longer fans out.
+    #[tokio::test]
+    async fn deliver_server_redundancy_eviction_clears_server_half() {
+        let (router, _tx) = SessionOutboundRouter::new();
+        let (tx1, mut rx1) = mpsc::unbounded_channel::<SessionFrame>();
+        let (tx2, mut rx2) = mpsc::unbounded_channel::<SessionFrame>();
+        router.add_transport(1, tx1);
+        router.add_transport(2, tx2);
+        router.note_frame_flags(bonded_core::session::FLAG_MULTIPATH_RECV);
+
+        // Fill the map to its 4096-entry cap with distinct flows,
+        // all arriving on transport 1.
+        let mut keys = Vec::with_capacity(4096);
+        for i in 0..4096u32 {
+            let uplink = router_test_packet_indexed(i);
+            keys.push(bonded_core::flow::flow_key(&uplink).expect("flow key"));
+            router.note_frame(1, &router_test_frame(uplink));
+        }
+        {
+            let inner = router.inner.read().expect("router lock poisoned");
+            assert_eq!(
+                inner.flow_last_transport.len(),
+                4096,
+                "map must be at its cap before marking"
+            );
+        }
+
+        // Degraded return leg (8%), healthy alternative: every
+        // flow's return traffic fans out, marking all of them.
+        router
+            .loss_store()
+            .record_wire_stats(1, &router_tcp_loss_stats(80, 1080));
+        router
+            .loss_store()
+            .record_wire_stats(2, &router_tcp_loss_stats(0, 1000));
+        for i in 0..4096u32 {
+            // Tuple-reversed packet: same direction-independent key.
+            let downlink = router_test_packet(
+                Ipv4Addr::new(93, 184, 216, 34 + (i / 60000) as u8),
+                Ipv4Addr::new(10, 8, 0, 2),
+                443,
+                1024 + (i % 60000) as u16,
+            );
+            router.deliver(router_test_frame(downlink));
+        }
+        {
+            let inner = router.inner.read().expect("router lock poisoned");
+            assert_eq!(
+                inner
+                    .flow_last_transport
+                    .values()
+                    .filter(|r| r.server_redundant)
+                    .count(),
+                4096,
+                "every flow must be marked server-redundant"
+            );
+        }
+
+        // One fresh flow evicts exactly one entry. Find it by
+        // diffing against the recorded keys.
+        router.note_frame(
+            1,
+            &router_test_frame(router_test_packet_indexed(100_000)),
+        );
+        let evicted_key = {
+            let inner = router.inner.read().expect("router lock poisoned");
+            assert_eq!(
+                inner.flow_last_transport.len(),
+                4096,
+                "map must stay at its cap after eviction"
+            );
+            assert_eq!(
+                inner
+                    .flow_last_transport
+                    .values()
+                    .filter(|r| r.server_redundant)
+                    .count(),
+                4095,
+                "eviction must take exactly one server-redundant entry with it"
+            );
+            let missing: Vec<u64> = keys
+                .iter()
+                .copied()
+                .filter(|k| !inner.flow_last_transport.contains_key(k))
+                .collect();
+            assert_eq!(missing.len(), 1, "exactly one entry must be evicted");
+            missing[0]
+        };
+
+        // Drain the 4096 fan-out copies, then deliver the evicted
+        // flow's return traffic: exactly one copy, on its hash pin.
+        while rx1.try_recv().is_ok() {}
+        while rx2.try_recv().is_ok() {}
+        let evicted_i = keys
+            .iter()
+            .position(|&k| k == evicted_key)
+            .expect("evicted key is one of the recorded flows")
+            as u32;
+        let downlink = router_test_packet(
+            Ipv4Addr::new(93, 184, 216, 34 + (evicted_i / 60000) as u8),
+            Ipv4Addr::new(10, 8, 0, 2),
+            443,
+            1024 + (evicted_i % 60000) as u16,
+        );
+        router.deliver(router_test_frame(downlink));
+        let got1 = rx1.try_recv().is_ok();
+        let got2 = rx2.try_recv().is_ok();
+        assert_ne!(got1, got2, "evicted flow must get exactly one copy");
     }
 
     #[tokio::test]
