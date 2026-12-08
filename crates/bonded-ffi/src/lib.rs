@@ -465,15 +465,27 @@ impl RetransmitWindow {
 /// transport vec-index order (see `publish_path_stats`), so index
 /// `i` is transport `i`; a snapshot shorter than the transport set
 /// pads with the all-unknown signal.
+///
+/// The windowed recent loss (4.121 slice 5) comes from the
+/// snapshot's retransmit window at `now_secs` — the same
+/// `retransRate10s` the snapshot JSON carries — so the adaptive
+/// sustained-duplication policy reads the last 10 s, not the
+/// cumulative rate. TCP-only: a QUIC leg's window is empty and
+/// reads `None`, never a fabricated 0. The pause flag comes from
+/// the snapshot's per-path `paused` (debug pause or battery-saver
+/// auto-pause), so the policy never picks a paused leg as a
+/// duplicate target.
 fn path_signals(
     snapshot: &Arc<Mutex<AndroidSessionSnapshot>>,
     grades: &[Option<u8>],
     count: usize,
+    now_secs: u64,
 ) -> Vec<bonded_core::traffic_mode::PathSignal> {
     use bonded_core::traffic_mode::PathSignal;
-    let snapshot = snapshot
+    let mut snapshot = snapshot
         .lock()
         .expect("android session snapshot lock poisoned");
+    let recent = snapshot.retransmit.rates(now_secs, count);
     (0..count)
         .map(|index| {
             let stat = snapshot.path_stats.get(index);
@@ -504,6 +516,8 @@ fn path_signals(
                     }
                 }),
                 grade: grades.get(index).copied().flatten(),
+                recent_loss_rate: recent.get(index).and_then(|rate| *rate),
+                paused: stat.map(|stat| stat.paused).unwrap_or(false),
             }
         })
         .collect()
@@ -1187,7 +1201,7 @@ impl SessionLoopSink for AndroidSessionSink {
                 .map(|store| store.totals_in_order(&stats))
                 .unwrap_or_default()
         };
-        path_signals(&self.snapshot, &grade_totals, count)
+        path_signals(&self.snapshot, &grade_totals, count, unix_now_secs())
     }
 
     fn queue_inbound(&self, payload: Vec<u8>) {
@@ -3855,7 +3869,10 @@ mod tests {
                 .clone(),
         );
         assert_eq!(totals, vec![Some(100), Some(99)]);
-        let signals = super::path_signals(&snapshot, &totals, 2);
+        // The retransmit window is empty here, so the recent loss
+        // is unknown on both legs (never a fabricated 0) and
+        // neither leg is paused.
+        let signals = super::path_signals(&snapshot, &totals, 2, 1_700_000_000);
         assert_eq!(signals.len(), 2);
         // Path 0: grade 100 from the session store, RTT 40 ms from
         // the last heartbeat pong, loss 3/100 from the QUIC
@@ -3863,19 +3880,25 @@ mod tests {
         assert_eq!(signals[0].grade, Some(100));
         assert_eq!(signals[0].rtt_ms, Some(40));
         assert_eq!(signals[0].loss_rate, Some(0.03));
+        assert_eq!(signals[0].recent_loss_rate, None);
+        assert!(!signals[0].paused);
         // Path 1: grade 99 (the prior), RTT 300 ms, loss 3/100
         // from the TCP retransmit counters — unknown QUIC
         // counters, never a fabricated 0.
         assert_eq!(signals[1].grade, Some(99));
         assert_eq!(signals[1].rtt_ms, Some(300));
         assert_eq!(signals[1].loss_rate, Some(0.03));
+        assert_eq!(signals[1].recent_loss_rate, None);
+        assert!(!signals[1].paused);
         // A snapshot shorter than the transport set pads with the
         // all-unknown signal.
-        let padded = super::path_signals(&snapshot, &totals, 3);
+        let padded = super::path_signals(&snapshot, &totals, 3, 1_700_000_000);
         assert_eq!(padded.len(), 3);
         assert_eq!(padded[2].grade, None);
         assert_eq!(padded[2].rtt_ms, None);
         assert_eq!(padded[2].loss_rate, None);
+        assert_eq!(padded[2].recent_loss_rate, None);
+        assert!(!padded[2].paused);
     }
 
     #[test]
@@ -3906,7 +3929,7 @@ mod tests {
         signal_stats[0].tcp_retrans_segments = Some(110);
         signal_stats[0].tcp_data_segments = Some(11_000);
         let snapshot = Arc::new(std::sync::Mutex::new(grade_test_snapshot(signal_stats)));
-        let signals = super::path_signals(&snapshot, &[Some(96)], 1);
+        let signals = super::path_signals(&snapshot, &[Some(96)], 1, 1_700_000_000);
         assert!((signals[0].loss_rate.unwrap() - 110.0 / 10_890.0).abs() < 1e-9);
         // Degenerate TCP counters — every data segment a
         // retransmission — have no denominator: no rate, never a
@@ -3915,8 +3938,47 @@ mod tests {
         degenerate[0].tcp_retrans_segments = Some(100);
         degenerate[0].tcp_data_segments = Some(100);
         let snapshot = Arc::new(std::sync::Mutex::new(grade_test_snapshot(degenerate)));
-        let signals = super::path_signals(&snapshot, &[Some(96)], 1);
+        let signals = super::path_signals(&snapshot, &[Some(96)], 1, 1_700_000_000);
         assert_eq!(signals[0].loss_rate, None);
+    }
+
+    #[test]
+    fn path_signals_carry_recent_loss_from_the_retransmit_window() {
+        // 4.121 slice 5: the windowed recent loss reaches the
+        // adaptive signals, fed from the same window the snapshot
+        // JSON carries as `retransRate10s` — not from the
+        // cumulative counters. A QUIC leg (no TCP window records)
+        // reads None, and the pause flag rides along from the
+        // snapshot's per-path state.
+        let now = 1_700_000_000u64;
+        let mut stats = vec![
+            grade_test_stat(Some(0), None, None, 40, 0),
+            grade_test_stat(None, Some(7), Some("abcdef12"), 300, 0),
+        ];
+        stats[0].tcp_retrans_segments = Some(110);
+        stats[0].tcp_data_segments = Some(11_000);
+        stats[0].quic_lost_packets = Some(3);
+        stats[0].quic_sent_packets = Some(100);
+        // Leg 1 is paused: the policy must see it as paused.
+        stats[1].paused = true;
+        let mut snapshot = grade_test_snapshot(stats);
+        // Tick 1 baselines the TCP counters (no delta known yet);
+        // tick 2 deltas the full counters in: 110 retrans / 11000
+        // segs -> 110 / 10890 first transmissions.
+        snapshot.record_tcp_counters(0, now, Some((0, 0)));
+        snapshot.record_tcp_counters(0, now, Some((110, 11_000)));
+        let snapshot = Arc::new(std::sync::Mutex::new(snapshot));
+        let signals = super::path_signals(&snapshot, &[Some(96), Some(99)], 2, now);
+        // Leg 0: cumulative loss is the QUIC 3/100 (QUIC wins the
+        // cumulative pair), but the recent loss is the TCP window's
+        // 110/10890 — the two rates measure different windows.
+        assert_eq!(signals[0].loss_rate, Some(0.03));
+        assert!((signals[0].recent_loss_rate.unwrap() - 110.0 / 10_890.0).abs() < 1e-9);
+        assert!(!signals[0].paused);
+        // Leg 1: no TCP window records, so no recent rate — and
+        // paused, so the policy never picks it as a target.
+        assert_eq!(signals[1].recent_loss_rate, None);
+        assert!(signals[1].paused);
     }
 
     #[test]
@@ -4178,6 +4240,66 @@ mod tests {
             idle_json.matches("\"sentShare10s\":null").count(),
             2,
             "idle paths should carry null shares: {idle_json}"
+        );
+    }
+
+    #[test]
+    fn snapshot_json_carries_sent_share_100_on_both_legs_under_sustained_duplication() {
+        // 4.121 slice 5 (extends the 4.120 snapshot test): a flow
+        // in sustained duplication fans out to its home leg and
+        // the healthy alternative, so the send-share window counts
+        // the packet once for the session and once per carrying
+        // leg — both legs read 100, exactly as for a Redundant
+        // fan-out. The pin comes from the real adaptive table, fed
+        // with recent-loss signals, not from a hand-built list.
+        use bonded_core::adaptive::AdaptiveFlowTable;
+        use bonded_core::traffic_mode::{PathSignal, TrafficMode, TrafficModeEngine};
+        use super::unix_now_secs;
+        let engine = TrafficModeEngine {
+            default_mode: TrafficMode::Adaptive,
+            rules: vec![],
+        };
+        let signals = vec![
+            PathSignal {
+                grade: Some(90),
+                rtt_ms: Some(20),
+                loss_rate: Some(0.01),
+                recent_loss_rate: Some(0.06),
+                paused: false,
+            },
+            PathSignal {
+                grade: Some(80),
+                rtt_ms: Some(40),
+                loss_rate: Some(0.02),
+                recent_loss_rate: Some(0.01),
+                paused: false,
+            },
+        ];
+        let mut table = AdaptiveFlowTable::new();
+        let packet = mp_udp_packet(51000, b"sustained-dup");
+        // First packet above ON only counts; the second enters
+        // sustained duplication on [0, 1].
+        let first = table.pin_for_packet(&engine, &packet, 2, 0, &signals, 1_000);
+        assert!(!first.duplicate);
+        let pin = table.pin_for_packet(&engine, &packet, 2, 0, &signals, 2_000);
+        assert_eq!(pin.candidates, vec![0, 1]);
+        assert!(pin.duplicate, "the lossy leg must duplicate, got {pin:?}");
+
+        // The send loop records the packet once per carrying leg
+        // (the fan-out's sent_indices) and once for the session.
+        let now = unix_now_secs();
+        let mut snapshot = grade_test_snapshot(vec![
+            grade_test_stat(Some(0), None, None, 40, 0),
+            grade_test_stat(None, Some(7), Some("abcdef12"), 300, 0),
+        ]);
+        snapshot
+            .send_share
+            .record(now, packet.len() as u64, &pin.candidates);
+        let json = super::snapshot_json(&mut snapshot, &[]);
+        assert_eq!(
+            json.matches("\"sentShare10s\":100").count(),
+            2,
+            "both duplicated legs must read 100% sent share: {json}"
         );
     }
 

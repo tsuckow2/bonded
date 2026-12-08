@@ -208,6 +208,26 @@ pub struct PathSignal {
     pub loss_rate: Option<f64>,
     /// Per-transport grade total (0–100) from 4.50, if computed.
     pub grade: Option<u8>,
+    /// Windowed (last 10 s) transport loss rate, if observed
+    /// (4.121 slice 5): the recent loss the sustained-duplication
+    /// policy ([`crate::adaptive::AdaptiveFlow::decide`]) reads,
+    /// as a fraction 0–1. The FFI feeds it from the snapshot's
+    /// `retransRate10s` window; the CLI from per-tick TCP deltas
+    /// over the same 10 s window. TCP-only today — the window is
+    /// fed from TCP retransmit counters, so a QUIC leg reads
+    /// `None` and can never trigger sustained duplication (its
+    /// cumulative `loss_rate` still drives the degradation
+    /// handover, and can qualify it as a duplicate target when at
+    /// or below 2%). `None` is unknown, never a fabricated 0: an
+    /// idle leg reads `None`, not clean.
+    pub recent_loss_rate: Option<f64>,
+    /// Whether this transport is paused (debug pause or
+    /// battery-saver auto-pause). The policy never picks a paused
+    /// leg as a duplicate target; the send loop's
+    /// `redundant_fan_out_targets` exclusion is the backstop.
+    /// `false` when the builder does not know (the CLI has no
+    /// pause mechanism, so its legs are never paused).
+    pub paused: bool,
 }
 
 /// The rule table: a default mode plus per-destination overrides.
@@ -1022,6 +1042,8 @@ mod tests {
             grade,
             rtt_ms,
             loss_rate,
+            recent_loss_rate: None,
+            paused: false,
         }
     }
 

@@ -2751,9 +2751,11 @@ impl<H: PlatformHooks> SessionRuntime<H> {
                             // fan-out below runs, with the
                             // redundant flag so the server fans
                             // the return traffic out the same
-                            // way). A flow pinned by a rule to
-                            // another mode never reaches the
-                            // table — the engine's order stands.
+                            // way) — as does sustained duplication
+                            // while the home leg stays lossy. A
+                            // flow pinned by a rule to another mode
+                            // never reaches the table — the
+                            // engine's order stands.
                             let engine = runtime.traffic_mode_engine();
                             let pin = runtime.pin_for_packet(
                                 &engine,
@@ -2770,7 +2772,9 @@ impl<H: PlatformHooks> SessionRuntime<H> {
                             // the same way (the server has no rule
                             // table; the flag is the signaling).
                             // An adaptive handover duplicates the
-                            // same way, on its two legs.
+                            // same way, on its two legs — as does
+                            // sustained duplication while the home
+                            // leg stays lossy.
                             // Non-redundant flows keep the
                             // try-list discipline below.
                             let redundant = pin.duplicate;
@@ -4748,6 +4752,26 @@ mod tests {
             grade,
             rtt_ms,
             loss_rate,
+            recent_loss_rate: None,
+            paused: false,
+        }
+    }
+
+    /// A signal with a windowed (last-10 s) recent loss rate
+    /// (4.121 slice 5): the home leg's recent loss is what the
+    /// sustained-duplication policy reads.
+    fn signal_recent(
+        grade: Option<u8>,
+        rtt_ms: Option<u64>,
+        loss_rate: Option<f64>,
+        recent_loss_rate: Option<f64>,
+    ) -> PathSignal {
+        PathSignal {
+            grade,
+            rtt_ms,
+            loss_rate,
+            recent_loss_rate,
+            paused: false,
         }
     }
 
@@ -4779,6 +4803,39 @@ mod tests {
             handover.duplicate,
             "a 30-point grade collapse must duplicate through the handover, got {handover:?}"
         );
+    }
+
+    #[test]
+    fn adaptive_sustained_duplication_duplicates_through_the_runtime() {
+        // A flow placed on healthy leg 0 turns lossy on its recent
+        // (last-10 s) rate (6%) while its cumulative rate (1%) and
+        // grade (90) stay healthy — below the handover band, so no
+        // move: after two pin calls the runtime duplicates the
+        // flow on [0, 1] (duplicate = true, so the send loop sets
+        // FLAG_REDUNDANT), and keeps duplicating while the leg
+        // stays lossy. A small flow: sustained duplication is not
+        // bulk-only.
+        let now = t0();
+        let mut runtime = test_runtime(now);
+        let engine = adaptive_engine();
+        let packet = udp_packet_between([192, 0, 2, 1], 1234, [192, 0, 2, 2], 443, 64);
+        let lossy = vec![
+            signal_recent(Some(90), Some(20), Some(0.01), Some(0.06)),
+            signal_recent(Some(80), Some(40), Some(0.02), Some(0.01)),
+        ];
+        let first = runtime.pin_for_packet(&engine, &packet, 2, 0, &lossy);
+        assert_eq!(first.candidates, vec![0, 1]);
+        assert!(!first.duplicate);
+        let duplicating = runtime.pin_for_packet(&engine, &packet, 2, 0, &lossy);
+        assert_eq!(duplicating.candidates, vec![0, 1]);
+        assert!(
+            duplicating.duplicate,
+            "6% recent loss must sustain-duplicate, got {duplicating:?}"
+        );
+        // Still lossy on the next call: keeps duplicating.
+        let still = runtime.pin_for_packet(&engine, &packet, 2, 0, &lossy);
+        assert_eq!(still.candidates, vec![0, 1]);
+        assert!(still.duplicate);
     }
 
     #[test]
@@ -5245,6 +5302,8 @@ mod tests {
                     grade: None,
                     rtt_ms: None,
                     loss_rate: None,
+                    recent_loss_rate: None,
+                    paused: false,
                 };
                 count
             ]

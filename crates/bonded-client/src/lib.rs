@@ -2912,6 +2912,158 @@ pub(crate) async fn recv_batch(
 }
 
 #[cfg(target_os = "linux")]
+/// One second's worth of TCP retransmit deltas for the CLI's
+/// recent-loss window: per-path (retransmitted segments, data
+/// segments sent) deltas by transport vec index.
+#[cfg(target_os = "linux")]
+struct TcpRecentLossBucket {
+    second: u64,
+    per_path: Vec<(u64, u64)>,
+}
+
+/// Per-path TCP retransmit rate over a rolling window (4.121 slice
+/// 5): retransmitted segments over first transmissions
+/// (`data_segs_out - total_retrans`, because `tcpi_data_segs_out`
+/// includes retransmissions) in the last 10 s, per path. The CLI
+/// mirror of the FFI's `RetransmitWindow` — same window, same rate
+/// definition, same `None`-while-idle semantics — so the two pin
+/// points feed the adaptive policy the same recent-loss signal and
+/// cannot drift. TCP legs only: a QUIC leg never records, so it
+/// reads `None`, never a fabricated 0.
+///
+/// Time-injected like the FFI window: `record` / `rates` take the
+/// current second explicitly (the packet loop passes the adaptive
+/// epoch's elapsed seconds, a monotonic clock), so the unit tests
+/// run on a deterministic clock. `record` is called once per
+/// packet with the live counters; a tick with no traffic records
+/// nothing, so the per-packet cadence costs a prune + bucket
+/// lookup, not a bucket per packet.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct TcpRecentLossWindow {
+    buckets: std::collections::VecDeque<TcpRecentLossBucket>,
+    prev: Vec<Option<(u64, u64)>>,
+}
+
+#[cfg(target_os = "linux")]
+impl TcpRecentLossWindow {
+    /// Rolling window length, in seconds (4.121 slice 5).
+    const WINDOW_SECS: u64 = 10;
+
+    /// Feed one poll's cumulative TCP counters, per transport vec
+    /// index. The first poll for a path only baselines (no delta
+    /// known yet); a counter reset (a re-dialed path restarts from
+    /// zero) saturates to a zero delta and re-baselines, never a
+    /// negative one; a path whose counters go unmeasured clears its
+    /// baseline, so a later measurement cannot delta against a
+    /// stale base.
+    fn record(
+        &mut self,
+        now_secs: u64,
+        wire_stats: &[Option<bonded_core::transport::WireStats>],
+    ) {
+        if self.prev.len() < wire_stats.len() {
+            self.prev.resize(wire_stats.len(), None);
+        }
+        for (index, stats) in wire_stats.iter().enumerate() {
+            let current = stats.as_ref().and_then(|stats| {
+                match (stats.tcp_retrans_segments, stats.tcp_data_segments) {
+                    (Some(retrans), Some(segs)) => Some((retrans, segs)),
+                    _ => None,
+                }
+            });
+            match (self.prev[index], current) {
+                (Some((prev_retrans, prev_segs)), Some((retrans, segs))) => {
+                    let retrans_delta = retrans.saturating_sub(prev_retrans);
+                    let segs_delta = segs.saturating_sub(prev_segs);
+                    if retrans_delta != 0 || segs_delta != 0 {
+                        self.record_delta(now_secs, index, retrans_delta, segs_delta);
+                    }
+                    self.prev[index] = Some((retrans, segs));
+                }
+                (None, Some(current)) => {
+                    self.prev[index] = Some(current);
+                }
+                (_, None) => {
+                    self.prev[index] = None;
+                }
+            }
+        }
+    }
+
+    /// Record one tick's TCP deltas for the path at vec `index`.
+    fn record_delta(&mut self, now_secs: u64, index: usize, retrans_delta: u64, segs_delta: u64) {
+        self.prune(now_secs);
+        // Buckets are appended in non-decreasing time order; a
+        // record stamped older than the last bucket (clock step)
+        // still lands in its own new bucket — the sums below are
+        // order-independent, so attribution stays correct.
+        let needs_new = match self.buckets.back() {
+            Some(bucket) => bucket.second != now_secs,
+            None => true,
+        };
+        if needs_new {
+            self.buckets.push_back(TcpRecentLossBucket {
+                second: now_secs,
+                per_path: Vec::new(),
+            });
+        }
+        let bucket = self
+            .buckets
+            .back_mut()
+            .expect("recent-loss bucket just pushed");
+        if index >= bucket.per_path.len() {
+            bucket.per_path.resize(index + 1, (0, 0));
+        }
+        let entry = &mut bucket.per_path[index];
+        entry.0 = entry.0.saturating_add(retrans_delta);
+        entry.1 = entry.1.saturating_add(segs_delta);
+    }
+
+    /// Per-path retransmit rates (fraction 0–1, NOT integer
+    /// percent: the grade/adaptive thresholds live at 0.1%/2%/5%/
+    /// 10%) in transport vec-index order, or `None` per path while
+    /// the window holds no first transmissions for it (idle, or a
+    /// leg that cannot observe TCP retransmits). A path with
+    /// traffic but no retransmits in the window reads `Some(0.0)`.
+    /// Prunes stale buckets first, so this is fresh at every call.
+    fn rates(&mut self, now_secs: u64, count: usize) -> Vec<Option<f64>> {
+        self.prune(now_secs);
+        let mut per_path = vec![(0u64, 0u64); count];
+        for bucket in &self.buckets {
+            for (index, (retrans, segs)) in bucket.per_path.iter().enumerate() {
+                if index < count {
+                    per_path[index].0 = per_path[index].0.saturating_add(*retrans);
+                    per_path[index].1 = per_path[index].1.saturating_add(*segs);
+                }
+            }
+        }
+        per_path
+            .iter()
+            .map(|(retrans, segs)| {
+                let first = segs.checked_sub(*retrans)?;
+                if first > 0 {
+                    Some(*retrans as f64 / first as f64)
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    /// Drop buckets at least [`Self::WINDOW_SECS`] old: a bucket
+    /// stamped `second` covers `[second, second + 1)` and leaves
+    /// the window once `now_secs - second >= WINDOW_SECS`.
+    fn prune(&mut self, now_secs: u64) {
+        while let Some(bucket) = self.buckets.front() {
+            if now_secs.saturating_sub(bucket.second) < Self::WINDOW_SECS {
+                break;
+            }
+            self.buckets.pop_front();
+        }
+    }
+}
+
 /// Build the per-transport signals for one packet's pin decision
 /// on the Linux CLI (4.101): RTT from the heartbeat ping/pong
 /// round trip, loss from the counters in `wire_stats` — QUIC
@@ -2926,9 +3078,19 @@ pub(crate) async fn recv_batch(
 /// ranks on RTT then loss (the engine's BestTransport order with
 /// unknown grades) and degrades on loss spikes only. Pure over its
 /// inputs so the loss math is unit-testable without transports.
+///
+/// The windowed recent loss (4.121 slice 5) arrives as
+/// `recent_loss_rates`, computed by the packet loop's
+/// [`TcpRecentLossWindow`] from per-packet counter deltas over the
+/// same 10 s window the FFI's `retransRate10s` uses; a slice
+/// shorter than the wire-stats list pads with `None`. No leg is
+/// ever paused on the CLI — it has no pause mechanism — so
+/// `paused` is always false here (the FFI feeds it from the
+/// snapshot).
 fn cli_path_signals(
     wire_stats: &[Option<bonded_core::transport::WireStats>],
     rtt_by_index: &std::collections::HashMap<usize, u64>,
+    recent_loss_rates: &[Option<f64>],
 ) -> Vec<PathSignal> {
     wire_stats
         .iter()
@@ -2954,6 +3116,8 @@ fn cli_path_signals(
                 rtt_ms: rtt_by_index.get(&index).copied(),
                 loss_rate,
                 grade: None,
+                recent_loss_rate: recent_loss_rates.get(index).copied().flatten(),
+                paused: false,
             }
         })
         .collect()
@@ -3095,6 +3259,11 @@ async fn run_linux_packet_loop(
     // decide's now_ms.
     let mut adaptive_flows = bonded_core::adaptive::AdaptiveFlowTable::new();
     let adaptive_epoch = Instant::now();
+    // Recent TCP loss window (4.121 slice 5): the per-packet
+    // counter deltas behind the signals' windowed loss rate — the
+    // CLI mirror of the FFI's retransmit window, so the two pin
+    // points feed the adaptive policy the same signal.
+    let mut recent_tcp_loss = TcpRecentLossWindow::default();
     // Skip the immediate first tick; we just completed binding.
     heartbeat.tick().await;
 
@@ -3120,19 +3289,27 @@ async fn run_linux_packet_loop(
                 // worker makes, so the two pin points cannot drift.
                 // A flow pinned by a rule to another mode never
                 // reaches the table; `duplicate` is true exactly
-                // for a redundant flow or an adaptive handover.
+                // for a redundant flow, an adaptive handover, or
+                // an adaptive flow in sustained duplication.
                 // Signals (4.101): the CLI's per-path signals —
                 // heartbeat RTT + QUIC loss — so adaptive flows
                 // rank on RTT then loss and degrade on loss spikes.
                 // No grades: grade computation lives in the Dart
                 // UI. Built fresh per packet from the live
                 // counters, the same shape as the FFI's
-                // path_signals.
+                // path_signals. The windowed recent loss (4.121
+                // slice 5) is fed from the per-packet counter
+                // deltas the loop accumulates into the recent-loss
+                // window, on the loop's monotonic clock.
                 let wire_stats: Vec<_> = transports
                     .iter()
                     .map(|transport| transport.wire_stats())
                     .collect();
-                let signals = cli_path_signals(&wire_stats, &last_rtt_by_index);
+                let now_secs = adaptive_epoch.elapsed().as_secs();
+                recent_tcp_loss.record(now_secs, &wire_stats);
+                let recent_loss = recent_tcp_loss.rates(now_secs, transports.len());
+                let signals =
+                    cli_path_signals(&wire_stats, &last_rtt_by_index, &recent_loss);
                 let pin = adaptive_flows.pin_for_packet(
                     &traffic_engine,
                     &packet,
@@ -3150,7 +3327,8 @@ async fn run_linux_packet_loop(
                 // the same fan-out the Android worker runs, kept so
                 // the two pin points cannot drift when CLI rule
                 // input lands. An adaptive handover duplicates the
-                // same way, on its two legs.
+                // same way, on its two legs — as does sustained
+                // duplication while the home leg stays lossy.
                 let redundant = pin.duplicate;
                 let frame_flags = if redundant { FLAG_REDUNDANT } else { 0 };
                 let frame = state.create_outbound_frame(packet.clone(), frame_flags);
@@ -3811,18 +3989,23 @@ mod tests {
         ];
         let mut rtt = HashMap::new();
         rtt.insert(0, 12u64);
-        let signals = super::cli_path_signals(&stats, &rtt);
+        // No recent-loss window fed here: every recent rate is
+        // unknown, never a fabricated 0.
+        let signals = super::cli_path_signals(&stats, &rtt, &[]);
         assert_eq!(signals.len(), 6);
         // Path 0: RTT 12 ms, loss 3/100, no grade (the CLI has no
         // grader — grades stay unknown).
         assert_eq!(signals[0].rtt_ms, Some(12));
         assert_eq!(signals[0].loss_rate, Some(0.03));
         assert_eq!(signals[0].grade, None);
+        assert_eq!(signals[0].recent_loss_rate, None);
+        assert!(!signals[0].paused);
         // Path 1: nothing measured yet — all unknown, never a
         // fabricated 0.
         assert_eq!(signals[1].rtt_ms, None);
         assert_eq!(signals[1].loss_rate, None);
         assert_eq!(signals[1].grade, None);
+        assert_eq!(signals[1].recent_loss_rate, None);
         // Path 2: no packets sent, so no loss rate exists.
         assert_eq!(signals[2].rtt_ms, None);
         assert_eq!(signals[2].loss_rate, None);
@@ -3835,11 +4018,148 @@ mod tests {
         // Path 5: no first transmissions, so no loss rate exists.
         assert_eq!(signals[5].loss_rate, None);
         // A transport with no wire stats at all is all-unknown.
-        let signals = super::cli_path_signals(&[None], &HashMap::new());
+        let signals = super::cli_path_signals(&[None], &HashMap::new(), &[]);
         assert_eq!(signals.len(), 1);
         assert_eq!(signals[0].rtt_ms, None);
         assert_eq!(signals[0].loss_rate, None);
         assert_eq!(signals[0].grade, None);
+        assert_eq!(signals[0].recent_loss_rate, None);
+        assert!(!signals[0].paused);
+    }
+
+    #[test]
+    fn cli_path_signals_carries_recent_loss() {
+        // 4.121 slice 5: the windowed recent loss rides along
+        // beside the cumulative rate. Leg 0 (TCP) reads its window
+        // rate (6%); leg 1 (QUIC) has no window rate. A recent
+        // slice shorter than the wire-stats list pads with None.
+        use bonded_core::transport::WireStats;
+        use std::collections::HashMap;
+        let stats = vec![
+            Some(WireStats {
+                tcp_retrans_segments: Some(6),
+                tcp_data_segments: Some(106),
+                ..Default::default()
+            }),
+            Some(WireStats {
+                quic_lost_packets: Some(1),
+                quic_sent_packets: Some(100),
+                ..Default::default()
+            }),
+        ];
+        let signals = super::cli_path_signals(&stats, &HashMap::new(), &[Some(0.06)]);
+        assert_eq!(signals[0].recent_loss_rate, Some(0.06));
+        assert_eq!(signals[0].loss_rate, Some(0.06));
+        assert_eq!(signals[1].recent_loss_rate, None);
+        assert_eq!(signals[1].loss_rate, Some(0.01));
+        assert!(!signals[0].paused);
+        assert!(!signals[1].paused);
+    }
+
+    fn tcp_wire_stats(retrans: u64, segs: u64) -> Option<bonded_core::transport::WireStats> {
+        Some(bonded_core::transport::WireStats {
+            tcp_retrans_segments: Some(retrans),
+            tcp_data_segments: Some(segs),
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn tcp_recent_loss_window_empty_is_all_none() {
+        let mut window = super::TcpRecentLossWindow::default();
+        assert_eq!(window.rates(1_000, 2), vec![None, None]);
+    }
+
+    #[test]
+    fn tcp_recent_loss_window_known_deltas_give_expected_rate() {
+        let mut window = super::TcpRecentLossWindow::default();
+        // Tick 1 baselines both legs; tick 2 deltas them in.
+        // Leg 0: 25 retrans / 1025 segs -> 25 first transmissions
+        // lost per 1000 sent. Leg 1: traffic, no retransmits ->
+        // exactly 0.
+        window.record(1_000, &[tcp_wire_stats(0, 0), tcp_wire_stats(0, 0)]);
+        window.record(
+            1_000,
+            &[tcp_wire_stats(25, 1_025), tcp_wire_stats(0, 500)],
+        );
+        assert_eq!(window.rates(1_000, 2), vec![Some(0.025), Some(0.0)]);
+    }
+
+    #[test]
+    fn tcp_recent_loss_window_all_retransmit_is_none() {
+        let mut window = super::TcpRecentLossWindow::default();
+        window.record(1_000, &[tcp_wire_stats(0, 0)]);
+        window.record(1_000, &[tcp_wire_stats(100, 100)]);
+        assert_eq!(window.rates(1_000, 1), vec![None]);
+    }
+
+    #[test]
+    fn tcp_recent_loss_window_prunes_buckets_older_than_10s() {
+        let mut window = super::TcpRecentLossWindow::default();
+        window.record(1_000, &[tcp_wire_stats(0, 0), tcp_wire_stats(0, 0)]);
+        window.record(1_000, &[tcp_wire_stats(7, 107), tcp_wire_stats(0, 100)]);
+        window.record(1_005, &[tcp_wire_stats(7, 107), tcp_wire_stats(3, 203)]);
+        // At t=1009 both seconds are inside the 10 s window:
+        // leg 0 7/100, leg 1 3/200.
+        assert_eq!(window.rates(1_009, 2), vec![Some(0.07), Some(0.015)]);
+        // At t=1010 the t=1000 bucket is exactly 10 s old and
+        // leaves the window; the t=1005 bucket stays: leg 0 has
+        // no deltas left, leg 1 3/100.
+        assert_eq!(window.rates(1_010, 2), vec![None, Some(0.03)]);
+        // At t=1015 the t=1005 bucket is 10 s old too: the
+        // window is empty and every rate is None again.
+        assert_eq!(window.rates(1_015, 2), vec![None, None]);
+    }
+
+    #[test]
+    fn tcp_recent_loss_window_counter_reset_rebaselines() {
+        let mut window = super::TcpRecentLossWindow::default();
+        window.record(1_000, &[tcp_wire_stats(10, 1_010)]);
+        window.record(1_001, &[tcp_wire_stats(20, 2_020)]);
+        assert_eq!(window.rates(1_001, 1), vec![Some(0.01)]);
+        // Counter reset (a re-dial restarts from zero): saturates
+        // to a zero delta and re-baselines, never a negative one.
+        window.record(1_002, &[tcp_wire_stats(0, 0)]);
+        assert_eq!(window.rates(1_002, 1), vec![Some(0.01)]);
+        // New traffic after the reset deltas from the new base:
+        // the window holds (10, 1010) + (5, 505) -> 15/1500.
+        window.record(1_003, &[tcp_wire_stats(5, 505)]);
+        assert_eq!(window.rates(1_003, 1), vec![Some(0.01)]);
+    }
+
+    #[test]
+    fn tcp_recent_loss_window_unmeasured_clears_baseline() {
+        let mut window = super::TcpRecentLossWindow::default();
+        window.record(1_000, &[tcp_wire_stats(10, 1_010)]);
+        window.record(1_001, &[tcp_wire_stats(20, 2_020)]);
+        assert_eq!(window.rates(1_001, 1), vec![Some(0.01)]);
+        // Counters go unmeasured: the baseline clears.
+        window.record(1_002, &[None]);
+        // A later measurement cannot delta against the stale base
+        // — it only baselines — and the old bucket has aged out
+        // of the window by then, so there is no rate until new
+        // deltas arrive.
+        window.record(1_012, &[tcp_wire_stats(5, 505)]);
+        assert_eq!(window.rates(1_012, 1), vec![None]);
+        window.record(1_013, &[tcp_wire_stats(10, 1_010)]);
+        assert_eq!(window.rates(1_013, 1), vec![Some(0.01)]);
+    }
+
+    #[test]
+    fn tcp_recent_loss_window_ignores_quic_legs() {
+        let mut window = super::TcpRecentLossWindow::default();
+        let quic = Some(bonded_core::transport::WireStats {
+            quic_lost_packets: Some(3),
+            quic_sent_packets: Some(100),
+            ..Default::default()
+        });
+        window.record(1_000, &[quic]);
+        window.record(1_001, &[quic]);
+        assert_eq!(
+            window.rates(1_001, 1),
+            vec![None],
+            "a QUIC leg has no TCP window records, so no recent rate"
+        );
     }
 
     // ── Platform hooks (4.117 slice 3) ─────────────────────────────

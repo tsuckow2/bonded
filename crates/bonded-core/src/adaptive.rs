@@ -35,6 +35,23 @@
 //! does not duplicate: it already covers two legs, so a degraded
 //! leg is replaced by re-ranking the spread set.
 //!
+//! Below the handover band, a leg whose *recent* (last-10 s) loss
+//! rate reaches [`SUSTAINED_DUP_ON_RATE`] (4.121 slice 5) does not
+//! move the flow — it duplicates it. The flow keeps its home leg
+//! and gains a second copy on the best healthy alternative, for as
+//! long as the home leg stays lossy: when the home leg's recent
+//! loss falls below [`SUSTAINED_DUP_OFF_RATE`] for
+//! [`SUSTAINED_DUP_OFF_MS`], the flow returns to its home leg —
+//! never to the duplicate target, because this is a recovery, not
+//! a move. Entry needs two consecutive decisions above the ON
+//! rate, so a one-tick spike does not duplicate; it applies to
+//! every flow on the degraded leg, not bulk only — a video call's
+//! small flows need reliability as much as a download. A leg
+//! grading 99 (insufficient data) is never the degraded leg and
+//! never the duplicate target, and a paused leg is never the
+//! target: unknown loss is neither a degradation nor a known-healthy
+//! leg (the 4.49 discipline).
+//!
 //! Per-domain/IP rules still win: if a rule pins a flow to a mode,
 //! [`AdaptiveFlow::decide`] returns [`AdaptiveDecision::Pinned`]
 //! and the policy makes no decision — the caller uses the rule's
@@ -189,6 +206,38 @@ pub const MOVE_LOSS_OK_RATE: f64 = 0.02;
 /// covers the gap and then stops.
 pub const DUPLICATE_WINDOW_MS: u64 = 500;
 
+/// The recent (last-10 s) loss rate at or above which a single
+/// leg's flows enter sustained duplication (4.121 slice 5, 5%):
+/// the leg is lossy enough that a second copy is worth 2x traffic,
+/// but below the [`DEGRADE_LOSS_RATE`] (10%) handover band, where
+/// the flow moves instead of duplicating. Entry needs
+/// [`SUSTAINED_DUP_ON_TICKS`] consecutive decisions above this
+/// rate, so a one-tick spike does not duplicate.
+pub const SUSTAINED_DUP_ON_RATE: f64 = 0.05;
+
+/// The recent loss rate below which a sustained-duplicated leg
+/// counts as recovered (4.121 slice 5, 1%): the flow returns to
+/// its home leg once the rate has stayed below this level for
+/// [`SUSTAINED_DUP_OFF_MS`].
+pub const SUSTAINED_DUP_OFF_RATE: f64 = 0.01;
+
+/// How long the home leg's recent loss must stay below
+/// [`SUSTAINED_DUP_OFF_RATE`] before sustained duplication ends
+/// (4.121 slice 5, 30 s): long enough that a brief quiet spell in
+/// the loss does not end the duplication, short enough that a
+/// genuinely recovered leg stops paying 2x traffic promptly. The
+/// 30 s sustain is the damping for the exit — it is 6x the
+/// hysteresis interval, so the exit is not gated by the interval
+/// (like settling a handover window, it completes the previous
+/// decision rather than making a new one).
+pub const SUSTAINED_DUP_OFF_MS: u64 = 30_000;
+
+/// Consecutive decisions above [`SUSTAINED_DUP_ON_RATE`] required
+/// before a flow enters sustained duplication (4.121 slice 5):
+/// two, so a one-tick spike — one decision above the ON rate —
+/// never duplicates.
+pub const SUSTAINED_DUP_ON_TICKS: u32 = 2;
+
 /// How long a spread flow must move no bytes before it demotes
 /// back to a single leg (30 s, 4.101). A bulk flow silent that
 /// long is done or stalled, not bursty — a download that pauses
@@ -224,6 +273,16 @@ pub enum Strategy {
         to: usize,
         until_ms: u64,
     },
+    /// Duplicating on `from` and `to` for as long as `from` stays
+    /// lossy (4.121 slice 5): sustained duplication, not a
+    /// handover. There is no `until_ms` — the policy re-asks on
+    /// every decide and exits when the home leg recovers, returning
+    /// to [`Strategy::Single`] on `from`, never settling on `to`.
+    /// A distinct variant from [`Strategy::Duplicating`] because
+    /// the exit differs: a handover settles on `to`, sustained
+    /// duplication returns home — moving the flow would be a move,
+    /// not a recovery.
+    DuplicatingWhileDegraded { from: usize, to: usize },
 }
 
 /// What the policy tells the caller to do with one flow.
@@ -247,6 +306,16 @@ pub enum AdaptiveDecision {
     /// after the window. The [`TrafficMode::Redundant`] placement,
     /// used briefly through a degradation handover.
     DuplicateThrough { legs: Vec<usize>, until_ms: u64 },
+    /// Duplicate the flow on these transports for as long as its
+    /// home leg stays lossy (4.121 slice 5): sustained duplication,
+    /// not a handover. Returned once, on entry — while the flow
+    /// keeps duplicating, `decide` returns [`AdaptiveDecision::Stay`]
+    /// (the strategy is the load-bearing part; returning this
+    /// variant on every decide would log one INFO line per packet).
+    /// The flow returns to its home leg when the leg recovers (an
+    /// [`AdaptiveDecision::MoveTo`] on the home leg), never to the
+    /// duplicate target.
+    DuplicateWhileDegraded { legs: Vec<usize> },
 }
 
 /// One flow's observed shape, as the caller reports it each tick.
@@ -279,6 +348,23 @@ pub struct AdaptiveFlow {
     pub recorded_grade: Option<u8>,
     /// The current single leg's loss rate at the last decision.
     pub recorded_loss: Option<f64>,
+    /// Consecutive decisions the current single leg has qualified
+    /// as degraded by recent loss (4.121 slice 5): its recent
+    /// (last-10 s) loss rate at or above
+    /// [`SUSTAINED_DUP_ON_RATE`], with a known grade (not 99) and
+    /// not paused. Reaching [`SUSTAINED_DUP_ON_TICKS`] enters
+    /// sustained duplication; any decision that does not qualify
+    /// resets it to 0, so a one-tick spike never duplicates.
+    /// Only meaningful while [`Strategy::Single`]; reset on every
+    /// strategy change.
+    above_on_ticks: u32,
+    /// When the home leg's recent loss first fell below
+    /// [`SUSTAINED_DUP_OFF_RATE`] during sustained duplication
+    /// (4.121 slice 5). `None` while the leg is still lossy or its
+    /// recent loss is unknown — the 30 s recovery clock only runs
+    /// on confirmed-below-OFF decisions. Only meaningful while
+    /// [`Strategy::DuplicatingWhileDegraded`].
+    recovered_since_ms: Option<u64>,
     /// The explicit per-domain/IP rule mode governing this flow, if
     /// any. Set at creation; when present, [`AdaptiveFlow::decide`]
     /// always returns [`AdaptiveDecision::Pinned`].
@@ -319,6 +405,8 @@ impl AdaptiveFlow {
             last_change_ms: None,
             recorded_grade: None,
             recorded_loss: None,
+            above_on_ticks: 0,
+            recovered_since_ms: None,
             pinned_mode,
             seen_signals: !signals.is_empty(),
             last_bytes_total: 0,
@@ -343,8 +431,9 @@ impl AdaptiveFlow {
     /// the flow's state to match the returned decision, so repeated
     /// calls are consistent. See the module docs for the order the
     /// checks run in: pinned → settle a duplication window →
-    /// hysteresis → degradation → bulk promotion → spread re-rank
-    /// or demotion when quiet.
+    /// sustained-duplication exit → hysteresis → degradation →
+    /// sustained-duplication entry → bulk promotion → spread
+    /// re-rank or demotion when quiet.
     pub fn decide(
         &mut self,
         obs: &FlowObservation,
@@ -388,6 +477,69 @@ impl AdaptiveFlow {
             return AdaptiveDecision::MoveTo(to);
         }
 
+        // 2b. Sustained duplication (4.121 slice 5): the flow is
+        // duplicating because its home leg `from` is lossy. There
+        // is no window to settle — re-ask on every decide — and
+        // exit when the home leg recovers: its recent loss below
+        // SUSTAINED_DUP_OFF_RATE for SUSTAINED_DUP_OFF_MS. The
+        // exit returns to the HOME leg, never to the duplicate
+        // target: this is a recovery, not a move. Like settling a
+        // handover window it is not gated by the hysteresis
+        // interval — the 30 s sustain is the damping. While the
+        // leg is still lossy, or its recent loss is unknown, the
+        // flow keeps duplicating and decide returns Stay: the
+        // strategy is what the caller reads, and returning the
+        // entry decision on every packet would log one INFO line
+        // per packet.
+        if let Strategy::DuplicatingWhileDegraded { from, to } = self.strategy {
+            if signals.is_empty() {
+                return AdaptiveDecision::Stay;
+            }
+            if from >= signals.len() {
+                // The home leg is gone (the transport set shrank):
+                // the flow cannot return home, and its exit
+                // condition can never be observed on a leg that no
+                // longer exists. Exit to the best remaining leg
+                // rather than strand the flow in this state.
+                let best = best_transport_ranking(signals)
+                    .into_iter()
+                    .next()
+                    .unwrap_or(to);
+                self.strategy = Strategy::Single(best);
+                self.last_change_ms = Some(now_ms);
+                self.above_on_ticks = 0;
+                self.recovered_since_ms = None;
+                self.set_baseline(signals, best);
+                return AdaptiveDecision::MoveTo(best);
+            }
+            match signals[from].recent_loss_rate {
+                Some(rate) if rate.is_finite() && rate < SUSTAINED_DUP_OFF_RATE => {
+                    match self.recovered_since_ms {
+                        None => {
+                            self.recovered_since_ms = Some(now_ms);
+                        }
+                        Some(since)
+                            if now_ms.saturating_sub(since) >= SUSTAINED_DUP_OFF_MS =>
+                        {
+                            self.strategy = Strategy::Single(from);
+                            self.last_change_ms = Some(now_ms);
+                            self.above_on_ticks = 0;
+                            self.recovered_since_ms = None;
+                            self.set_baseline(signals, from);
+                            return AdaptiveDecision::MoveTo(from);
+                        }
+                        Some(_) => {}
+                    }
+                }
+                _ => {
+                    // Still lossy, or unknown: the recovery clock
+                    // only runs on confirmed-below-OFF decisions.
+                    self.recovered_since_ms = None;
+                }
+            }
+            return AdaptiveDecision::Stay;
+        }
+
         // 3. Hysteresis: at most one strategy change per
         // MIN_DECISION_INTERVAL_MS. The first change a flow ever
         // makes is exempt (last_change_ms is None) — it is gated
@@ -400,6 +552,17 @@ impl AdaptiveFlow {
 
         // 4. Single leg: degradation, then bulk promotion.
         if let Strategy::Single(leg) = self.strategy {
+            // Sustained-duplication entry clock (4.121 slice 5):
+            // updated on every decide that reaches this arm, before
+            // any early return below, so the count always reflects
+            // the latest observation — a decide that returns early
+            // (degraded with no better leg) still observed the
+            // leg's recent loss.
+            if self.leg_recently_lossy(leg, signals) {
+                self.above_on_ticks = self.above_on_ticks.saturating_add(1);
+            } else {
+                self.above_on_ticks = 0;
+            }
             // Cold start: the flow was placed before any signals
             // existed. The first call that brings signals (re)places
             // it if another leg is clearly ahead — the initial leg
@@ -429,6 +592,24 @@ impl AdaptiveFlow {
                 return AdaptiveDecision::Stay;
             }
 
+            // Sustained duplication (4.121 slice 5): the home leg
+            // is lossy on its recent (last-10 s) rate but below
+            // the handover band — the leg_degraded arm above
+            // already took the handover cases. The flow keeps its
+            // home leg and gains a second copy on the best healthy
+            // alternative for as long as the leg stays lossy, and
+            // returns home when it recovers. Entry needs
+            // SUSTAINED_DUP_ON_TICKS consecutive decisions above
+            // the ON rate (counted above); a one-tick spike never
+            // duplicates. Applies to every flow on the leg, not
+            // bulk only — a video call's small flows need
+            // reliability as much as a download.
+            if self.above_on_ticks >= SUSTAINED_DUP_ON_TICKS {
+                if let Some(target) = self.sustained_dup_target(leg, signals) {
+                    return self.start_sustained_duplication(leg, target, now_ms);
+                }
+            }
+
             if self.is_bulk(obs, now_ms) {
                 let top_two = top_two_legs(signals);
                 if top_two.len() >= 2 {
@@ -436,6 +617,7 @@ impl AdaptiveFlow {
                     self.last_change_ms = Some(now_ms);
                     self.recorded_grade = None;
                     self.recorded_loss = None;
+                    self.above_on_ticks = 0;
                     return AdaptiveDecision::PromoteToSpread(top_two);
                 }
             }
@@ -464,6 +646,7 @@ impl AdaptiveFlow {
                     .unwrap_or(0);
                 self.strategy = Strategy::Single(best);
                 self.last_change_ms = Some(now_ms);
+                self.above_on_ticks = 0;
                 self.set_baseline(signals, best);
                 return AdaptiveDecision::MoveTo(best);
             }
@@ -565,7 +748,9 @@ impl AdaptiveFlow {
     /// Begin a degradation handover: duplicate on the old and new
     /// legs until the window expires, then the caller re-asks and
     /// the policy settles. Records the new leg as the baseline (the
-    /// flow is heading there) and starts the hysteresis clock.
+    /// flow is heading there) and starts the hysteresis clock. The
+    /// sustained-duplication entry clock resets: the flow leaves
+    /// Single, and re-entry needs fresh consecutive decisions.
     fn start_handover(
         &mut self,
         leg: usize,
@@ -580,10 +765,88 @@ impl AdaptiveFlow {
             until_ms,
         };
         self.last_change_ms = Some(now_ms);
+        self.above_on_ticks = 0;
+        self.recovered_since_ms = None;
         self.set_baseline(signals, best);
         AdaptiveDecision::DuplicateThrough {
             legs: vec![leg, best],
             until_ms,
+        }
+    }
+
+    /// Is this leg degraded by recent loss (4.121 slice 5)? Its
+    /// recent (last-10 s) loss rate is at or above
+    /// [`SUSTAINED_DUP_ON_RATE`], with a known grade (not the 99
+    /// insufficient-data prior) and not paused. Unknown recent loss
+    /// is not a degradation (the 4.49 discipline); a 99 leg is
+    /// never the degraded leg; a paused leg carries no traffic to
+    /// duplicate, and its exit condition could never be observed
+    /// on a leg that sends nothing.
+    fn leg_recently_lossy(&self, leg: usize, signals: &[PathSignal]) -> bool {
+        if leg >= signals.len() {
+            return false;
+        }
+        let sig = signals[leg];
+        if sig.grade == Some(99) || sig.paused {
+            return false;
+        }
+        match sig.recent_loss_rate {
+            Some(rate) if rate.is_finite() => rate >= SUSTAINED_DUP_ON_RATE,
+            _ => false,
+        }
+    }
+
+    /// The best healthy alternative for sustained duplication
+    /// (4.121 slice 5): the best leg by BestTransport ranking
+    /// other than `leg` that is known-healthy — not paused, not
+    /// grading 99, and with a measured loss rate at or below
+    /// [`MOVE_LOSS_OK_RATE`] (2%): the recent rate when known,
+    /// else the cumulative rate (a QUIC leg has no recent window,
+    /// so its cumulative rate is the only loss evidence). A leg
+    /// with no measured loss at all is not known-healthy.
+    /// `None` when no leg qualifies — the flow stays, and the
+    /// entry clock keeps counting, so it enters as soon as a
+    /// healthy leg appears.
+    fn sustained_dup_target(&self, leg: usize, signals: &[PathSignal]) -> Option<usize> {
+        best_transport_ranking(signals).into_iter().find(|&i| {
+            i != leg && {
+                let sig = signals[i];
+                !sig.paused
+                    && sig.grade != Some(99)
+                    && match sig.recent_loss_rate {
+                        Some(rate) if rate.is_finite() => rate <= MOVE_LOSS_OK_RATE,
+                        _ => match sig.loss_rate {
+                            Some(rate) if rate.is_finite() => rate <= MOVE_LOSS_OK_RATE,
+                            _ => false,
+                        },
+                    }
+            }
+        })
+    }
+
+    /// Begin sustained duplication (4.121 slice 5): duplicate on
+    /// the home leg and the healthy target until the home leg
+    /// recovers, then the caller re-asks and the policy returns
+    /// home. Starts the hysteresis clock and resets both
+    /// sustained-duplication clocks. The baseline is NOT re-set:
+    /// the flow is not moving, so the degradation check still
+    /// measures from the home leg's placement baseline when the
+    /// flow returns.
+    fn start_sustained_duplication(
+        &mut self,
+        leg: usize,
+        target: usize,
+        now_ms: u64,
+    ) -> AdaptiveDecision {
+        self.strategy = Strategy::DuplicatingWhileDegraded {
+            from: leg,
+            to: target,
+        };
+        self.last_change_ms = Some(now_ms);
+        self.above_on_ticks = 0;
+        self.recovered_since_ms = None;
+        AdaptiveDecision::DuplicateWhileDegraded {
+            legs: vec![leg, target],
         }
     }
 
@@ -641,10 +904,12 @@ fn top_two_legs(signals: &[PathSignal]) -> Vec<usize> {
 /// candidate set instead of tried in turn — the redundant
 /// discipline — and the caller flags the frame
 /// `FLAG_REDUNDANT` so the server fans the return traffic out the
-/// same way. It is true for a flow in [`TrafficMode::Redundant`]
-/// and for an adaptive flow inside a degradation handover
-/// ([`AdaptiveDecision::DuplicateThrough`]); every other adaptive
-/// placement is a try-list, not a fan-out.
+/// same way. It is true for a flow in [`TrafficMode::Redundant`],
+/// for an adaptive flow inside a degradation handover
+/// ([`AdaptiveDecision::DuplicateThrough`]), and for an adaptive
+/// flow in sustained duplication
+/// ([`AdaptiveDecision::DuplicateWhileDegraded`]); every other
+/// adaptive placement is a try-list, not a fan-out.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AdaptivePin {
     pub candidates: Vec<usize>,
@@ -733,7 +998,11 @@ impl AdaptiveFlowTable {
     /// those legs), then the remaining transports as failover;
     /// `DuplicateThrough` fans the packet out to the handover legs
     /// (`duplicate` true) until the window settles, when the next
-    /// decide returns `MoveTo` on the new leg.
+    /// decide returns `MoveTo` on the new leg;
+    /// `DuplicateWhileDegraded` fans the packet out to the home
+    /// leg and its healthy alternative (`duplicate` true) for as
+    /// long as the home leg stays lossy, and the exit returns
+    /// `MoveTo` on the home leg.
     ///
     /// Every decision change is logged at INFO (4.101) — one line
     /// per change, never per packet — so a promotion or handover is
@@ -911,6 +1180,27 @@ fn adaptive_candidates(
                 duplicate: true,
             }
         }
+        Strategy::DuplicatingWhileDegraded { from, to } => {
+            // Sustained duplication (4.121 slice 5): the same
+            // two-leg fan-out as a handover, but open-ended — the
+            // policy, not a window, ends it. The both-vanished
+            // fallback is the same: a single send, not a fan-out
+            // to nothing.
+            let legs: Vec<usize> = [*from, *to]
+                .into_iter()
+                .filter(|leg| *leg < count)
+                .collect();
+            if legs.is_empty() {
+                return AdaptivePin {
+                    candidates: ranked,
+                    duplicate: false,
+                };
+            }
+            AdaptivePin {
+                candidates: legs,
+                duplicate: true,
+            }
+        }
     }
 }
 
@@ -924,6 +1214,44 @@ mod tests {
             grade,
             rtt_ms,
             loss_rate,
+            recent_loss_rate: None,
+            paused: false,
+        }
+    }
+
+    /// A signal with a windowed (last-10 s) recent loss rate
+    /// (4.121 slice 5): the home leg's recent loss is what the
+    /// sustained-duplication policy reads. `loss_rate` stays the
+    /// cumulative rate the grade and handover arms read.
+    fn signal_recent(
+        grade: Option<u8>,
+        rtt_ms: Option<u64>,
+        loss_rate: Option<f64>,
+        recent_loss_rate: Option<f64>,
+    ) -> PathSignal {
+        PathSignal {
+            grade,
+            rtt_ms,
+            loss_rate,
+            recent_loss_rate,
+            paused: false,
+        }
+    }
+
+    /// A signal for a paused leg (4.121 slice 5): same as
+    /// [`signal_recent`] with the pause flag set.
+    fn signal_paused(
+        grade: Option<u8>,
+        rtt_ms: Option<u64>,
+        loss_rate: Option<f64>,
+        recent_loss_rate: Option<f64>,
+    ) -> PathSignal {
+        PathSignal {
+            grade,
+            rtt_ms,
+            loss_rate,
+            recent_loss_rate,
+            paused: true,
         }
     }
 
@@ -2091,6 +2419,655 @@ mod tests {
             "a flow demoted 1 s ago must not instantly re-promote"
         );
         assert_eq!(flow.strategy, Strategy::Single(0));
+    }
+
+    // ── Sustained duplication (4.121 slice 5) ──────────────────
+
+    /// Leg 0 lossy on its recent (last-10 s) rate (6%) but healthy
+    /// on its cumulative rate (1%) and grade (90) — below the
+    /// 10% handover band, above the 5% sustained-duplication ON
+    /// rate. Leg 1 is the clean alternative (recent 1%,
+    /// cumulative 2%); leg 2 is mediocre on both.
+    fn lossy_leg_signals() -> Vec<PathSignal> {
+        vec![
+            signal_recent(Some(90), Some(20), Some(0.01), Some(0.06)),
+            signal_recent(Some(80), Some(40), Some(0.02), Some(0.01)),
+            signal_recent(Some(50), Some(120), Some(0.05), Some(0.01)),
+        ]
+    }
+
+    #[test]
+    fn lossy_leg_enters_sustained_duplication_after_two_decides() {
+        let signals = lossy_leg_signals();
+        let mut flow = AdaptiveFlow::new(&signals, 0, None);
+        // A small interactive flow (10 KiB) — sustained
+        // duplication is not bulk-only.
+        let d = flow.decide(
+            &FlowObservation {
+                bytes_total: 10_000,
+            },
+            &signals,
+            1_000,
+        );
+        assert_eq!(
+            d,
+            AdaptiveDecision::Stay,
+            "the first decide above ON only counts, it must not duplicate yet"
+        );
+        assert_eq!(flow.strategy, Strategy::Single(0));
+        // Second consecutive decide above ON: enter.
+        let d = flow.decide(
+            &FlowObservation {
+                bytes_total: 20_000,
+            },
+            &signals,
+            2_000,
+        );
+        assert_eq!(
+            d,
+            AdaptiveDecision::DuplicateWhileDegraded { legs: vec![0, 1] },
+            "two consecutive decides above ON must duplicate, got {d:?}"
+        );
+        assert_eq!(
+            flow.strategy,
+            Strategy::DuplicatingWhileDegraded { from: 0, to: 1 }
+        );
+        // While duplicating, further decides stay — the strategy
+        // is what the caller reads, and returning the entry
+        // decision on every packet would log one INFO line per
+        // packet.
+        let d = flow.decide(
+            &FlowObservation {
+                bytes_total: 30_000,
+            },
+            &signals,
+            3_000,
+        );
+        assert_eq!(d, AdaptiveDecision::Stay);
+        assert_eq!(
+            flow.strategy,
+            Strategy::DuplicatingWhileDegraded { from: 0, to: 1 }
+        );
+    }
+
+    #[test]
+    fn sustained_duplication_entry_boundary_is_at_on() {
+        // Exactly ON (5%): enters after two decides.
+        let mut signals = lossy_leg_signals();
+        signals[0] = signal_recent(Some(90), Some(20), Some(0.01), Some(0.05));
+        let mut flow = AdaptiveFlow::new(&signals, 0, None);
+        let d = flow.decide(&FlowObservation { bytes_total: 1_000 }, &signals, 1_000);
+        assert_eq!(d, AdaptiveDecision::Stay);
+        let d = flow.decide(&FlowObservation { bytes_total: 2_000 }, &signals, 2_000);
+        assert_eq!(
+            d,
+            AdaptiveDecision::DuplicateWhileDegraded { legs: vec![0, 1] },
+            "exactly 5% recent loss is at ON and must duplicate"
+        );
+    }
+
+    #[test]
+    fn one_tick_spike_above_on_does_not_duplicate() {
+        let mut signals = lossy_leg_signals();
+        let mut flow = AdaptiveFlow::new(&signals, 0, None);
+        // One decide above ON, then below: the counter resets, so
+        // the spike never duplicates.
+        let d = flow.decide(&FlowObservation { bytes_total: 1_000 }, &signals, 1_000);
+        assert_eq!(d, AdaptiveDecision::Stay);
+        signals[0] = signal_recent(Some(90), Some(20), Some(0.01), Some(0.02));
+        let d = flow.decide(&FlowObservation { bytes_total: 2_000 }, &signals, 2_000);
+        assert_eq!(d, AdaptiveDecision::Stay);
+        assert_eq!(flow.strategy, Strategy::Single(0));
+        // And again: above, then below — still no entry.
+        signals[0] = signal_recent(Some(90), Some(20), Some(0.01), Some(0.06));
+        let d = flow.decide(&FlowObservation { bytes_total: 3_000 }, &signals, 3_000);
+        assert_eq!(d, AdaptiveDecision::Stay);
+        signals[0] = signal_recent(Some(90), Some(20), Some(0.01), Some(0.02));
+        let d = flow.decide(&FlowObservation { bytes_total: 4_000 }, &signals, 4_000);
+        assert_eq!(
+            d,
+            AdaptiveDecision::Stay,
+            "an oscillating spike must never reach two consecutive decides above ON"
+        );
+        assert_eq!(flow.strategy, Strategy::Single(0));
+    }
+
+    #[test]
+    fn below_on_and_unknown_recent_loss_never_duplicate() {
+        // 4% sustained — under the 5% ON rate — never enters.
+        let mut signals = lossy_leg_signals();
+        signals[0] = signal_recent(Some(90), Some(20), Some(0.01), Some(0.04));
+        let mut flow = AdaptiveFlow::new(&signals, 0, None);
+        for (now_ms, bytes) in [(1_000u64, 1_000u64), (2_000, 2_000), (6_000, 3_000)] {
+            let d = flow.decide(
+                &FlowObservation {
+                    bytes_total: bytes,
+                },
+                &signals,
+                now_ms,
+            );
+            assert_eq!(d, AdaptiveDecision::Stay, "4% recent loss must stay single");
+        }
+        assert_eq!(flow.strategy, Strategy::Single(0));
+
+        // Unknown recent loss (None — an idle leg, or a QUIC leg
+        // with no window) is not a degradation either.
+        let signals = three_good_signals();
+        let mut flow = AdaptiveFlow::new(&signals, 0, None);
+        for now_ms in [1_000u64, 2_000] {
+            let d = flow.decide(
+                &FlowObservation {
+                    bytes_total: 1_000,
+                },
+                &signals,
+                now_ms,
+            );
+            assert_eq!(d, AdaptiveDecision::Stay);
+        }
+        assert_eq!(flow.strategy, Strategy::Single(0));
+    }
+
+    #[test]
+    fn sustained_duplication_exits_home_when_the_leg_recovers() {
+        let signals = lossy_leg_signals();
+        let mut flow = AdaptiveFlow::new(&signals, 0, None);
+        let d = flow.decide(&FlowObservation { bytes_total: 1_000 }, &signals, 1_000);
+        assert_eq!(d, AdaptiveDecision::Stay);
+        let d = flow.decide(&FlowObservation { bytes_total: 2_000 }, &signals, 2_000);
+        assert_eq!(
+            d,
+            AdaptiveDecision::DuplicateWhileDegraded { legs: vec![0, 1] }
+        );
+        // Still lossy: keeps duplicating.
+        let d = flow.decide(&FlowObservation { bytes_total: 3_000 }, &signals, 5_000);
+        assert_eq!(d, AdaptiveDecision::Stay);
+        assert_eq!(
+            flow.strategy,
+            Strategy::DuplicatingWhileDegraded { from: 0, to: 1 }
+        );
+
+        // Exactly OFF (1%) is NOT below OFF: the recovery clock
+        // does not start.
+        let mut at_off = lossy_leg_signals();
+        at_off[0] = signal_recent(Some(90), Some(20), Some(0.01), Some(0.01));
+        let d = flow.decide(&FlowObservation { bytes_total: 4_000 }, &at_off, 10_000);
+        assert_eq!(d, AdaptiveDecision::Stay);
+        let d = flow.decide(&FlowObservation { bytes_total: 5_000 }, &at_off, 20_000);
+        assert_eq!(
+            d,
+            AdaptiveDecision::Stay,
+            "exactly 1% recent loss must not start the recovery clock"
+        );
+        // Below OFF (0.5%): the clock starts at t = 30000.
+        let mut recovered = lossy_leg_signals();
+        recovered[0] = signal_recent(Some(90), Some(20), Some(0.01), Some(0.005));
+        let d = flow.decide(
+            &FlowObservation {
+                bytes_total: 6_000,
+            },
+            &recovered,
+            30_000,
+        );
+        assert_eq!(d, AdaptiveDecision::Stay);
+        // 29.999 s below OFF: not yet.
+        let d = flow.decide(
+            &FlowObservation {
+                bytes_total: 7_000,
+            },
+            &recovered,
+            59_999,
+        );
+        assert_eq!(d, AdaptiveDecision::Stay);
+        // Exactly 30 s below OFF: exit — and home, not to the
+        // duplicate target. This is a recovery, not a move.
+        let d = flow.decide(
+            &FlowObservation {
+                bytes_total: 8_000,
+            },
+            &recovered,
+            60_000,
+        );
+        assert_eq!(
+            d,
+            AdaptiveDecision::MoveTo(0),
+            "recovery must return to the home leg, got {d:?}"
+        );
+        assert_eq!(flow.strategy, Strategy::Single(0));
+    }
+
+    #[test]
+    fn oscillating_loss_around_off_does_not_exit_and_hysteresis_damps_re_entry() {
+        let signals = lossy_leg_signals();
+        let mut flow = AdaptiveFlow::new(&signals, 0, None);
+        let d = flow.decide(&FlowObservation { bytes_total: 1_000 }, &signals, 1_000);
+        assert_eq!(d, AdaptiveDecision::Stay);
+        let d = flow.decide(&FlowObservation { bytes_total: 2_000 }, &signals, 2_000);
+        assert_eq!(
+            d,
+            AdaptiveDecision::DuplicateWhileDegraded { legs: vec![0, 1] }
+        );
+        // Below OFF, then lossy again, then below OFF: the
+        // recovery clock resets on every lossy decide, so the
+        // flow never exits.
+        let mut recovered = lossy_leg_signals();
+        recovered[0] = signal_recent(Some(90), Some(20), Some(0.01), Some(0.005));
+        let d = flow.decide(
+            &FlowObservation {
+                bytes_total: 3_000,
+            },
+            &recovered,
+            10_000,
+        );
+        assert_eq!(d, AdaptiveDecision::Stay);
+        let d = flow.decide(&FlowObservation { bytes_total: 4_000 }, &signals, 20_000);
+        assert_eq!(d, AdaptiveDecision::Stay);
+        let d = flow.decide(
+            &FlowObservation {
+                bytes_total: 5_000,
+            },
+            &recovered,
+            30_000,
+        );
+        assert_eq!(d, AdaptiveDecision::Stay);
+        let d = flow.decide(
+            &FlowObservation {
+                bytes_total: 6_000,
+            },
+            &recovered,
+            55_000,
+        );
+        assert_eq!(
+            d,
+            AdaptiveDecision::Stay,
+            "25 s below OFF after a reset must not exit (the 30 s clock restarted at t = 30000)"
+        );
+        assert_eq!(
+            flow.strategy,
+            Strategy::DuplicatingWhileDegraded { from: 0, to: 1 }
+        );
+        // 30 s sustained from the restart (t = 30000): exit home.
+        let d = flow.decide(
+            &FlowObservation {
+                bytes_total: 7_000,
+            },
+            &recovered,
+            60_000,
+        );
+        assert_eq!(d, AdaptiveDecision::MoveTo(0));
+        assert_eq!(flow.strategy, Strategy::Single(0));
+
+        // Re-entry is damped by the hysteresis interval: the loss
+        // spikes again 1 s after the exit, but the flow must not
+        // re-enter inside the 5 s window — and it needs two fresh
+        // consecutive decides above ON once the window passes.
+        let d = flow.decide(&FlowObservation { bytes_total: 8_000 }, &signals, 61_000);
+        assert_eq!(
+            d,
+            AdaptiveDecision::Stay,
+            "a spike 1 s after the exit must not re-enter inside the hysteresis window"
+        );
+        let d = flow.decide(&FlowObservation { bytes_total: 9_000 }, &signals, 65_000);
+        assert_eq!(
+            d,
+            AdaptiveDecision::Stay,
+            "the first decide past the window only counts (one of two)"
+        );
+        let d = flow.decide(&FlowObservation { bytes_total: 10_000 }, &signals, 70_000);
+        assert_eq!(
+            d,
+            AdaptiveDecision::DuplicateWhileDegraded { legs: vec![0, 1] },
+            "two fresh decides above ON must re-enter"
+        );
+    }
+
+    #[test]
+    fn single_transport_cannot_sustain_duplicate() {
+        // One transport: a lossy leg has nowhere to duplicate to.
+        let signals = vec![signal_recent(Some(90), Some(20), Some(0.01), Some(0.06))];
+        let mut flow = AdaptiveFlow::new(&signals, 0, None);
+        for now_ms in [1_000u64, 2_000, 6_000] {
+            let d = flow.decide(
+                &FlowObservation {
+                    bytes_total: 1_000,
+                },
+                &signals,
+                now_ms,
+            );
+            assert_eq!(d, AdaptiveDecision::Stay);
+        }
+        assert_eq!(flow.strategy, Strategy::Single(0));
+    }
+
+    #[test]
+    fn no_healthy_alternative_stays_then_enters_when_one_appears() {
+        // Leg 0 recent 6%; leg 1 recent 5% and leg 2 recent 8% —
+        // both above the 2% clean bar, so no target exists.
+        let signals = vec![
+            signal_recent(Some(90), Some(20), Some(0.01), Some(0.06)),
+            signal_recent(Some(80), Some(40), Some(0.02), Some(0.05)),
+            signal_recent(Some(50), Some(120), Some(0.05), Some(0.08)),
+        ];
+        let mut flow = AdaptiveFlow::new(&signals, 0, None);
+        for now_ms in [1_000u64, 2_000, 3_000] {
+            let d = flow.decide(
+                &FlowObservation {
+                    bytes_total: 1_000,
+                },
+                &signals,
+                now_ms,
+            );
+            assert_eq!(d, AdaptiveDecision::Stay);
+        }
+        assert_eq!(flow.strategy, Strategy::Single(0));
+        // Leg 1 recovers to 1% recent: the entry clock kept
+        // counting while no target existed, so the next decide
+        // enters at once.
+        let mut recovered = signals.clone();
+        recovered[1] = signal_recent(Some(80), Some(40), Some(0.02), Some(0.01));
+        let d = flow.decide(
+            &FlowObservation {
+                bytes_total: 2_000,
+            },
+            &recovered,
+            4_000,
+        );
+        assert_eq!(
+            d,
+            AdaptiveDecision::DuplicateWhileDegraded { legs: vec![0, 1] },
+            "a healthy alternative appearing must let the flow enter"
+        );
+    }
+
+    #[test]
+    fn unknown_grade_99_leg_is_never_the_degraded_leg_or_the_target() {
+        // Home leg grading 99 (insufficient data) with 6% recent
+        // loss: unknown loss is not a degradation, so no entry.
+        let signals = vec![
+            signal_recent(Some(99), Some(20), Some(0.01), Some(0.06)),
+            signal_recent(Some(80), Some(40), Some(0.02), Some(0.01)),
+        ];
+        let mut flow = AdaptiveFlow::new(&signals, 0, None);
+        assert_eq!(flow.strategy, Strategy::Single(0));
+        for now_ms in [1_000u64, 2_000] {
+            let d = flow.decide(
+                &FlowObservation {
+                    bytes_total: 1_000,
+                },
+                &signals,
+                now_ms,
+            );
+            assert_eq!(
+                d,
+                AdaptiveDecision::Stay,
+                "a 99 leg must never be the degraded leg"
+            );
+        }
+
+        // The mirror: leg 0 is lossy (grade 90, recent 6%), but
+        // the only clean alternative grades 99 — not a
+        // known-healthy leg, so no target and no entry. (Leg 2 is
+        // lossy too, so it cannot serve either.)
+        let mut flow = AdaptiveFlow::new(&three_good_signals(), 0, None);
+        let signals = vec![
+            signal_recent(Some(90), Some(20), Some(0.01), Some(0.06)),
+            signal_recent(Some(99), Some(40), Some(0.00), Some(0.00)),
+            signal_recent(Some(50), Some(120), Some(0.05), Some(0.08)),
+        ];
+        for now_ms in [1_000u64, 2_000, 3_000] {
+            let d = flow.decide(
+                &FlowObservation {
+                    bytes_total: 1_000,
+                },
+                &signals,
+                now_ms,
+            );
+            assert_eq!(
+                d,
+                AdaptiveDecision::Stay,
+                "a 99 leg must never be the duplicate target"
+            );
+        }
+        assert_eq!(flow.strategy, Strategy::Single(0));
+    }
+
+    #[test]
+    fn paused_legs_are_never_the_target_or_the_degraded_leg() {
+        // Leg 1 is clean but paused: not a target. Leg 2 is too
+        // lossy. No entry.
+        let signals = vec![
+            signal_recent(Some(90), Some(20), Some(0.01), Some(0.06)),
+            signal_paused(Some(80), Some(40), Some(0.02), Some(0.01)),
+            signal_recent(Some(50), Some(120), Some(0.05), Some(0.08)),
+        ];
+        let mut flow = AdaptiveFlow::new(&signals, 0, None);
+        for now_ms in [1_000u64, 2_000, 3_000] {
+            let d = flow.decide(
+                &FlowObservation {
+                    bytes_total: 1_000,
+                },
+                &signals,
+                now_ms,
+            );
+            assert_eq!(
+                d,
+                AdaptiveDecision::Stay,
+                "a paused leg must never be the duplicate target"
+            );
+        }
+        assert_eq!(flow.strategy, Strategy::Single(0));
+
+        // The mirror: the home leg itself is paused (and lossy):
+        // it carries no traffic to duplicate, and its exit
+        // condition could never be observed — no entry.
+        let signals = vec![
+            signal_paused(Some(90), Some(20), Some(0.01), Some(0.06)),
+            signal_recent(Some(80), Some(40), Some(0.02), Some(0.01)),
+        ];
+        let mut flow = AdaptiveFlow::new(&signals, 0, None);
+        for now_ms in [1_000u64, 2_000] {
+            let d = flow.decide(
+                &FlowObservation {
+                    bytes_total: 1_000,
+                },
+                &signals,
+                now_ms,
+            );
+            assert_eq!(
+                d,
+                AdaptiveDecision::Stay,
+                "a paused home leg must never enter sustained duplication"
+            );
+        }
+    }
+
+    #[test]
+    fn quic_leg_with_clean_cumulative_loss_is_a_valid_target() {
+        // Leg 1 is a QUIC leg: no recent window (None), but its
+        // cumulative loss is 1% — clean enough to duplicate onto.
+        // The recent rate governs when known; the cumulative rate
+        // is the fallback evidence when the window is absent.
+        let signals = vec![
+            signal_recent(Some(90), Some(20), Some(0.01), Some(0.06)),
+            signal(Some(80), Some(40), Some(0.01)),
+        ];
+        let mut flow = AdaptiveFlow::new(&signals, 0, None);
+        let d = flow.decide(&FlowObservation { bytes_total: 1_000 }, &signals, 1_000);
+        assert_eq!(d, AdaptiveDecision::Stay);
+        let d = flow.decide(&FlowObservation { bytes_total: 2_000 }, &signals, 2_000);
+        assert_eq!(
+            d,
+            AdaptiveDecision::DuplicateWhileDegraded { legs: vec![0, 1] },
+            "a QUIC leg with 1% cumulative loss must be a valid duplicate target"
+        );
+
+        // But a leg with no measured loss at all (recent None,
+        // cumulative None) is not known-healthy: no target.
+        let signals = vec![
+            signal_recent(Some(90), Some(20), Some(0.01), Some(0.06)),
+            signal(None, None, None),
+        ];
+        let mut flow = AdaptiveFlow::new(&signals, 0, None);
+        for now_ms in [1_000u64, 2_000] {
+            let d = flow.decide(
+                &FlowObservation {
+                    bytes_total: 1_000,
+                },
+                &signals,
+                now_ms,
+            );
+            assert_eq!(
+                d,
+                AdaptiveDecision::Stay,
+                "a leg with no loss evidence must not be a duplicate target"
+            );
+        }
+    }
+
+    #[test]
+    fn pinned_flow_never_enters_sustained_duplication() {
+        let signals = lossy_leg_signals();
+        let mut flow = AdaptiveFlow::new(&signals, 0, Some(TrafficMode::Redundant));
+        for now_ms in [1_000u64, 2_000] {
+            let d = flow.decide(
+                &FlowObservation {
+                    bytes_total: 10 * BULK_BYTES,
+                },
+                &signals,
+                now_ms,
+            );
+            assert_eq!(d, AdaptiveDecision::Pinned);
+        }
+        assert_eq!(flow.strategy, Strategy::Single(0));
+    }
+
+    #[test]
+    fn home_leg_vanishing_during_sustained_duplication_exits_to_the_best_remaining_leg() {
+        // The flow sits on leg 2 (the best-graded leg, 95) with
+        // 6% recent loss; leg 0 is the clean target.
+        let signals = vec![
+            signal_recent(Some(90), Some(20), Some(0.01), Some(0.01)),
+            signal_recent(Some(80), Some(40), Some(0.02), Some(0.01)),
+            signal_recent(Some(95), Some(30), Some(0.01), Some(0.06)),
+        ];
+        let mut flow = AdaptiveFlow::new(&signals, 0, None);
+        assert_eq!(flow.strategy, Strategy::Single(2));
+        let d = flow.decide(&FlowObservation { bytes_total: 1_000 }, &signals, 1_000);
+        assert_eq!(d, AdaptiveDecision::Stay);
+        let d = flow.decide(&FlowObservation { bytes_total: 2_000 }, &signals, 2_000);
+        assert_eq!(
+            d,
+            AdaptiveDecision::DuplicateWhileDegraded { legs: vec![2, 0] }
+        );
+        // The transport set shrinks: leg 2 is gone. The flow
+        // cannot return home, so it exits to the best remaining
+        // leg rather than stranding itself in a state whose exit
+        // condition can never be observed.
+        let shrunk = vec![
+            signal_recent(Some(90), Some(20), Some(0.01), Some(0.01)),
+            signal_recent(Some(80), Some(40), Some(0.02), Some(0.01)),
+        ];
+        let d = flow.decide(&FlowObservation { bytes_total: 3_000 }, &shrunk, 3_000);
+        assert_eq!(
+            d,
+            AdaptiveDecision::MoveTo(0),
+            "a vanished home leg must exit to the best remaining leg, got {d:?}"
+        );
+        assert_eq!(flow.strategy, Strategy::Single(0));
+    }
+
+    #[test]
+    fn table_sustains_duplication_while_leg_is_lossy_then_returns_home() {
+        let engine = adaptive_engine();
+        let signals = lossy_leg_signals();
+        let mut table = AdaptiveFlowTable::new();
+        let packet = udp_packet([93, 184, 216, 34], 51000, 10_000);
+        // First packet above ON: counts, single send.
+        let pin = table.pin_for_packet(&engine, &packet, 3, 0, &signals, 1_000);
+        assert_eq!(pin.candidates, vec![0, 1, 2]);
+        assert!(!pin.duplicate);
+        // Second: enters sustained duplication — two legs, fan-out.
+        let pin = table.pin_for_packet(&engine, &packet, 3, 0, &signals, 2_000);
+        assert_eq!(pin.candidates, vec![0, 1]);
+        assert!(
+            pin.duplicate,
+            "the lossy leg must duplicate, got {pin:?}"
+        );
+        // Still lossy: keeps duplicating.
+        let pin = table.pin_for_packet(&engine, &packet, 3, 0, &signals, 5_000);
+        assert_eq!(pin.candidates, vec![0, 1]);
+        assert!(pin.duplicate);
+        // Recovered (0.5% recent) at t = 10000: the recovery
+        // clock starts, but 30 s have not passed — still
+        // duplicating.
+        let mut recovered = lossy_leg_signals();
+        recovered[0] = signal_recent(Some(90), Some(20), Some(0.01), Some(0.005));
+        let pin = table.pin_for_packet(&engine, &packet, 3, 0, &recovered, 10_000);
+        assert_eq!(pin.candidates, vec![0, 1]);
+        assert!(
+            pin.duplicate,
+            "recovery under 30 s must keep duplicating"
+        );
+        // t = 40000: exactly 30 s below OFF — back home, single
+        // send on leg 0 with the other legs as failover.
+        let pin = table.pin_for_packet(&engine, &packet, 3, 0, &recovered, 40_000);
+        assert_eq!(pin.candidates, vec![0, 1, 2]);
+        assert!(
+            !pin.duplicate,
+            "a recovered leg must return to a single send, got {pin:?}"
+        );
+    }
+
+    #[test]
+    fn table_redundant_mode_flow_never_enters_sustained_duplication() {
+        // Default Redundant with lossy-leg signals: the mode's
+        // fan-out applies, but the adaptive policy never sees the
+        // flow — no table entry is created, so no
+        // sustained-duplication state can exist for it.
+        let engine = TrafficModeEngine {
+            default_mode: TrafficMode::Redundant,
+            rules: vec![],
+        };
+        let signals = lossy_leg_signals();
+        let mut table = AdaptiveFlowTable::new();
+        let packet = udp_packet([93, 184, 216, 34], 51000, 10_000);
+        for now_ms in [1_000u64, 2_000, 5_000, 40_000] {
+            let pin = table.pin_for_packet(&engine, &packet, 3, 0, &signals, now_ms);
+            assert_eq!(pin.candidates, vec![0, 1, 2]);
+            assert!(pin.duplicate, "a redundant flow fans out by mode");
+        }
+        assert_eq!(
+            table.len(),
+            0,
+            "a redundant flow must not get an adaptive entry"
+        );
+    }
+
+    #[test]
+    fn table_sustained_duplication_with_vanished_target_sends_one_copy() {
+        // Enter sustained duplication, then the transport set
+        // shrinks to one leg (the duplicate target is gone): the
+        // pin still says duplicate, but with a single candidate —
+        // the degenerate case sends exactly one copy, the same
+        // shape as `deliver_redundant_single_transport_gets_exactly_one_copy`.
+        let engine = adaptive_engine();
+        let signals = lossy_leg_signals();
+        let mut table = AdaptiveFlowTable::new();
+        let packet = udp_packet([93, 184, 216, 34], 51000, 10_000);
+        let pin = table.pin_for_packet(&engine, &packet, 3, 0, &signals, 1_000);
+        assert!(!pin.duplicate);
+        let pin = table.pin_for_packet(&engine, &packet, 3, 0, &signals, 2_000);
+        assert!(pin.duplicate);
+        let shrunk = vec![signal_recent(Some(90), Some(20), Some(0.01), Some(0.06))];
+        let pin = table.pin_for_packet(&engine, &packet, 1, 0, &shrunk, 3_000);
+        assert_eq!(
+            pin.candidates,
+            vec![0],
+            "a vanished duplicate target must leave exactly one candidate"
+        );
+        assert!(
+            pin.duplicate,
+            "the pin still fans out, but to one leg — one copy"
+        );
     }
 
     #[test]
