@@ -1,12 +1,15 @@
 use bonded_core::auth::verify_signature;
 use bonded_core::peer_share::{PeerRelayRegistration, SignedPeerShareIntroduction};
 use bonded_core::transport::{QuicTransport, Transport};
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::select;
 
 use crate::cert_proof;
@@ -165,13 +168,172 @@ pub fn verify_reversed_introduction_for_listener(
     Ok(())
 }
 
+/// Stagger between starting successive candidate dials in the peer
+/// dial race (4.124). A reachable LAN listener completes the QUIC
+/// handshake in milliseconds, so 400 ms gives the preferred
+/// candidate a fair head start without letting a dead address hold
+/// the leg hostage: with three advertised endpoints every candidate
+/// is in flight within 800 ms.
+const PEER_DIAL_STAGGER: Duration = Duration::from_millis(400);
+
+/// Per-candidate cap on one peer dial attempt (4.124). The cap
+/// exists so dead addresses die fast — a live peer listener on a
+/// shared link answers in milliseconds, and even a lossy cellular
+/// path handshakes well inside 2.5 s. Stagger plus cap bounds a
+/// three-endpoint dial to ~3.3 s, well inside a ~10 s doze
+/// maintenance window (the sequential full-handshake-timeout dial
+/// this replaces could burn the whole window on the first dead
+/// address and never reach the reachable one).
+const PEER_DIAL_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(2500);
+
+/// Order advertised peer endpoints for dialing (4.124): candidates
+/// sharing a subnet with one of the dialer's own addresses come
+/// first — those are on a link this device is actually attached to,
+/// so the peer listener there is directly reachable. Advertised
+/// order is interface-enumeration order on the peer, which put a
+/// carrier-private cellular address (unroutable from the dialer)
+/// ahead of the shared-subnet address in the 2026-12-13 outage.
+/// Subnet granularity is /24 for IPv4 (the same convention
+/// `prefer_path_subnet_candidate` uses for advertise selection;
+/// interface prefix lengths are not plumbed through) and /64 for
+/// IPv6. Relative order is otherwise stable, and with no own
+/// addresses the advertised order is returned unchanged.
+/// Advertisement itself is untouched: private cellular addresses
+/// remain advertisable, they just stop being dialed first.
+fn order_peer_dial_candidates(
+    candidates: &[SocketAddr],
+    own_addresses: &[IpAddr],
+) -> Vec<SocketAddr> {
+    fn same_subnet(candidate: IpAddr, own: IpAddr) -> bool {
+        match (candidate, own) {
+            (IpAddr::V4(candidate), IpAddr::V4(own)) => {
+                candidate.octets()[..3] == own.octets()[..3]
+            }
+            (IpAddr::V6(candidate), IpAddr::V6(own)) => {
+                candidate.segments()[..4] == own.segments()[..4]
+            }
+            _ => false,
+        }
+    }
+    let mut ordered: Vec<SocketAddr> = candidates.to_vec();
+    // Stable sort: same-subnet candidates first, advertised order
+    // preserved within each group.
+    ordered.sort_by_key(|candidate| {
+        !own_addresses
+            .iter()
+            .any(|own| same_subnet(candidate.ip(), *own))
+    });
+    ordered
+}
+
+/// Race candidate dials happy-eyeballs style (4.124): start the
+/// first candidate immediately, start each next one after `stagger`
+/// if no candidate has connected yet (or immediately when an
+/// attempt fails and nothing else is in flight), cap each attempt
+/// at `attempt_timeout`, and return the first success, cancelling
+/// the rest by dropping them. Only dial failures fall through —
+/// this helper races connection establishment only; everything
+/// after a leg connects (cert check, introduction, verdict) stays
+/// final in the caller.
+async fn race_peer_dials<'a, T, F, Fut>(
+    candidates: Vec<SocketAddr>,
+    stagger: Duration,
+    attempt_timeout: Duration,
+    dial: F,
+) -> anyhow::Result<T>
+where
+    F: Fn(SocketAddr) -> Fut,
+    Fut: Future<Output = anyhow::Result<T>> + Send + 'a,
+{
+    type Attempt<'a, T> =
+        Pin<Box<dyn Future<Output = (SocketAddr, anyhow::Result<T>)> + Send + 'a>>;
+    fn start<'a, T, F, Fut>(
+        endpoint: SocketAddr,
+        attempt_timeout: Duration,
+        dial: &'a F,
+    ) -> Attempt<'a, T>
+    where
+        F: Fn(SocketAddr) -> Fut,
+        Fut: Future<Output = anyhow::Result<T>> + Send + 'a,
+    {
+        let fut = dial(endpoint);
+        Box::pin(async move {
+            let result = match tokio::time::timeout(attempt_timeout, fut).await {
+                Ok(result) => result,
+                Err(_) => Err(anyhow::anyhow!(
+                    "peer dial to {endpoint} timed out after {} ms",
+                    attempt_timeout.as_millis()
+                )),
+            };
+            (endpoint, result)
+        })
+    }
+
+    let mut next_index = 0usize;
+    let mut in_flight: FuturesUnordered<Attempt<'_, T>> = FuturesUnordered::new();
+    let mut last_error: Option<anyhow::Error> = None;
+
+    // Start the first candidate now; each later candidate starts on
+    // the stagger timer or as soon as the field empties.
+    if let Some(first) = candidates.get(next_index).copied() {
+        next_index += 1;
+        in_flight.push(start(first, attempt_timeout, &dial));
+    }
+
+    while !in_flight.is_empty() {
+        let has_more = next_index < candidates.len();
+        let outcome = if has_more {
+            tokio::select! {
+                biased;
+                outcome = in_flight.next() => outcome,
+                _ = tokio::time::sleep(stagger) => {
+                    let candidate = candidates[next_index];
+                    next_index += 1;
+                    in_flight.push(start(candidate, attempt_timeout, &dial));
+                    continue;
+                }
+            }
+        } else {
+            in_flight.next().await
+        };
+        let Some((endpoint, result)) = outcome else {
+            break;
+        };
+        match result {
+            Ok(winner) => return Ok(winner),
+            Err(err) => {
+                tracing::debug!(
+                    peer_endpoint = %endpoint,
+                    error = %err,
+                    "peer relay dial failed, racing remaining advertised addresses"
+                );
+                last_error = Some(err);
+                // Field empty but candidates remain: start the next
+                // one immediately instead of waiting out a stagger
+                // with nothing in flight.
+                if in_flight.is_empty() && next_index < candidates.len() {
+                    let candidate = candidates[next_index];
+                    next_index += 1;
+                    in_flight.push(start(candidate, attempt_timeout, &dial));
+                }
+            }
+        }
+    }
+
+    let err = last_error
+        .expect("at least one dial attempt always runs")
+        .context("peer relay dial failed on every advertised address");
+    Err(err)
+}
+
 /// Dial a peer relay. `endpoints` is every address the provider
-/// advertised, in order (primary first); the dial tries each in turn
-/// until one connects. Only a failed QUIC dial falls through to the
-/// next address: a dead address is not a failed peer. Once a leg is
-/// connected, the certificate check, introduction send, and
-/// accept-response verdict are final for that leg (NoPath stops the
-/// leg loop, Rejected is an error). An empty list falls back to the
+/// advertised; the dial orders them same-subnet-first against
+/// `own_addresses` and races them with a stagger (4.124). Only a
+/// failed QUIC dial falls through to another address: a dead
+/// address is not a failed peer. Once a leg is connected, the
+/// certificate check, introduction send, and accept-response
+/// verdict are final for that leg (NoPath stops the leg loop,
+/// Rejected is an error). An empty list falls back to the
 /// introduction's single endpoint (old single-endpoint advertisements).
 pub async fn connect_peer_relay(
     server_public_key: &str,
@@ -180,6 +342,7 @@ pub async fn connect_peer_relay(
     hooks: &dyn PlatformHooks,
     bind_ip: Option<IpAddr>,
     endpoints: &[SocketAddr],
+    own_addresses: &[IpAddr],
 ) -> anyhow::Result<PeerRelayDial> {
     verify_consumer_introduction(
         server_public_key,
@@ -194,12 +357,12 @@ pub async fn connect_peer_relay(
         endpoints.to_vec()
     };
 
-    dial_peer_relay(introduction, hooks, bind_ip, &candidates).await
+    dial_peer_relay(introduction, hooks, bind_ip, &candidates, own_addresses).await
 }
 
 /// Dial a peer relay back (4.57): the provider dials the consumer's
 /// listener with a server-signed reversed introduction. `endpoints`
-/// are the consumer's advertised addresses, in order — there is NO
+/// are the consumer's advertised addresses — there is NO
 /// fallback to the introduction's `provider_endpoint`, which names
 /// the provider's own listener and must never be dialed here.
 pub async fn connect_peer_relay_reversed(
@@ -209,6 +372,7 @@ pub async fn connect_peer_relay_reversed(
     hooks: &dyn PlatformHooks,
     bind_ip: Option<IpAddr>,
     endpoints: &[SocketAddr],
+    own_addresses: &[IpAddr],
 ) -> anyhow::Result<PeerRelayDial> {
     verify_reversed_introduction_for_dialer(
         server_public_key,
@@ -218,12 +382,13 @@ pub async fn connect_peer_relay_reversed(
     if endpoints.is_empty() {
         anyhow::bail!("reversed peer introduction names no consumer endpoint to dial");
     }
-    dial_peer_relay(introduction, hooks, bind_ip, endpoints).await
+    dial_peer_relay(introduction, hooks, bind_ip, endpoints, own_addresses).await
 }
 
 /// Shared dial core for both leg directions (4.57): the introduction
-/// is already verified by the caller. Dials each candidate address in
-/// order until the QUIC handshake succeeds, pins the listener cert
+/// is already verified by the caller. Orders candidates
+/// same-subnet-first against the dialer's own addresses and races
+/// them staggered (4.124) until a QUIC handshake succeeds, pins the listener cert
 /// fingerprint from the claims (the provider's cert on a forward leg,
 /// the consumer's on a reversed leg), presents the introduction, and
 /// maps the accept-response verdict. Only a failed QUIC dial falls
@@ -234,6 +399,7 @@ async fn dial_peer_relay(
     hooks: &dyn PlatformHooks,
     bind_ip: Option<IpAddr>,
     candidates: &[SocketAddr],
+    own_addresses: &[IpAddr],
 ) -> anyhow::Result<PeerRelayDial> {
     let claims = &introduction.introduction;
     if !claims.listener_transport.eq_ignore_ascii_case("quic") {
@@ -247,51 +413,38 @@ async fn dial_peer_relay(
         (*cert_proof::make_pinned_tls_config(&claims.listener_cert_fingerprint)).clone();
     // The introduction binds the listener (key/nonce/cert), not the
     // address: the same introduction authorizes a leg on any
-    // advertised address. Try each address until the QUIC handshake
-    // succeeds; each attempt is one dial and its error is only kept if
-    // every address fails. No allow-list filter here: the list
+    // advertised address. Race the addresses (same-subnet first,
+    // staggered, capped per attempt — 4.124) until a QUIC handshake
+    // succeeds; an attempt's error is only kept if every address
+    // fails. No allow-list filter here: the list
     // governs what may be ADVERTISED (enforced at advertisement
     // build and at mDNS parse), not what may be dialed — loopback
     // listeners are legitimate dial targets for local setups and
     // tests, and every production address reaching this point has
     // already passed the advertisement filter.
-    let mut last_error = None;
-    let mut connection = None;
-    for endpoint in candidates {
-        match connect_quic_client_with_bind(
-            &endpoint.ip().to_string(),
-            endpoint.port(),
-            rustls_config.clone(),
-            b"bonded-peer",
-            hooks,
-            bind_ip,
-            None,
-        )
-        .await
-        {
-            Ok((_endpoint, conn)) => {
-                connection = Some(conn);
-                break;
+    let ordered = order_peer_dial_candidates(candidates, own_addresses);
+    let connection = race_peer_dials(
+        ordered,
+        PEER_DIAL_STAGGER,
+        PEER_DIAL_ATTEMPT_TIMEOUT,
+        |endpoint| {
+            let rustls_config = rustls_config.clone();
+            async move {
+                let (_endpoint, conn) = connect_quic_client_with_bind(
+                    &endpoint.ip().to_string(),
+                    endpoint.port(),
+                    rustls_config,
+                    b"bonded-peer",
+                    hooks,
+                    bind_ip,
+                    None,
+                )
+                .await?;
+                Ok(conn)
             }
-            Err(err) => {
-                tracing::debug!(
-                    peer_endpoint = %endpoint,
-                    error = %err,
-                    "peer relay dial failed, trying next advertised address"
-                );
-                last_error = Some(err);
-            }
-        }
-    }
-    let connection = match connection {
-        Some(conn) => conn,
-        None => {
-            let err = last_error
-                .expect("at least one dial attempt always runs")
-                .context("peer relay dial failed on every advertised address");
-            return Err(err);
-        }
-    };
+        },
+    )
+    .await?;
 
     let presented_cert = extract_quic_peer_certificate(&connection)?;
     let presented_fingerprint = cert_proof::compute_fingerprint(&presented_cert);
@@ -723,8 +876,8 @@ fn parse_peer_endpoint(endpoint: &str) -> anyhow::Result<SocketAddr> {
 #[cfg(test)]
 mod tests {
     use super::{
-        accept_peer_relay, accept_peer_relay_any, connect_peer_relay,
-        connect_peer_relay_reversed, parse_relay_accept_response,
+        accept_peer_relay, accept_peer_relay_any, connect_peer_relay, connect_peer_relay_reversed,
+        order_peer_dial_candidates, parse_relay_accept_response, race_peer_dials,
         register_peer_relay_upstream, relay_peer_frames, relay_peer_frames_rate_limited,
         verify_consumer_introduction, verify_provider_introduction,
         verify_reversed_introduction_for_dialer, verify_reversed_introduction_for_listener,
@@ -751,6 +904,176 @@ mod tests {
 
     use crate::cert_proof;
     use crate::platform::CallbackPlatformHooks;
+
+    fn sock(ip: &str) -> SocketAddr {
+        format!("{ip}:54443").parse().expect("socket addr parses")
+    }
+
+    #[test]
+    fn dial_candidates_same_subnet_first_stable_otherwise() {
+        // The 2026-12-13 outage shape: carrier-private first in
+        // advertised order, shared-subnet second. Own bind is
+        // 10.65.190.98, so 10.65.190.210 must dial first; the rest
+        // keep advertised order.
+        let candidates = vec![
+            sock("10.42.128.211"),
+            sock("10.65.190.210"),
+            sock("10.120.155.124"),
+        ];
+        let own = vec!["10.65.190.98".parse::<IpAddr>().unwrap()];
+        assert_eq!(
+            order_peer_dial_candidates(&candidates, &own),
+            vec![
+                sock("10.65.190.210"),
+                sock("10.42.128.211"),
+                sock("10.120.155.124"),
+            ]
+        );
+    }
+
+    #[test]
+    fn dial_candidates_no_own_addresses_keeps_advertised_order() {
+        let candidates = vec![sock("10.42.128.211"), sock("10.65.190.210")];
+        assert_eq!(order_peer_dial_candidates(&candidates, &[]), candidates);
+    }
+
+    #[test]
+    fn dial_candidates_multiple_same_subnet_keep_relative_order() {
+        let candidates = vec![
+            sock("192.168.1.20"),
+            sock("10.42.128.211"),
+            sock("192.168.1.30"),
+            sock("10.120.155.124"),
+        ];
+        let own = vec![
+            "10.65.190.98".parse::<IpAddr>().unwrap(),
+            "192.168.1.10".parse::<IpAddr>().unwrap(),
+        ];
+        assert_eq!(
+            order_peer_dial_candidates(&candidates, &own),
+            vec![
+                sock("192.168.1.20"),
+                sock("192.168.1.30"),
+                sock("10.42.128.211"),
+                sock("10.120.155.124"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn dial_race_first_success_wins_over_slow_first_candidate() {
+        // First candidate hangs (dead address), second answers
+        // quickly once started after the stagger: the race must
+        // return the second without waiting for the first's cap.
+        let candidates = vec![sock("10.42.128.211"), sock("10.65.190.210")];
+        let start = std::time::Instant::now();
+        let winner = race_peer_dials(
+            candidates,
+            Duration::from_millis(50),
+            Duration::from_secs(5),
+            |endpoint| async move {
+                if endpoint.ip().to_string() == "10.42.128.211" {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    Ok(endpoint)
+                } else {
+                    Ok(endpoint)
+                }
+            },
+        )
+        .await
+        .expect("race should produce a winner");
+        assert_eq!(winner, sock("10.65.190.210"));
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "winner should not wait for the dead candidate: {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn dial_race_respects_stagger_before_starting_next() {
+        // A fast first candidate wins alone: the second candidate
+        // must never start.
+        let started = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let started_in_dial = Arc::clone(&started);
+        let candidates = vec![sock("10.65.190.210"), sock("10.42.128.211")];
+        let winner = race_peer_dials(
+            candidates,
+            Duration::from_millis(500),
+            Duration::from_secs(5),
+            move |endpoint| {
+                let started = Arc::clone(&started_in_dial);
+                async move {
+                    started.lock().unwrap().push(endpoint);
+                    Ok(endpoint)
+                }
+            },
+        )
+        .await
+        .expect("race should produce a winner");
+        assert_eq!(winner, sock("10.65.190.210"));
+        assert_eq!(*started.lock().unwrap(), vec![sock("10.65.190.210")]);
+    }
+
+    #[tokio::test]
+    async fn dial_race_attempt_timeout_bounds_dead_candidates() {
+        // Every candidate hangs: each is capped, total time stays
+        // bounded, and the error names the all-addresses failure.
+        let candidates = vec![
+            sock("10.42.128.211"),
+            sock("10.120.155.124"),
+            sock("10.65.190.210"),
+        ];
+        let start = std::time::Instant::now();
+        let result = race_peer_dials(
+            candidates,
+            Duration::from_millis(50),
+            Duration::from_millis(200),
+            |endpoint| async move {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                Ok::<SocketAddr, anyhow::Error>(endpoint)
+            },
+        )
+        .await;
+        let err = result.expect_err("all candidates hang, race must fail");
+        assert!(
+            format!("{err:#}").contains("failed on every advertised address"),
+            "error should carry the all-addresses context: {err:#}"
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "capped attempts must bound the dial: {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn dial_race_failure_starts_next_candidate_immediately() {
+        // First candidate fails fast, second succeeds: no stagger
+        // wait with an empty field.
+        let candidates = vec![sock("10.42.128.211"), sock("10.65.190.210")];
+        let start = std::time::Instant::now();
+        let winner = race_peer_dials(
+            candidates,
+            Duration::from_secs(10),
+            Duration::from_secs(5),
+            |endpoint| async move {
+                if endpoint.ip().to_string() == "10.42.128.211" {
+                    Err(anyhow::anyhow!("connection refused"))
+                } else {
+                    Ok(endpoint)
+                }
+            },
+        )
+        .await
+        .expect("race should produce a winner");
+        assert_eq!(winner, sock("10.65.190.210"));
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "failure should start the next candidate at once: {:?}",
+            start.elapsed()
+        );
+    }
 
     #[test]
     fn provider_verification_accepts_matching_signed_introduction() {
@@ -1324,6 +1647,7 @@ mod tests {
             &CallbackPlatformHooks::default(),
             None,
             &[listen_addr],
+            &[],
         )
         .await
         .expect("consumer should connect peer relay") else {
@@ -1435,6 +1759,7 @@ mod tests {
             &CallbackPlatformHooks::default(),
             None,
             &endpoints,
+            &[],
         )
         .await
         .expect("consumer should connect via the live address") else {
@@ -1558,6 +1883,7 @@ mod tests {
             &CallbackPlatformHooks::default(),
             None,
             &[listen_addr],
+            &[],
         )
         .await
         .expect("provider should dial back") else {
@@ -1616,6 +1942,7 @@ mod tests {
             &CallbackPlatformHooks::default(),
             None,
             &[SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1)],
+            &[],
         )
         .await;
         assert!(result.is_err(), "forward introduction should fail reversed dial");
@@ -1643,6 +1970,7 @@ mod tests {
             &introduction,
             &CallbackPlatformHooks::default(),
             None,
+            &[],
             &[],
         )
         .await;
@@ -1738,6 +2066,7 @@ mod tests {
             &introduction,
             &CallbackPlatformHooks::default(),
             None,
+            &[],
             &[],
         )
         .await

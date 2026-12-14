@@ -116,6 +116,18 @@ impl ProviderPathSource {
         }
     }
 
+    /// The dialer's own addresses for peer-dial candidate ordering
+    /// (4.124): the current path bind addresses, parsed. Unpinned /
+    /// unparsable entries contribute nothing, leaving advertised
+    /// order unchanged.
+    fn own_addresses(&self) -> Vec<IpAddr> {
+        self.snapshot()
+            .into_iter()
+            .filter_map(|(_, address)| address)
+            .filter_map(|address| address.trim().parse::<IpAddr>().ok())
+            .collect()
+    }
+
     /// Current bind address for one claimed path index, if the path is
     /// still listed. None when the path was removed mid-relay; the
     /// task then retries until it returns or the leg is evicted.
@@ -1037,6 +1049,10 @@ async fn run_dial_back_handler(
                     plan.consumer_key, claimed_path
                 ),
             );
+            let mut own_addresses = path_source.own_addresses();
+            if let Some(bind_ip) = bind_ip {
+                own_addresses.push(bind_ip);
+            }
             match connect_peer_relay_reversed(
                 &server_key,
                 &own_device_public_key,
@@ -1044,6 +1060,7 @@ async fn run_dial_back_handler(
                 &hooks,
                 bind_ip,
                 &plan.endpoints,
+                &own_addresses,
             )
             .await
             {
@@ -1868,6 +1885,7 @@ pub async fn start_peer_share_runtime(
             None
         };
         let browse_connected_peers = connected_peers.clone();
+        let browse_path_source = provider_path_source.clone();
         Some(tokio::spawn(async move {
         let mut legs = PeerLegTracker::default();
         // Last advertisement seen per peer. mDNS resolves each service
@@ -2169,6 +2187,10 @@ pub async fn start_peer_share_runtime(
             let mut dial_failed = false;
             let mut transport_channel_closed = false;
             let dial_endpoints = advertisement.endpoint_addrs();
+            let mut own_addresses = browse_path_source.own_addresses();
+            if let Some(bind_ip) = browse_bind_ip {
+                own_addresses.push(bind_ip);
+            }
             loop {
                 match connect_peer_relay(
                     &browse_server_key,
@@ -2177,6 +2199,7 @@ pub async fn start_peer_share_runtime(
                     &browse_hooks,
                     browse_bind_ip,
                     &dial_endpoints,
+                    &own_addresses,
                 )
                 .await
                 {
