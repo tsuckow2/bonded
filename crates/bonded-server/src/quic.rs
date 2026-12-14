@@ -94,27 +94,39 @@ pub fn build_quic_server_config(
     Ok(server_config)
 }
 
-/// Start the QUIC endpoint and accept sessions until the endpoint is closed.
-pub async fn run_quic_server(
+/// Create (bind) the QUIC endpoint. Split out of `run_quic_server`
+/// (4.123) so `main.rs` can create the endpoint BEFORE spawning the
+/// ACME renewal loop and hand a clone to the reload closure, which
+/// hot-swaps the server config on renewal via
+/// `Endpoint::set_server_config`. Before 4.123 the endpoint kept
+/// presenting the startup cert after a renewal, so a client that had
+/// updated its pin via WSS re-proof would identity-mismatch on QUIC.
+pub fn create_quic_endpoint(
     bind: &str,
     cert_der: Vec<u8>,
     key_der: Vec<u8>,
-    invite_tokens_file: String,
-    authorized_keys: AuthorizedKeysStore,
-    sessions: SessionRegistry,
-    forwarders: ForwarderRegistry,
-    bootstrap_ctx: Arc<BootstrapContext>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Endpoint> {
     let server_config = build_quic_server_config(cert_der, key_der)?;
 
     let addr: SocketAddr = bind
         .parse()
         .with_context(|| format!("invalid QUIC bind address: {bind}"))?;
 
-    let endpoint = Endpoint::server(server_config, addr)
-        .with_context(|| format!("failed to bind QUIC endpoint on {bind}"))?;
+    Endpoint::server(server_config, addr)
+        .with_context(|| format!("failed to bind QUIC endpoint on {bind}"))
+}
 
-    info!(bind = %bind, "QUIC endpoint bound");
+/// Start accepting sessions on an already-bound QUIC endpoint (see
+/// `create_quic_endpoint`) until the endpoint is closed.
+pub async fn run_quic_server(
+    endpoint: Endpoint,
+    invite_tokens_file: String,
+    authorized_keys: AuthorizedKeysStore,
+    sessions: SessionRegistry,
+    forwarders: ForwarderRegistry,
+    bootstrap_ctx: Arc<BootstrapContext>,
+) -> anyhow::Result<()> {
+    info!(bind = %endpoint.local_addr()?, "QUIC endpoint bound");
 
     loop {
         let incoming = match endpoint.accept().await {

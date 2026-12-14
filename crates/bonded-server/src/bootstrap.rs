@@ -66,6 +66,20 @@ pub(crate) struct AdvertisedBootstrapEndpoints {
 
 // ── Bootstrap context ─────────────────────────────────────────────────────────
 
+/// Shared, hot-swappable slot holding the DER bytes of the leaf TLS
+/// certificate the server currently presents. The ACME renewal reload
+/// (4.123) writes the renewed cert here so `cert_proof()` signs the
+/// fingerprint of the cert the TLS listener actually presents; before
+/// 4.123 this was a plain `Option` set once at startup, so after a
+/// renewal cert-proof kept signing the old fingerprint and clients'
+/// rotation re-proof correctly failed closed (2026-12-13 outage).
+pub type TlsCertDerSlot = Arc<RwLock<Option<Arc<Vec<u8>>>>>;
+
+/// Build a [`TlsCertDerSlot`] seeded with the startup cert (if any).
+pub fn tls_cert_der_slot(initial: Option<Vec<u8>>) -> TlsCertDerSlot {
+    Arc::new(RwLock::new(initial.map(Arc::new)))
+}
+
 /// Shared context injected into every connection handler.
 pub struct BootstrapContext {
     /// Single upstream DNS server for tunnel clients, from
@@ -78,10 +92,12 @@ pub struct BootstrapContext {
     /// the already-trusted QR-provisioned ed25519 key.
     pub server_identity: Arc<DeviceKeypair>,
 
-    /// DER bytes of the leaf TLS certificate.  `None` when TLS is not
-    /// configured — the cert-proof endpoint returns `501 Not Implemented` in
-    /// that case since there is no cert to prove.
-    pub tls_cert_der: Option<Arc<Vec<u8>>>,
+    /// DER bytes of the leaf TLS certificate currently presented, in a
+    /// shared slot the ACME renewal reload hot-swaps (4.123).  Holds
+    /// `None` when TLS is not configured — the cert-proof endpoint
+    /// returns `501 Not Implemented` in that case since there is no
+    /// cert to prove.
+    pub tls_cert_der: TlsCertDerSlot,
 
     /// Public HTTPS/WSS endpoint (`hostname:port`), reported in capabilities.
     pub server_public_address: String,
@@ -136,7 +152,15 @@ pub struct BootstrapContext {
 impl BootstrapContext {
     /// QUIC is available whenever a TLS certificate is configured.
     pub fn quic_enabled(&self) -> bool {
-        self.tls_cert_der.is_some()
+        self.tls_cert_der
+            .read()
+            .expect("tls cert der slot lock")
+            .is_some()
+    }
+
+    /// Replace the cert DER cert-proof signs (ACME renewal reload, 4.123).
+    pub fn replace_tls_cert_der(&self, der: Option<Vec<u8>>) {
+        *self.tls_cert_der.write().expect("tls cert der slot lock") = der.map(Arc::new);
     }
 
     /// WireGuard is available whenever a keypair is present.
@@ -148,7 +172,13 @@ impl BootstrapContext {
     /// signature over the string `"sha256:<hex>"` using the server identity key.
     /// Returns `None` when no TLS cert is configured.
     pub fn cert_proof(&self) -> Option<anyhow::Result<(String, String)>> {
-        let der = self.tls_cert_der.as_ref()?;
+        // Clone the current DER out of the slot so a concurrent ACME
+        // reload swap never tears the fingerprint being signed.
+        let der = self
+            .tls_cert_der
+            .read()
+            .expect("tls cert der slot lock")
+            .clone()?;
         let digest = Sha256::digest(der.as_slice());
         let hex_str: String = digest.iter().map(|b| format!("{b:02x}")).collect();
         let fingerprint = format!("sha256:{hex_str}");
@@ -1644,7 +1674,7 @@ mod tests {
     fn test_ctx() -> Arc<BootstrapContext> {
         Arc::new(BootstrapContext {
             server_identity: Arc::new(DeviceKeypair::generate()),
-            tls_cert_der: None,
+            tls_cert_der: tls_cert_der_slot(None),
             server_public_address: "127.0.0.1:8443".to_owned(),
             wireguard_keypair: None,
             wireguard_peers: None,
@@ -1748,6 +1778,70 @@ mod tests {
         assert!(response.contains("TLS not configured"));
     }
 
+    /// 4.123 regression: after an ACME renewal swaps the cert-DER slot,
+    /// cert-proof must sign the NEW fingerprint. Before the fix the DER
+    /// was set once at startup, so cert-proof kept signing the old
+    /// fingerprint while TLS presented the renewed cert and clients'
+    /// rotation re-proof failed closed (2026-12-13 outage).
+    #[test]
+    fn cert_proof_signs_updated_fingerprint_after_slot_swap() {
+        fn fingerprint(der: &[u8]) -> String {
+            let digest = Sha256::digest(der);
+            let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+            format!("sha256:{hex}")
+        }
+
+        let old_der = vec![0xAAu8; 64];
+        let new_der = vec![0xBBu8; 64];
+        let mut ctx = test_ctx();
+        // test_ctx seeds an empty slot; rebuild with the old cert, the
+        // way startup seeds it, keeping a handle on the shared slot the
+        // way the ACME reload closure does.
+        let slot = tls_cert_der_slot(Some(old_der.clone()));
+        Arc::get_mut(&mut ctx)
+            .expect("fresh test ctx is uniquely owned")
+            .tls_cert_der = slot.clone();
+
+        let (fp_old, sig_old) = ctx
+            .cert_proof()
+            .expect("cert configured")
+            .expect("proof signs");
+        assert_eq!(fp_old, fingerprint(&old_der));
+        verify_signature(
+            &ctx.server_identity.public_key_b64,
+            fp_old.as_bytes(),
+            &sig_old,
+        )
+        .expect("old proof signature verifies");
+        assert!(ctx.quic_enabled());
+
+        // Simulate the ACME renewal reload writing the renewed DER into
+        // the shared slot (main.rs `apply_tls_reload`).
+        *slot.write().expect("slot lock") = Some(Arc::new(new_der.clone()));
+
+        let (fp_new, sig_new) = ctx
+            .cert_proof()
+            .expect("cert still configured")
+            .expect("proof signs after swap");
+        assert_eq!(
+            fp_new,
+            fingerprint(&new_der),
+            "cert-proof must sign the renewed cert's fingerprint after the swap"
+        );
+        assert_ne!(fp_new, fp_old);
+        verify_signature(
+            &ctx.server_identity.public_key_b64,
+            fp_new.as_bytes(),
+            &sig_new,
+        )
+        .expect("new proof signature verifies");
+
+        // Clearing the slot (TLS removed) returns to no-proof / no-QUIC.
+        ctx.replace_tls_cert_der(None);
+        assert!(ctx.cert_proof().is_none());
+        assert!(!ctx.quic_enabled());
+    }
+
     #[tokio::test]
     async fn capabilities_returns_wss_transport() {
         let (addr, _handle) = start_plain_server().await;
@@ -1785,10 +1879,10 @@ mod tests {
         use crate::authorized_keys::AuthorizedKeysStore;
         use crate::session_registry::SessionRegistry;
 
-        // tls_cert_der being Some triggers quic_enabled() = true.
+        // tls_cert_der slot holding Some triggers quic_enabled() = true.
         let ctx = Arc::new(BootstrapContext {
             server_identity: Arc::new(DeviceKeypair::generate()),
-            tls_cert_der: Some(Arc::new(vec![0u8; 32])), // non-empty → QUIC on
+            tls_cert_der: tls_cert_der_slot(Some(vec![0u8; 32])), // non-empty → QUIC on
             server_public_address: "10.0.0.1:9443".to_owned(),
             wireguard_keypair: None,
             wireguard_peers: None,
@@ -1906,7 +2000,7 @@ mod tests {
         let diagnostics_dir = std::env::temp_dir().join(format!("bonded-diag-{name}-{stamp}"));
         let ctx = Arc::new(BootstrapContext {
             server_identity: Arc::new(DeviceKeypair::generate()),
-            tls_cert_der: None,
+            tls_cert_der: tls_cert_der_slot(None),
             server_public_address: "127.0.0.1:8443".to_owned(),
             wireguard_keypair: None,
             wireguard_peers: None,
@@ -2153,7 +2247,7 @@ mod tests {
         let server_identity = Arc::new(DeviceKeypair::generate());
         let ctx = Arc::new(BootstrapContext {
             server_identity: server_identity.clone(),
-            tls_cert_der: None,
+            tls_cert_der: tls_cert_der_slot(None),
             server_public_address: "127.0.0.1:8443".to_owned(),
             wireguard_keypair: None,
             wireguard_peers: None,
@@ -2259,7 +2353,7 @@ mod tests {
             AuthorizedKeysStore::load(&auth_path).expect("authorized keys store should load");
         let ctx = Arc::new(BootstrapContext {
             server_identity: Arc::new(DeviceKeypair::generate()),
-            tls_cert_der: None,
+            tls_cert_der: tls_cert_der_slot(None),
             server_public_address: "127.0.0.1:8443".to_owned(),
             wireguard_keypair: None,
             wireguard_peers: None,
@@ -2429,7 +2523,7 @@ mod tests {
         ));
         let ctx = Arc::new(BootstrapContext {
             server_identity: Arc::new(DeviceKeypair::generate()),
-            tls_cert_der: None,
+            tls_cert_der: tls_cert_der_slot(None),
             server_public_address: "127.0.0.1:8443".to_owned(),
             wireguard_keypair: None,
             wireguard_peers: None,
@@ -2611,7 +2705,7 @@ mod tests {
         let _ = fs::remove_file(&auth_path);
         Arc::new(BootstrapContext {
             server_identity: Arc::new(DeviceKeypair::generate()),
-            tls_cert_der: None,
+            tls_cert_der: tls_cert_der_slot(None),
             server_public_address: "127.0.0.1:8443".to_owned(),
             wireguard_keypair: None,
             wireguard_peers: None,

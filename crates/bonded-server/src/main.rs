@@ -52,6 +52,210 @@ mod channel_tests {
     }
 }
 
+#[cfg(test)]
+mod acme_reload_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    fn gen_self_signed() -> (Vec<u8>, Vec<u8>) {
+        let key_pair = rcgen::KeyPair::generate().expect("generate key pair");
+        let params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).expect("params");
+        let cert = params.self_signed(&key_pair).expect("self-sign");
+        (cert.der().to_vec(), key_pair.serialize_der())
+    }
+
+    /// 4.123: the reload must write the renewed DER into the shared
+    /// cert-proof slot (the 2026-12-13 outage was the closure discarding
+    /// it), alongside swapping the acceptor.
+    #[test]
+    fn apply_tls_reload_swaps_cert_proof_slot() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let (old_der, _old_key) = gen_self_signed();
+        let (new_der, new_key) = gen_self_signed();
+        let tls_slot: Arc<RwLock<Option<TlsAcceptor>>> = Arc::new(RwLock::new(None));
+        let cert_slot = bootstrap::tls_cert_der_slot(Some(old_der));
+
+        let quic_reloaded = apply_tls_reload(
+            &tls_slot,
+            &cert_slot,
+            None,
+            (None, Some(new_der.clone()), Some(new_key)),
+        )
+        .expect("reload applies without QUIC endpoint");
+
+        assert!(!quic_reloaded);
+        let current = cert_slot
+            .read()
+            .expect("slot lock")
+            .clone()
+            .expect("slot holds renewed cert");
+        assert_eq!(
+            current.as_slice(),
+            new_der.as_slice(),
+            "cert-proof slot must hold the renewed DER after reload"
+        );
+    }
+
+    /// Captures the leaf cert a QUIC server presents, accepting anything
+    /// (test-only; mirrors bonded-client's CapturingVerifier).
+    #[derive(Debug)]
+    struct CapturingVerifier {
+        captured: Arc<Mutex<Option<Vec<u8>>>>,
+    }
+
+    impl rustls::client::danger::ServerCertVerifier for CapturingVerifier {
+        fn verify_server_cert(
+            &self,
+            end_entity: &rustls::pki_types::CertificateDer<'_>,
+            _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+            _server_name: &rustls::pki_types::ServerName<'_>,
+            _ocsp_response: &[u8],
+            _now: rustls::pki_types::UnixTime,
+        ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+            *self.captured.lock().unwrap() = Some(end_entity.as_ref().to_vec());
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            _message: &[u8],
+            _cert: &rustls::pki_types::CertificateDer<'_>,
+            _dss: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            _message: &[u8],
+            _cert: &rustls::pki_types::CertificateDer<'_>,
+            _dss: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            vec![
+                rustls::SignatureScheme::ECDSA_NISTP256_SHA256,
+                rustls::SignatureScheme::RSA_PSS_SHA256,
+                rustls::SignatureScheme::ED25519,
+            ]
+        }
+    }
+
+    async fn presented_quic_cert(addr: std::net::SocketAddr) -> Option<Vec<u8>> {
+        let captured = Arc::new(Mutex::new(None));
+        let mut tls_config = rustls::ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(CapturingVerifier {
+                captured: captured.clone(),
+            }))
+            .with_no_client_auth();
+        tls_config.alpn_protocols = vec![b"bonded-quic".to_vec()];
+        let client_config = quinn::ClientConfig::new(Arc::new(
+            quinn::crypto::rustls::QuicClientConfig::try_from(tls_config)
+                .expect("quic client config"),
+        ));
+        let mut endpoint =
+            quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).expect("client endpoint");
+        endpoint.set_default_client_config(client_config);
+        // `None` on timeout/handshake failure: the sandbox VM lets UDP
+        // sockets bind but blackholes the data plane, so the caller
+        // treats a failed first probe as "UDP unavailable here" and
+        // skips. Where UDP works (Anvil), a broken hot-swap still
+        // presents the old cert and fails the caller's assertion.
+        let connection = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            endpoint.connect(addr, "localhost").expect("connect starts"),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        connection.close(0u32.into(), b"test done");
+        let presented = captured.lock().unwrap().clone();
+        presented
+    }
+
+    /// 4.123: after `apply_tls_reload`, new QUIC connections must be
+    /// presented the renewed cert (`set_server_config` hot-swap), and a
+    /// reload with no material for a live endpoint must be refused
+    /// without touching the cert-proof slot.
+    ///
+    /// Needs UDP loopback: skipped where the sandbox blocks UDP sockets
+    /// (this VM), exercised on Anvil.
+    #[tokio::test]
+    async fn apply_tls_reload_hot_swaps_quic_presented_cert() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let (old_der, old_key) = gen_self_signed();
+        let (new_der, new_key) = gen_self_signed();
+
+        let endpoint = match quic::create_quic_endpoint("127.0.0.1:0", old_der.clone(), old_key) {
+            Ok(endpoint) => endpoint,
+            Err(err) => {
+                eprintln!("skipping QUIC presented-cert test, endpoint bind failed: {err:#}");
+                return;
+            }
+        };
+        let addr = endpoint.local_addr().expect("endpoint addr");
+        let accept_endpoint = endpoint.clone();
+        tokio::spawn(async move {
+            while let Some(incoming) = accept_endpoint.accept().await {
+                tokio::spawn(async move {
+                    if let Ok(connection) = incoming.await {
+                        connection.closed().await;
+                    }
+                });
+            }
+        });
+
+        match presented_quic_cert(addr).await {
+            Some(presented) => assert_eq!(
+                presented, old_der,
+                "before reload QUIC presents the startup cert"
+            ),
+            None => {
+                eprintln!("skipping QUIC presented-cert test, UDP handshake unavailable here");
+                return;
+            }
+        }
+
+        let tls_slot: Arc<RwLock<Option<TlsAcceptor>>> = Arc::new(RwLock::new(None));
+        let cert_slot = bootstrap::tls_cert_der_slot(Some(old_der.clone()));
+
+        // A material-less reload against a live endpoint is refused and
+        // leaves the slot (and endpoint) on the previous cert.
+        assert!(
+            apply_tls_reload(&tls_slot, &cert_slot, Some(&endpoint), (None, None, None)).is_err(),
+            "material-less reload with live QUIC endpoint must be refused"
+        );
+        assert_eq!(
+            cert_slot
+                .read()
+                .expect("slot lock")
+                .clone()
+                .expect("slot unchanged")
+                .as_slice(),
+            old_der.as_slice()
+        );
+
+        let quic_reloaded = apply_tls_reload(
+            &tls_slot,
+            &cert_slot,
+            Some(&endpoint),
+            (None, Some(new_der.clone()), Some(new_key)),
+        )
+        .expect("reload applies");
+        assert!(quic_reloaded, "QUIC config must be hot-swapped");
+
+        assert_eq!(
+            presented_quic_cert(addr).await,
+            Some(new_der),
+            "after reload QUIC must present the renewed cert"
+        );
+        endpoint.close(0u32.into(), b"test done");
+    }
+}
+
 use auth_handshake::perform_auth_handshake;
 use authorized_keys::{AuthorizedKeysStore, AuthorizedKeysWatcher};
 
@@ -234,8 +438,34 @@ async fn main() -> anyhow::Result<()> {
     // restarting the bootstrap listener.  Each accepted connection reads the
     // current acceptor from the slot at accept time.
     let tls_slot: Arc<RwLock<Option<TlsAcceptor>>> = Arc::new(RwLock::new(initial_tls_acceptor));
-    let quic_cert_der = tls_cert_der.clone();
-    let quic_key_der = tls_key_der.clone();
+    // Shared cert-DER slot (4.123): bootstrap cert-proof reads the current
+    // value, and the ACME renewal reload writes the renewed DER here.
+    // Before 4.123 cert-proof signed the startup cert forever, so a
+    // renewal left it signing the old fingerprint while TLS presented
+    // the new cert (2026-12-13 outage).
+    let tls_cert_der_slot = bootstrap::tls_cert_der_slot(tls_cert_der.clone());
+    // Create the QUIC endpoint NOW (4.123), before the ACME renewal loop
+    // spawns, so the reload closure can hold a clone and hot-swap its
+    // server config on renewal. The accept loop starts later, once the
+    // bootstrap context exists. A bind failure is non-fatal, exactly as
+    // when creation happened inside the spawned task: log and run
+    // without QUIC.
+    let quic_endpoint = if tun_bridge.is_none() {
+        match (tls_cert_der.clone(), tls_key_der.clone()) {
+            (Some(cert_der), Some(key_der)) => {
+                match quic::create_quic_endpoint(&https_bind, cert_der, key_der) {
+                    Ok(endpoint) => Some(endpoint),
+                    Err(err) => {
+                        error!(bind = %https_bind, error = %err, "failed to create QUIC endpoint; continuing without QUIC");
+                        None
+                    }
+                }
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
 
     // WireGuard server keypair and peer registry.  Enabled when wireguard_bind is set.
     let (wg_keypair, wg_peer_registry) = if cfg.server.wireguard_bind.is_some() {
@@ -282,6 +512,8 @@ async fn main() -> anyhow::Result<()> {
         let hostname_r = cfg.server.hostname.clone();
         let acme_slot_r = acme_slot.clone();
         let tls_slot_r = tls_slot.clone();
+        let tls_cert_der_slot_r = tls_cert_der_slot.clone();
+        let quic_endpoint_r = quic_endpoint.clone();
         acme::spawn_acme_renewal_loop(acme_cfg, acme_slot, move || {
             match load_tls_acceptor(
                 &tls_cert_file_r,
@@ -289,10 +521,22 @@ async fn main() -> anyhow::Result<()> {
                 &hostname_r,
                 acme_slot_r.clone(),
             ) {
-                Ok((new_acceptor, _, _)) => {
-                    *tls_slot_r.write().expect("tls slot lock") = new_acceptor;
-                    info!("TLS acceptor reloaded after ACME certificate renewal");
-                }
+                Ok(loaded) => match apply_tls_reload(
+                    &tls_slot_r,
+                    &tls_cert_der_slot_r,
+                    quic_endpoint_r.as_ref(),
+                    loaded,
+                ) {
+                    Ok(quic_reloaded) => {
+                        info!(
+                            quic_reloaded,
+                            "TLS acceptor, cert-proof and QUIC reloaded after ACME certificate renewal"
+                        );
+                    }
+                    Err(e) => {
+                        error!("Failed to apply ACME renewal reload (keeping previous cert everywhere): {e:#}");
+                    }
+                },
                 Err(e) => {
                     error!("Failed to reload TLS acceptor after ACME renewal: {e:#}");
                 }
@@ -361,7 +605,7 @@ async fn main() -> anyhow::Result<()> {
     let bootstrap_ctx = Arc::new(bootstrap::BootstrapContext {
         dns_server,
         server_identity: server_identity.clone(),
-        tls_cert_der: tls_cert_der.map(Arc::new),
+        tls_cert_der: tls_cert_der_slot.clone(),
         server_public_address: cfg.server.https_public_addr(),
         wireguard_keypair: wg_keypair,
         wireguard_peers: wg_peer_registry,
@@ -426,9 +670,11 @@ async fn main() -> anyhow::Result<()> {
             }
         });
 
-        // Start the QUIC endpoint on the same bind address as the HTTPS/WSS
-        // listener (UDP) whenever TLS is configured — no explicit flag needed.
-        if let (Some(cert_der), Some(key_der)) = (quic_cert_der, quic_key_der) {
+        // Start accepting on the QUIC endpoint created earlier (same bind
+        // address as the HTTPS/WSS listener, UDP) whenever TLS is
+        // configured — no explicit flag needed. The endpoint already
+        // exists so the ACME reload closure could hold a clone (4.123).
+        if let Some(endpoint) = quic_endpoint {
             let quic_bind = https_bind.clone();
             let quic_invites = cfg.server.invite_tokens_file.clone();
             let quic_keys = authorized_keys.clone();
@@ -437,9 +683,7 @@ async fn main() -> anyhow::Result<()> {
             let quic_bootstrap_ctx = bootstrap_ctx.clone();
             tokio::spawn(async move {
                 if let Err(err) = quic::run_quic_server(
-                    &quic_bind,
-                    cert_der,
-                    key_der,
+                    endpoint,
                     quic_invites,
                     quic_keys,
                     quic_sessions,
@@ -569,6 +813,52 @@ fn ensure_self_signed_cert(cert_file: &str, key_file: &str, hostname: &str) -> a
         .with_context(|| format!("write self-signed key to {key_file}"))?;
     info!("Self-signed certificate written to {cert_file} and {key_file}");
     Ok(())
+}
+
+/// Apply a freshly loaded TLS cert/key everywhere it is presented or
+/// signed (4.123): the QUIC endpoint's server config, the bootstrap
+/// cert-proof DER slot, and the TLS acceptor slot.
+///
+/// Before 4.123 the ACME reload swapped only the acceptor and discarded
+/// the new DER, so after the 2026-12-13 renewal cert-proof kept signing
+/// the old fingerprint while TLS presented the new cert — clients'
+/// rotation re-proof correctly failed closed and no auth succeeded
+/// until a container restart. QUIC likewise kept presenting the
+/// startup cert.
+///
+/// The QUIC config is built BEFORE anything is swapped, so a bad
+/// cert/key leaves all three presenting/signing the previous cert
+/// consistently rather than half-rotated. Returns whether the QUIC
+/// endpoint config was hot-swapped.
+fn apply_tls_reload(
+    tls_slot: &Arc<RwLock<Option<TlsAcceptor>>>,
+    tls_cert_der_slot: &bootstrap::TlsCertDerSlot,
+    quic_endpoint: Option<&quinn::Endpoint>,
+    loaded: (Option<TlsAcceptor>, Option<Vec<u8>>, Option<Vec<u8>>),
+) -> anyhow::Result<bool> {
+    let (new_acceptor, new_cert_der, new_key_der) = loaded;
+    let quic_config = match (quic_endpoint, &new_cert_der, &new_key_der) {
+        (Some(_), Some(cert_der), Some(key_der)) => Some(quic::build_quic_server_config(
+            cert_der.clone(),
+            key_der.clone(),
+        )?),
+        (Some(_), _, _) => {
+            // A live QUIC endpoint with no renewed material would keep
+            // presenting the old cert while TLS/cert-proof rotate —
+            // refuse the whole reload instead of half-rotating. (In
+            // practice load_tls_acceptor returns material whenever the
+            // paths that produced the endpoint are still configured.)
+            anyhow::bail!("QUIC endpoint is live but reload produced no cert/key material");
+        }
+        (None, _, _) => None,
+    };
+    let quic_reloaded = quic_config.is_some();
+    if let (Some(endpoint), Some(config)) = (quic_endpoint, quic_config) {
+        endpoint.set_server_config(Some(config));
+    }
+    *tls_cert_der_slot.write().expect("tls cert der slot lock") = new_cert_der.map(Arc::new);
+    *tls_slot.write().expect("tls slot lock") = new_acceptor;
+    Ok(quic_reloaded)
 }
 
 fn load_tls_acceptor(
