@@ -11,12 +11,20 @@ import 'app_settings_service.dart';
 /// bridge between the rules UI, the persisted settings, and the live
 /// Rust session (4.51).
 ///
-/// DOMAIN RULES ARE PRE-RESOLVED — never snooped. A domain is
-/// resolved to its IPs when the rule is saved AND again on VPN start
-/// (see the home screen's connect path), and matching at flow-pin
-/// time is IP-based only, against the stored resolved IPs. No DNS
-/// lookup ever happens on the packet path, and no packet content is
-/// inspected to learn hostnames.
+/// Domain rules are pre-resolved AND DNS-observed (4.125). A domain
+/// is resolved to its IPs when the rule is saved AND again on VPN
+/// start (see the home screen's connect path); in the live session
+/// the Rust engine additionally observes DNS responses already
+/// flowing through the tunnel and adds the addresses they carry to
+/// the rule's live match set, so a rotating CDN answer still
+/// matches. That observation is narrow by design (Tom approved
+/// reversing the old "never snooped" rule for exactly this):
+/// responses are parsed only to learn IPs for user-configured
+/// domain rules — exact rule names and their CNAME aliases only —
+/// and non-matching query names are never retained or logged.
+/// Matching at flow-pin time stays IP-based, against stored
+/// resolved IPs union live observed IPs. No DNS lookup ever
+/// happens on the packet path.
 class TrafficRulesService {
   static const MethodChannel _channel = MethodChannel('bonded/native');
 

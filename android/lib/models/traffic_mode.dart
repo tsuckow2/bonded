@@ -10,9 +10,12 @@
 /// Rules resolve a mode per flow from the destination IP only, in
 /// Rust (`bonded-core` `TrafficModeEngine`). A rule matches an exact
 /// IP, a subnet (CIDR), or the IPs a domain resolved to when the rule
-/// was saved — domains are PRE-RESOLVED by the app, never snooped
-/// from live DNS traffic (explicit user direction). Matching at
-/// flow-pin time is IP-based only, against the stored resolved IPs.
+/// was saved — domains are pre-resolved by the app, and (4.125) the
+/// live Rust engine also learns IPs for configured domain rules
+/// from DNS responses already in the tunnel (exact rule names and
+/// their CNAME aliases only; non-matching names are never retained
+/// or logged). Matching at flow-pin time is IP-based only, against
+/// stored resolved IPs union live observed IPs.
 /// A domain rule whose resolution failed (empty `resolvedIps`)
 /// matches nothing and is flagged in the UI.
 ///
@@ -103,7 +106,8 @@ enum TrafficRuleKind {
   /// A CIDR subnet (`192.0.2.0/24`, `2001:db8::/32`).
   subnet,
 
-  /// A domain; matches the IPs it resolved to when saved / on VPN start.
+  /// A domain; matches the IPs it resolved to when saved / on VPN
+  /// start, plus IPs observed for it in live DNS responses (4.125).
   domain;
 
   String get wireName => name;
@@ -123,7 +127,8 @@ enum TrafficRuleKind {
 
 /// One row of the rule table. `target` is what the user typed
 /// (domain, IP, or CIDR) and is kept for display; `resolvedIps` is
-/// what matching actually uses for domain rules.
+/// the stored half of what matching uses for domain rules (the live
+/// observed half lives only in the Rust session, never persisted).
 class TrafficRule {
   final String id;
   final TrafficRuleKind kind;

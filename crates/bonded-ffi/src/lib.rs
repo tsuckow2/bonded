@@ -4207,6 +4207,7 @@ mod tests {
         let engine = TrafficModeEngine {
             default_mode: TrafficMode::Adaptive,
             rules: vec![],
+            ..Default::default()
         };
         let signals = vec![
             PathSignal {

@@ -8,11 +8,18 @@
 //! mode falls back to default any more.
 //!
 //! Rules resolve a mode per flow from the destination IP only. A rule
-//! matches an exact IP, a subnet (CIDR), or the IPs a domain resolved
-//! to when the rule was saved (domains are pre-resolved by the UI —
-//! see the plan row — so matching here never touches DNS). Most
-//! specific wins: exact IP > subnet (longer prefix first) >
-//! domain-resolved IPs; ties go to the earliest rule in the list.
+//! matches an exact IP, a subnet (CIDR), or a domain's IPs: the ones
+//! pre-resolved by the UI when the rule was saved / on VPN start,
+//! union the ones observed for that exact domain in DNS responses
+//! already flowing through the tunnel (4.125 — a rotating CDN
+//! answer made the stored list a stale subset). Observation is
+//! narrow: responses are parsed only to learn IPs for
+//! user-configured domain rules, non-matching names are never
+//! retained or logged, and matching here stays IP-based — see
+//! [`crate::dns_observed`] for the parser, the privacy posture, and
+//! the expiry/cap discipline. Most specific wins: exact IP > subnet
+//! (longer prefix first) > domain IPs; ties go to the earliest rule
+//! in the list.
 //!
 //! The engine is deliberately data-only: it knows nothing about
 //! transports, sessions, or the UI. Both flow-pin points (the Linux
@@ -22,10 +29,14 @@
 //! two pin points and the server return half — the engine itself
 //! stays data-only.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
 
+use crate::dns_observed::{
+    normalize_domain, parse_dns_response_packet, DnsAnswerKind, DnsObservedIps,
+    ObservedAddition,
+};
 use crate::flow::{dst_ip, flow_hash, pick_index};
 
 /// How one flow's traffic is placed on the session's transports.
@@ -131,14 +142,16 @@ pub enum TrafficRuleKind {
     Ip,
     /// A CIDR subnet (`192.0.2.0/24`, `2001:db8::/32`).
     Subnet,
-    /// A domain; matches the IPs it resolved to when saved / on VPN start.
+    /// A domain; matches the IPs it resolved to when saved / on VPN
+    /// start, plus IPs observed for it in live DNS responses (4.125).
     Domain,
 }
 
 /// One row of the rule table. The `target` is what the user typed
 /// (domain, IP, or CIDR) and is kept for display; `resolved_ips` is
-/// what matching actually uses for domain rules (empty = the domain
-/// never resolved, so the rule matches nothing).
+/// the stored half of what matching uses for domain rules (empty =
+/// the domain never resolved, so only live observed IPs — 4.125,
+/// held in the engine's [`DnsObservedIps`] — can match it).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TrafficRule {
@@ -243,6 +256,13 @@ pub struct TrafficModeEngine {
     pub default_mode: TrafficMode,
     #[serde(default)]
     pub rules: Vec<TrafficRule>,
+    /// Live DNS-observed IPs per domain rule (4.125), beside the
+    /// rules' stored `resolved_ips`. Session state only: never
+    /// serialized, relearned from live answers, and carried across
+    /// a live rule update for rules that survive it unchanged (see
+    /// [`TrafficModeEngine::carry_observed_from`]).
+    #[serde(skip)]
+    pub observed: DnsObservedIps,
 }
 
 impl TrafficModeEngine {
@@ -258,17 +278,158 @@ impl TrafficModeEngine {
         Self::from_json(json).unwrap_or_default()
     }
 
-    /// The mode governing one flow, from its destination IP: the most
-    /// specific matching rule wins, else the default mode. All six
-    /// modes have behavior since 4.100, so the returned mode is the
-    /// one that governs the flow — there is no fallback left to
-    /// apply in [`TrafficModeEngine::order_candidates`].
-    pub fn mode_for(&self, dst: IpAddr) -> TrafficMode {
-        let mut best: Option<&TrafficRule> = None;
-        for rule in &self.rules {
-            if !rule.matches(dst) {
+    /// Does the rule table contain a domain rule? The DNS
+    /// observation gate (4.125): with no domain rule, inbound
+    /// packets are never parsed for DNS at all.
+    pub fn has_domain_rules(&self) -> bool {
+        self.rules
+            .iter()
+            .any(|rule| rule.kind == TrafficRuleKind::Domain)
+    }
+
+    /// Observe one inbound packet for DNS-learned domain-rule IPs
+    /// (4.125). A no-op returning no additions unless the table
+    /// has a domain rule AND the packet is a UDP-from-port-53 DNS
+    /// response (see [`crate::dns_observed`]). Retention is narrow:
+    /// a response feeds a rule only when its question name is the
+    /// rule's exact target (case-insensitive; subdomains do not
+    /// match) or a CNAME alias previously learned from that rule's
+    /// own answers; the CNAME chain inside the response is then
+    /// followed and its A/AAAA addresses retained with TTL expiry
+    /// (grace floor + ceiling) in the rule's observed set. Answers
+    /// for any other name are dropped unretained and unlogged.
+    /// Returns the newly retained addresses so the caller can log
+    /// them (domain, IP, TTL); refreshes of live entries are not
+    /// returned. `now_ms` is the caller's monotonic session clock —
+    /// the matcher never reads a wall clock.
+    pub fn observe_dns_packet(
+        &mut self,
+        packet: &[u8],
+        now_ms: u64,
+    ) -> Vec<ObservedAddition> {
+        if !self.has_domain_rules() {
+            return Vec::new();
+        }
+        let Some(response) = parse_dns_response_packet(packet) else {
+            return Vec::new();
+        };
+        let domain_rules: Vec<(String, String)> = self
+            .rules
+            .iter()
+            .filter(|rule| rule.kind == TrafficRuleKind::Domain)
+            .map(|rule| (rule.id.clone(), normalize_domain(&rule.target)))
+            .filter(|(_, target)| !target.is_empty())
+            .collect();
+        let mut additions = Vec::new();
+        for (rule_id, target) in domain_rules {
+            // Roots: question names that are this rule's target or
+            // a live alias learned from its own answers. Anything
+            // else in the response — however it is shaped — cannot
+            // feed this rule.
+            let roots: Vec<String> = response
+                .questions
+                .iter()
+                .filter(|name| {
+                    **name == target
+                        || self
+                            .observed
+                            .for_rule(&rule_id)
+                            .map(|rule| rule.has_alias(name, now_ms))
+                            .unwrap_or(false)
+                })
+                .cloned()
+                .collect();
+            if roots.is_empty() {
                 continue;
             }
+            // Follow the answer graph from the roots: A/AAAA
+            // addresses are retained, CNAME edges are learned as
+            // aliases and followed within this same response.
+            let mut visited: Vec<String> = Vec::new();
+            let mut queue: Vec<String> = roots;
+            while let Some(name) = queue.pop() {
+                if visited.contains(&name) || visited.len() >= 32 {
+                    continue;
+                }
+                visited.push(name.clone());
+                for answer in &response.answers {
+                    if answer.name != name {
+                        continue;
+                    }
+                    match &answer.kind {
+                        DnsAnswerKind::Address(ip) => {
+                            let is_new = self
+                                .observed
+                                .for_rule_mut(&rule_id)
+                                .ips
+                                .add(*ip, answer.ttl_secs, now_ms);
+                            if is_new {
+                                additions.push(ObservedAddition {
+                                    rule_id: rule_id.clone(),
+                                    domain: target.clone(),
+                                    ip: *ip,
+                                    ttl_secs: answer.ttl_secs,
+                                });
+                            }
+                        }
+                        DnsAnswerKind::Cname(alias) => {
+                            self.observed
+                                .for_rule_mut(&rule_id)
+                                .add_alias(alias.clone(), answer.ttl_secs, now_ms);
+                            if !visited.contains(alias) {
+                                queue.push(alias.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        additions
+    }
+
+    /// Carry live observed state across a rule-table replacement
+    /// (live update): entries survive only for domain rules still
+    /// present with the same id AND the same normalized target —
+    /// a removed or retargeted rule's learned IPs and aliases are
+    /// dropped, never transferred to a different domain.
+    pub fn carry_observed_from(&mut self, old: &TrafficModeEngine) {
+        self.observed = old.observed.clone();
+        let surviving: Vec<String> = self
+            .rules
+            .iter()
+            .filter(|rule| rule.kind == TrafficRuleKind::Domain)
+            .filter(|rule| {
+                old.rules.iter().any(|old_rule| {
+                    old_rule.kind == TrafficRuleKind::Domain
+                        && old_rule.id == rule.id
+                        && normalize_domain(&old_rule.target)
+                            == normalize_domain(&rule.target)
+                })
+            })
+            .map(|rule| rule.id.clone())
+            .collect();
+        self.observed
+            .retain_rules(|id| surviving.iter().any(|keep| keep == id));
+    }
+
+    /// The mode governing one flow, from its destination IP, at
+    /// monotonic time `now_ms`: the most specific matching rule
+    /// wins, else the default mode. A domain rule matches its
+    /// stored `resolved_ips` union its live DNS-observed IPs
+    /// (4.125, unexpired at `now_ms`). All six modes have behavior
+    /// since 4.100, so the returned mode is the one that governs
+    /// the flow — there is no fallback left to apply in
+    /// [`TrafficModeEngine::order_candidates`].
+    pub fn mode_for_at(&self, dst: IpAddr, now_ms: u64) -> TrafficMode {
+        let mut best: Option<&TrafficRule> = None;
+        for rule in &self.rules {
+            let matches = rule.matches(dst)
+                || (rule.kind == TrafficRuleKind::Domain
+                    && self.observed.rule_contains(&rule.id, dst, now_ms));
+            if !matches {
+                continue;
+            }
+
             let replace = match best {
                 None => true,
                 Some(current) => {
@@ -284,6 +445,15 @@ impl TrafficModeEngine {
             }
         }
         best.map(|rule| rule.mode).unwrap_or(self.default_mode)
+    }
+
+    /// [`TrafficModeEngine::mode_for_at`] without a clock: stored
+    /// `resolved_ips` only, exactly the pre-4.125 semantics.
+    /// Observed entries all read as expired at `u64::MAX`, so a
+    /// caller with no session clock can never match on learned
+    /// state it cannot age. Pin points use `mode_for_at`.
+    pub fn mode_for(&self, dst: IpAddr) -> TrafficMode {
+        self.mode_for_at(dst, u64::MAX)
     }
 
     /// Order the transport indices for one packet's try-list, given the
@@ -364,6 +534,16 @@ impl TrafficModeEngine {
         dst_ip(packet).map(|dst| self.mode_for(dst)).unwrap_or_default()
     }
 
+    /// [`TrafficModeEngine::mode_for_packet`] at monotonic time
+    /// `now_ms`, so live DNS-observed IPs match (4.125). The pin
+    /// points use this; the clockless variant keeps stored-IP-only
+    /// semantics.
+    pub fn mode_for_packet_at(&self, packet: &[u8], now_ms: u64) -> TrafficMode {
+        dst_ip(packet)
+            .map(|dst| self.mode_for_at(dst, now_ms))
+            .unwrap_or_default()
+    }
+
     /// Convenience for the pin points: hash the packet, resolve its
     /// mode from the destination IP, and order the candidates in one
     /// call. Packets without a parseable destination IP (non-IP, or
@@ -375,8 +555,23 @@ impl TrafficModeEngine {
         active_index: usize,
         signals: &[PathSignal],
     ) -> Vec<usize> {
+        self.order_for_packet_at(packet, count, active_index, signals, u64::MAX)
+    }
+
+    /// [`TrafficModeEngine::order_for_packet`] at monotonic time
+    /// `now_ms`: the mode resolution sees live DNS-observed IPs
+    /// (4.125), so a redundant rule matched only by an observed IP
+    /// still orders the full fan-out set.
+    pub fn order_for_packet_at(
+        &self,
+        packet: &[u8],
+        count: usize,
+        active_index: usize,
+        signals: &[PathSignal],
+        now_ms: u64,
+    ) -> Vec<usize> {
         let flow = flow_hash(packet);
-        let mode = self.mode_for_packet(packet);
+        let mode = self.mode_for_packet_at(packet, now_ms);
         self.order_candidates(mode, flow, count, active_index, signals)
     }
 }
@@ -670,7 +865,7 @@ fn ip_in_prefix(addr: IpAddr, network: IpAddr, prefix: u8) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::Ipv4Addr;
+    use std::net::{Ipv4Addr, Ipv6Addr};
 
     fn v4(a: u8, b: u8, c: u8, d: u8) -> IpAddr {
         IpAddr::V4(Ipv4Addr::new(a, b, c, d))
@@ -772,6 +967,7 @@ mod tests {
                 subnet_rule("s", "93.184.216.0/24", TrafficMode::BandwidthBoost),
                 ip_rule("i", "93.184.216.34", TrafficMode::BestTransport),
             ],
+            ..Default::default()
         };
         // All three match; the exact-IP rule wins.
         assert_eq!(
@@ -807,6 +1003,7 @@ mod tests {
                 subnet_rule("wide", "10.0.0.0/8", TrafficMode::BestTransport),
                 subnet_rule("narrow", "10.1.2.0/24", TrafficMode::LowestLatency),
             ],
+            ..Default::default()
         };
         let dst = v4(10, 1, 2, 3);
         assert!(engine.rules[0].matches(dst));
@@ -830,6 +1027,7 @@ mod tests {
                 subnet_rule("a", "10.0.0.0/8", TrafficMode::BestTransport),
                 subnet_rule("b", "10.0.0.0/8", TrafficMode::LowestLatency),
             ],
+            ..Default::default()
         };
         assert_eq!(
             engine.mode_for(v4(10, 9, 9, 9)),
@@ -850,6 +1048,7 @@ mod tests {
         let engine = TrafficModeEngine {
             default_mode: TrafficMode::Default,
             rules: vec![domain_rule("d", "unresolved.example", vec![], TrafficMode::Redundant)],
+            ..Default::default()
         };
         assert_eq!(engine.mode_for(v4(1, 2, 3, 4)), TrafficMode::Default);
         assert!(!engine.rules[0].matches(v4(1, 2, 3, 4)));
@@ -898,6 +1097,7 @@ mod tests {
                 ),
                 subnet_rule("r2", "10.0.0.0/8", TrafficMode::Redundant),
             ],
+            ..Default::default()
         };
         let json = serde_json::to_string(&engine).expect("serialize");
         assert!(json.contains("\"defaultMode\":\"best_transport\""));
@@ -1011,6 +1211,7 @@ mod tests {
         let engine = TrafficModeEngine {
             default_mode: TrafficMode::Default,
             rules: vec![subnet_rule("s", "10.0.0.0/8", TrafficMode::Redundant)],
+            ..Default::default()
         };
         let mut packet = vec![0x45u8, 0, 0, 28, 0, 0, 0, 0, 64, 17, 0, 0];
         packet.extend_from_slice(&[192, 0, 2, 1]); // src
@@ -1450,6 +1651,7 @@ mod tests {
         let engine = TrafficModeEngine {
             default_mode: TrafficMode::Default,
             rules: vec![subnet_rule("s", "10.0.0.0/8", TrafficMode::BestTransport)],
+            ..Default::default()
         };
         let mut packet = vec![0x45u8, 0, 0, 28, 0, 0, 0, 0, 64, 17, 0, 0];
         packet.extend_from_slice(&[192, 0, 2, 1]); // src
@@ -1466,6 +1668,7 @@ mod tests {
         let engine = TrafficModeEngine {
             default_mode: TrafficMode::Default,
             rules: vec![subnet_rule("s", "10.0.0.0/8", TrafficMode::LowestLatency)],
+            ..Default::default()
         };
         let ordered = engine.order_for_packet(&packet, 2, 0, &signals);
         assert_eq!(ordered, vec![0, 1]);
@@ -1480,6 +1683,7 @@ mod tests {
         let engine = TrafficModeEngine {
             default_mode: TrafficMode::Default,
             rules: vec![subnet_rule("s", "10.0.0.0/8", TrafficMode::BandwidthBoost)],
+            ..Default::default()
         };
         let mut packet = vec![0x45u8, 0, 0, 28, 0, 0, 0, 0, 64, 17, 0, 0];
         packet.extend_from_slice(&[192, 0, 2, 1]); // src
@@ -1516,6 +1720,7 @@ mod tests {
                 vec![v4(15, 235, 46, 15)],
                 TrafficMode::Redundant,
             )],
+            ..Default::default()
         };
         assert_eq!(
             engine.mode_for(v4(15, 235, 46, 15)),
@@ -1550,6 +1755,7 @@ mod tests {
                 vec![v4(203, 0, 113, 1), v4(203, 0, 113, 2), v4(203, 0, 113, 3)],
                 TrafficMode::LowestLatency,
             )],
+            ..Default::default()
         };
         for ip in [v4(203, 0, 113, 1), v4(203, 0, 113, 2), v4(203, 0, 113, 3)] {
             assert_eq!(engine.mode_for(ip), TrafficMode::LowestLatency);
@@ -1567,6 +1773,7 @@ mod tests {
         let engine = TrafficModeEngine {
             default_mode: TrafficMode::Default,
             rules: vec![subnet_rule("s", "10.0.0.0/8", TrafficMode::Redundant)],
+            ..Default::default()
         };
         let mut packet = vec![0x45u8, 0, 0, 28, 0, 0, 0, 0, 64, 17, 0, 0];
         packet.extend_from_slice(&[192, 0, 2, 1]); // src
@@ -1580,4 +1787,288 @@ mod tests {
         let ordered = engine.order_for_packet(&[0x00, 0x01, 0x02], 2, 0, &[]);
         assert_eq!(ordered.len(), 2);
     }
+
+    // ---- DNS-observed IPs (4.125) ----
+
+    fn dns_name(name: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        for label in name.split('.') {
+            out.push(label.len() as u8);
+            out.extend_from_slice(label.as_bytes());
+        }
+        out.push(0);
+        out
+    }
+
+    /// Inbound IPv4/UDP packet from port 53 carrying a DNS response
+    /// for `question` with the given answers: (owner, type, ttl,
+    /// rdata) where owner None means a compression pointer to the
+    /// question name.
+    fn dns_response_packet(
+        question: &str,
+        answers: &[(Option<&str>, u16, u32, Vec<u8>)],
+    ) -> Vec<u8> {
+        let mut msg = Vec::new();
+        msg.extend_from_slice(&0x1234u16.to_be_bytes());
+        msg.extend_from_slice(&0x8180u16.to_be_bytes());
+        msg.extend_from_slice(&1u16.to_be_bytes());
+        msg.extend_from_slice(&(answers.len() as u16).to_be_bytes());
+        msg.extend_from_slice(&0u16.to_be_bytes());
+        msg.extend_from_slice(&0u16.to_be_bytes());
+        msg.extend(dns_name(question));
+        msg.extend_from_slice(&1u16.to_be_bytes());
+        msg.extend_from_slice(&1u16.to_be_bytes());
+        for (owner, rtype, ttl, rdata) in answers {
+            match owner {
+                Some(name) => msg.extend(dns_name(name)),
+                None => msg.extend_from_slice(&[0xc0, 0x0c]),
+            }
+            msg.extend_from_slice(&rtype.to_be_bytes());
+            msg.extend_from_slice(&1u16.to_be_bytes());
+            msg.extend_from_slice(&ttl.to_be_bytes());
+            msg.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+            msg.extend_from_slice(rdata);
+        }
+        let udp_len = 8 + msg.len();
+        let mut packet = vec![0x45u8, 0];
+        packet.extend_from_slice(&((20 + udp_len) as u16).to_be_bytes());
+        packet.extend_from_slice(&[0, 0, 0, 0, 64, 17, 0, 0]);
+        packet.extend_from_slice(&[8, 8, 8, 8]);
+        packet.extend_from_slice(&[10, 8, 0, 2]);
+        packet.extend_from_slice(&53u16.to_be_bytes());
+        packet.extend_from_slice(&51000u16.to_be_bytes());
+        packet.extend_from_slice(&(udp_len as u16).to_be_bytes());
+        packet.extend_from_slice(&[0, 0]);
+        packet.extend_from_slice(&msg);
+        packet
+    }
+
+    fn mixlr_engine() -> TrafficModeEngine {
+        TrafficModeEngine {
+            default_mode: TrafficMode::Default,
+            rules: vec![domain_rule(
+                "mixlr",
+                "listen.mixlr.com",
+                vec![v4(203, 0, 113, 1)],
+                TrafficMode::Redundant,
+            )],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn observed_ip_matches_until_expiry() {
+        let mut engine = mixlr_engine();
+        // Stored IP matches with or without a clock.
+        assert_eq!(engine.mode_for(v4(203, 0, 113, 1)), TrafficMode::Redundant);
+        // A freshly rotated IP does not match yet.
+        assert_eq!(
+            engine.mode_for_at(v4(203, 0, 113, 7), 1_000),
+            TrafficMode::Default
+        );
+        let packet = dns_response_packet(
+            "listen.mixlr.com",
+            &[(None, 1, 30, vec![203, 0, 113, 7])],
+        );
+        let additions = engine.observe_dns_packet(&packet, 1_000);
+        assert_eq!(additions.len(), 1);
+        assert_eq!(additions[0].domain, "listen.mixlr.com");
+        assert_eq!(additions[0].ip, v4(203, 0, 113, 7));
+        assert_eq!(additions[0].ttl_secs, 30);
+        // Now it matches — at pin time, with the session clock.
+        assert_eq!(
+            engine.mode_for_at(v4(203, 0, 113, 7), 2_000),
+            TrafficMode::Redundant
+        );
+        // The clockless legacy lookup stays stored-only.
+        assert_eq!(engine.mode_for(v4(203, 0, 113, 7)), TrafficMode::Default);
+        // TTL 30 s but the grace floor holds it to 120 s...
+        assert_eq!(
+            engine.mode_for_at(v4(203, 0, 113, 7), 1_000 + 119_999),
+            TrafficMode::Redundant
+        );
+        // ...and past that it expires back to default.
+        assert_eq!(
+            engine.mode_for_at(v4(203, 0, 113, 7), 1_000 + 120_000),
+            TrafficMode::Default
+        );
+        // Re-observing the same live entry is a refresh, not an
+        // addition (no duplicate log line).
+        assert!(engine.observe_dns_packet(&packet, 2_000).is_empty());
+    }
+
+    #[test]
+    fn non_rule_domains_are_never_retained() {
+        let mut engine = mixlr_engine();
+        // A response for another name entirely.
+        let other = dns_response_packet(
+            "example.com",
+            &[(None, 1, 300, vec![203, 0, 113, 50])],
+        );
+        assert!(engine.observe_dns_packet(&other, 1_000).is_empty());
+        assert_eq!(
+            engine.mode_for_at(v4(203, 0, 113, 50), 2_000),
+            TrafficMode::Default
+        );
+        assert!(engine.observed.is_empty());
+        // A subdomain of the rule target does not match either:
+        // exact-name only, the same semantics pre-resolution had.
+        let sub = dns_response_packet(
+            "www.listen.mixlr.com",
+            &[(None, 1, 300, vec![203, 0, 113, 51])],
+        );
+        assert!(engine.observe_dns_packet(&sub, 1_000).is_empty());
+        assert_eq!(
+            engine.mode_for_at(v4(203, 0, 113, 51), 2_000),
+            TrafficMode::Default
+        );
+        // An answer naming the rule domain inside a response whose
+        // QUESTION is another name cannot feed the rule.
+        let smuggled = dns_response_packet(
+            "example.com",
+            &[(Some("listen.mixlr.com"), 1, 300, vec![203, 0, 113, 52])],
+        );
+        assert!(engine.observe_dns_packet(&smuggled, 1_000).is_empty());
+        assert_eq!(
+            engine.mode_for_at(v4(203, 0, 113, 52), 2_000),
+            TrafficMode::Default
+        );
+        // Case does not matter: resolvers echo 0x20-randomized case.
+        let cased = dns_response_packet(
+            "LiStEn.MiXlR.CoM",
+            &[(None, 1, 300, vec![203, 0, 113, 53])],
+        );
+        assert_eq!(engine.observe_dns_packet(&cased, 1_000).len(), 1);
+        assert_eq!(
+            engine.mode_for_at(v4(203, 0, 113, 53), 2_000),
+            TrafficMode::Redundant
+        );
+    }
+
+    #[test]
+    fn cname_chain_and_alias_tracking() {
+        let mut engine = mixlr_engine();
+        // listen.mixlr.com CNAME edge.cdn.example, A on the alias,
+        // all in one response: the chain is followed.
+        let chained = dns_response_packet(
+            "listen.mixlr.com",
+            &[
+                (None, 5, 300, dns_name("edge.cdn.example")),
+                (Some("edge.cdn.example"), 1, 60, vec![198, 51, 100, 9]),
+            ],
+        );
+        let additions = engine.observe_dns_packet(&chained, 1_000);
+        assert_eq!(additions.len(), 1);
+        assert_eq!(additions[0].ip, v4(198, 51, 100, 9));
+        assert_eq!(
+            engine.mode_for_at(v4(198, 51, 100, 9), 2_000),
+            TrafficMode::Redundant
+        );
+        // A later SEPARATE query for the alias alone (resolver
+        // cached the CNAME) still feeds the rule, because the
+        // alias was learned from the rule name's own answer.
+        let alias_only = dns_response_packet(
+            "edge.cdn.example",
+            &[(None, 1, 60, vec![198, 51, 100, 10])],
+        );
+        assert_eq!(engine.observe_dns_packet(&alias_only, 3_000).len(), 1);
+        assert_eq!(
+            engine.mode_for_at(v4(198, 51, 100, 10), 4_000),
+            TrafficMode::Redundant
+        );
+        // But an alias never learned from this rule feeds nothing.
+        let stranger = dns_response_packet(
+            "other.cdn.example",
+            &[(None, 1, 60, vec![198, 51, 100, 11])],
+        );
+        assert!(engine.observe_dns_packet(&stranger, 3_000).is_empty());
+        assert_eq!(
+            engine.mode_for_at(v4(198, 51, 100, 11), 4_000),
+            TrafficMode::Default
+        );
+        // After the alias expires (TTL 300 s from t=1000), the
+        // alias alone no longer feeds the rule.
+        let late = dns_response_packet(
+            "edge.cdn.example",
+            &[(None, 1, 60, vec![198, 51, 100, 12])],
+        );
+        assert!(engine.observe_dns_packet(&late, 1_000 + 300_000).is_empty());
+    }
+
+    #[test]
+    fn no_domain_rules_means_no_observation() {
+        let mut engine = TrafficModeEngine {
+            default_mode: TrafficMode::Default,
+            rules: vec![subnet_rule("s", "10.0.0.0/8", TrafficMode::Redundant)],
+            ..Default::default()
+        };
+        let packet = dns_response_packet(
+            "listen.mixlr.com",
+            &[(None, 1, 300, vec![203, 0, 113, 7])],
+        );
+        assert!(engine.observe_dns_packet(&packet, 1_000).is_empty());
+        assert!(engine.observed.is_empty());
+        // Garbage and non-DNS packets are ignored, never panics.
+        let mut engine = mixlr_engine();
+        assert!(engine.observe_dns_packet(&[0xff; 64], 1_000).is_empty());
+        assert!(engine.observe_dns_packet(&[], 1_000).is_empty());
+        assert!(engine.observed.is_empty());
+    }
+
+    #[test]
+    fn observed_state_survives_rule_update_only_for_same_rule() {
+        let mut engine = mixlr_engine();
+        let packet = dns_response_packet(
+            "listen.mixlr.com",
+            &[(None, 1, 300, vec![203, 0, 113, 7])],
+        );
+        engine.observe_dns_packet(&packet, 1_000);
+        // Same rule (id + target) in the new table: observed IPs
+        // carry over, so a live rule push does not un-match flows.
+        let mut updated = mixlr_engine();
+        updated.carry_observed_from(&engine);
+        assert_eq!(
+            updated.mode_for_at(v4(203, 0, 113, 7), 2_000),
+            TrafficMode::Redundant
+        );
+        // Retargeted rule: learned state is dropped, not
+        // transferred to the new domain.
+        let mut retargeted = TrafficModeEngine {
+            default_mode: TrafficMode::Default,
+            rules: vec![domain_rule(
+                "mixlr",
+                "other.example.com",
+                vec![],
+                TrafficMode::Redundant,
+            )],
+            ..Default::default()
+        };
+        retargeted.carry_observed_from(&engine);
+        assert!(retargeted.observed.is_empty());
+        // Removed rule: dropped too.
+        let mut emptied = TrafficModeEngine::default();
+        emptied.carry_observed_from(&engine);
+        assert!(emptied.observed.is_empty());
+    }
+
+    #[test]
+    fn observed_ips_are_never_serialized() {
+        let mut engine = mixlr_engine();
+        let packet = dns_response_packet(
+            "listen.mixlr.com",
+            &[(None, 1, 300, vec![203, 0, 113, 7])],
+        );
+        engine.observe_dns_packet(&packet, 1_000);
+        let json = serde_json::to_string(&engine).expect("serialize");
+        assert!(!json.contains("203.0.113.7"), "json: {json}");
+        assert!(json.contains("203.0.113.1"), "stored IP stays: {json}");
+        // And a table parsed from JSON starts with no observed state.
+        let back = TrafficModeEngine::from_json(&json).expect("parse");
+        assert!(back.observed.is_empty());
+        assert_eq!(
+            back.mode_for_at(v4(203, 0, 113, 7), 2_000),
+            TrafficMode::Default
+        );
+    }
+
 }

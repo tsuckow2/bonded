@@ -2,6 +2,7 @@ pub mod adaptive;
 pub mod auth;
 pub mod config;
 pub mod diagnostics;
+pub mod dns_observed;
 pub mod flow;
 pub mod grade;
 pub mod heartbeat;

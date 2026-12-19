@@ -7,8 +7,9 @@ import '../services/traffic_rules_service.dart';
 ///
 /// A default mode plus per-destination overrides. A rule takes a
 /// domain, an IP address, or a subnet (CIDR) and a mode; domain rules
-/// are pre-resolved to their IPs when saved (and again on VPN start)
-/// — matching is IP-based only, never DNS snooping.
+/// are pre-resolved to their IPs when saved (and again on VPN start),
+/// and the live session learns further IPs for them from DNS
+/// responses in the tunnel (4.125) — matching is IP-based only.
 ///
 /// A mode whose slice has not landed yet — here or on a rule — falls
 /// back to default, and the screen says so next to the picker

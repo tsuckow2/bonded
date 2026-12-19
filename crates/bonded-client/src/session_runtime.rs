@@ -100,6 +100,7 @@ use bonded_core::session::{
     FLAG_NETWORK_NAME, FLAG_PATH_RETIRE, FLAG_PING, FLAG_PONG, FLAG_REDUNDANT,
     FLAG_SESSION_EPOCH,
 };
+use bonded_core::dns_observed::ObservedAddition;
 use bonded_core::traffic_mode::{PathSignal, TrafficModeEngine};
 use bytes::Bytes;
 use tokio::sync::mpsc;
@@ -824,8 +825,12 @@ impl<H: PlatformHooks> SessionRuntime<H> {
     /// the session — the same rule the FFI global applied — so
     /// there is no failure to report.
     pub fn set_traffic_mode_engine(&mut self, rules_json: &str) {
-        self.traffic_mode_engine =
-            TrafficModeEngine::from_json_or_default(rules_json);
+        let mut engine = TrafficModeEngine::from_json_or_default(rules_json);
+        // DNS-observed IPs (4.125) survive a live rule update for
+        // domain rules that are still present unchanged; a removed
+        // or retargeted rule's learned state is dropped.
+        engine.carry_observed_from(&self.traffic_mode_engine);
+        self.traffic_mode_engine = engine;
     }
 
     /// Snapshot the session's traffic-mode engine for one
@@ -864,11 +869,29 @@ impl<H: PlatformHooks> SessionRuntime<H> {
     /// cumulative bytes (4.101), so a download's inbound stream
     /// drives its bulk classification. Only a flow the table
     /// already tracks is counted.
-    pub fn note_inbound(&mut self, packet: &[u8]) {
-        self.adaptive_flows.note_inbound(
-            packet,
-            self.adaptive_epoch.elapsed().as_millis() as u64,
-        );
+    ///
+    /// Also the DNS-observation feed (4.125): when the rule table
+    /// has a domain rule, an inbound UDP-from-port-53 DNS response
+    /// is parsed to learn IPs for those rules (exact names and
+    /// their CNAME aliases only — see
+    /// [`bonded_core::dns_observed`]); with no domain rule the
+    /// packet is never parsed. Each newly learned address is
+    /// logged at INFO (domain, IP, TTL) so the learning is
+    /// verifiable from diagnostics, and returned for tests.
+    /// Non-matching query names are never retained or logged.
+    pub fn note_inbound(&mut self, packet: &[u8]) -> Vec<ObservedAddition> {
+        let now_ms = self.adaptive_epoch.elapsed().as_millis() as u64;
+        self.adaptive_flows.note_inbound(packet, now_ms);
+        let additions = self.traffic_mode_engine.observe_dns_packet(packet, now_ms);
+        for addition in &additions {
+            tracing::info!(
+                "dns-observed: domain={} ip={} ttl={}s",
+                addition.domain,
+                addition.ip,
+                addition.ttl_secs
+            );
+        }
+        additions
     }
 }
 
@@ -4744,6 +4767,7 @@ mod tests {
         TrafficModeEngine {
             default_mode: TrafficMode::Adaptive,
             rules: vec![],
+            ..Default::default()
         }
     }
 
@@ -4876,6 +4900,103 @@ mod tests {
         assert_eq!(
             pin.candidates,
             engine.order_for_packet(&packet, 2, 0, &signals)
+        );
+    }
+
+
+    // DNS-observed IPs through the runtime (4.125).
+
+    /// Inbound DNS response packet: listen.mixlr.com -> 203.0.113.7
+    /// (TTL 30), UDP source port 53.
+    fn dns_response_for_mixlr() -> Vec<u8> {
+        let mut msg = Vec::new();
+        msg.extend_from_slice(&0x1234u16.to_be_bytes());
+        msg.extend_from_slice(&0x8180u16.to_be_bytes()); // response
+        msg.extend_from_slice(&1u16.to_be_bytes()); // qd
+        msg.extend_from_slice(&1u16.to_be_bytes()); // an
+        msg.extend_from_slice(&0u16.to_be_bytes());
+        msg.extend_from_slice(&0u16.to_be_bytes());
+        for label in ["listen", "mixlr", "com"] {
+            msg.push(label.len() as u8);
+            msg.extend_from_slice(label.as_bytes());
+        }
+        msg.push(0);
+        msg.extend_from_slice(&1u16.to_be_bytes()); // A
+        msg.extend_from_slice(&1u16.to_be_bytes()); // IN
+        msg.extend_from_slice(&[0xc0, 0x0c]); // name pointer
+        msg.extend_from_slice(&1u16.to_be_bytes());
+        msg.extend_from_slice(&1u16.to_be_bytes());
+        msg.extend_from_slice(&30u32.to_be_bytes()); // TTL
+        msg.extend_from_slice(&4u16.to_be_bytes());
+        msg.extend_from_slice(&[203, 0, 113, 7]);
+        let mut packet = udp_packet_between([8, 8, 8, 8], 53, [10, 8, 0, 2], 51000, 28);
+        packet[2..4].copy_from_slice(&((28 + msg.len()) as u16).to_be_bytes());
+        packet[24..26].copy_from_slice(&((8 + msg.len()) as u16).to_be_bytes());
+        packet.extend_from_slice(&msg);
+        packet
+    }
+
+    #[test]
+    fn dns_observed_ip_pins_redundant_through_the_runtime() {
+        // The mixlr shape: a redundant domain rule whose stored
+        // resolved IP is stale; the stream's fresh IP only matches
+        // once the DNS response carrying it has been observed.
+        let now = t0();
+        let mut runtime = test_runtime(now);
+        runtime.set_traffic_mode_engine(
+            r#"{"defaultMode":"default","rules":[{"id":"mixlr","kind":"domain","target":"listen.mixlr.com","resolvedIps":["203.0.113.1"],"mode":"redundant"}]}"#,
+        );
+        let outbound = udp_packet_between([10, 8, 0, 2], 51001, [203, 0, 113, 7], 443, 64);
+        let signals = vec![
+            signal(Some(90), Some(20), Some(0.01)),
+            signal(Some(80), Some(40), Some(0.02)),
+        ];
+        // Before observation: the fresh IP matches nothing.
+        let engine = runtime.traffic_mode_engine();
+        let pin = runtime.pin_for_packet(&engine, &outbound, 2, 0, &signals);
+        assert!(!pin.duplicate, "stale stored IPs must not match the fresh IP");
+        // The DNS response arrives inbound (the loop's feed).
+        let additions = runtime.note_inbound(&dns_response_for_mixlr());
+        assert_eq!(additions.len(), 1);
+        assert_eq!(additions[0].domain, "listen.mixlr.com");
+        assert_eq!(additions[0].ip.to_string(), "203.0.113.7");
+        assert_eq!(additions[0].ttl_secs, 30);
+        // The next outbound flow to the observed IP is redundant:
+        // duplicate on both legs, FLAG_REDUNDANT in the loop.
+        let engine = runtime.traffic_mode_engine();
+        let pin = runtime.pin_for_packet(&engine, &outbound, 2, 0, &signals);
+        assert!(pin.duplicate, "observed IP must pin redundant, got {pin:?}");
+        assert_eq!(pin.candidates, vec![0, 1]);
+        // A live rule update with the same rule keeps the learned
+        // IP (no un-matching mid-stream).
+        runtime.set_traffic_mode_engine(
+            r#"{"defaultMode":"default","rules":[{"id":"mixlr","kind":"domain","target":"listen.mixlr.com","resolvedIps":["203.0.113.2"],"mode":"redundant"}]}"#,
+        );
+        let engine = runtime.traffic_mode_engine();
+        let pin = runtime.pin_for_packet(&engine, &outbound, 2, 0, &signals);
+        assert!(pin.duplicate, "observed IP must survive a same-rule update");
+    }
+
+    #[test]
+    fn no_domain_rules_no_observation_no_behavior_change() {
+        // With no domain rule the inbound DNS packet is never
+        // parsed and nothing is retained; pinning is unchanged.
+        let now = t0();
+        let mut runtime = test_runtime(now);
+        runtime.set_traffic_mode_engine(r#"{"defaultMode":"default","rules":[]}"#);
+        assert!(runtime.note_inbound(&dns_response_for_mixlr()).is_empty());
+        assert!(runtime.traffic_mode_engine().observed.is_empty());
+        let outbound = udp_packet_between([10, 8, 0, 2], 51001, [203, 0, 113, 7], 443, 64);
+        let signals = vec![
+            signal(Some(90), Some(20), Some(0.01)),
+            signal(Some(80), Some(40), Some(0.02)),
+        ];
+        let engine = runtime.traffic_mode_engine();
+        let pin = runtime.pin_for_packet(&engine, &outbound, 2, 0, &signals);
+        assert!(!pin.duplicate);
+        assert_eq!(
+            pin.candidates,
+            engine.order_for_packet(&outbound, 2, 0, &signals)
         );
     }
 

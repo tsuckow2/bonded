@@ -2,8 +2,8 @@
 //!
 //! Adaptive is a per-flow policy that composes the existing modes
 //! ([`TrafficMode`]) — it does NOT replace them, and it does NOT
-//! classify traffic by content. There is no DPI, no DNS snooping, no
-//! content inspection: the policy reads only flow shape (bytes, age,
+//! classify traffic by content. There is no DPI and no content
+//! inspection: the policy reads only flow shape (bytes, age,
 //! rate) and the per-transport signals the engine already carries
 //! ([`PathSignal`]: grade, RTT, loss). What it does is decide, per
 //! flow and over time, which of the existing placements the flow
@@ -1018,10 +1018,10 @@ impl AdaptiveFlowTable {
         signals: &[PathSignal],
         now_ms: u64,
     ) -> AdaptivePin {
-        let mode = engine.mode_for_packet(packet);
+        let mode = engine.mode_for_packet_at(packet, now_ms);
         if mode != TrafficMode::Adaptive {
             return AdaptivePin {
-                candidates: engine.order_for_packet(packet, count, active_index, signals),
+                candidates: engine.order_for_packet_at(packet, count, active_index, signals, now_ms),
                 duplicate: mode == TrafficMode::Redundant,
             };
         }
@@ -2006,6 +2006,7 @@ mod tests {
         TrafficModeEngine {
             default_mode: TrafficMode::Adaptive,
             rules: vec![],
+            ..Default::default()
         }
     }
 
@@ -2169,6 +2170,7 @@ mod tests {
         let engine = TrafficModeEngine {
             default_mode: TrafficMode::Adaptive,
             rules: vec![subnet_rule("s", "10.0.0.0/8", TrafficMode::Redundant)],
+            ..Default::default()
         };
         let signals = three_good_signals();
         let mut table = AdaptiveFlowTable::new();
@@ -2191,6 +2193,7 @@ mod tests {
         let engine = TrafficModeEngine {
             default_mode: TrafficMode::Redundant,
             rules: vec![subnet_rule("s", "10.0.0.0/8", TrafficMode::Adaptive)],
+            ..Default::default()
         };
         let mut table = AdaptiveFlowTable::new();
         let pin = table.pin_for_packet(&engine, &pinned, 3, 0, &signals, 1_000);
@@ -3026,6 +3029,7 @@ mod tests {
         let engine = TrafficModeEngine {
             default_mode: TrafficMode::Redundant,
             rules: vec![],
+            ..Default::default()
         };
         let signals = lossy_leg_signals();
         let mut table = AdaptiveFlowTable::new();
