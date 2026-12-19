@@ -178,6 +178,13 @@ pub struct SessionSummaryWindow {
     outbound_bytes: u64,
     inbound_pkts: u64,
     inbound_bytes: u64,
+    /// Per-leg user counters by transport vec index (4.127):
+    /// (outbound_pkts, outbound_bytes, inbound_pkts,
+    /// inbound_bytes). The aggregate line alone cannot show
+    /// WHICH leg carried (or blackholed) the traffic — the
+    /// 2026-12-18 episode's missing evidence. Shifted on
+    /// transport removal like every index-keyed state.
+    legs: Vec<(u64, u64, u64, u64)>,
 }
 
 impl SessionSummaryWindow {
@@ -191,14 +198,34 @@ impl SessionSummaryWindow {
         }
     }
 
-    pub fn note_outbound(&mut self, packet_len: u64) {
+    pub fn note_outbound(&mut self, packet_len: u64, sent_indices: &[usize]) {
         self.outbound_pkts += 1;
         self.outbound_bytes += packet_len;
+        for index in sent_indices {
+            if *index >= self.legs.len() {
+                self.legs.resize(index + 1, (0, 0, 0, 0));
+            }
+            self.legs[*index].0 += 1;
+            self.legs[*index].1 += packet_len;
+        }
     }
 
-    pub fn note_inbound(&mut self, packet_len: u64) {
+    pub fn note_inbound(&mut self, packet_len: u64, index: usize) {
         self.inbound_pkts += 1;
         self.inbound_bytes += packet_len;
+        if index >= self.legs.len() {
+            self.legs.resize(index + 1, (0, 0, 0, 0));
+        }
+        self.legs[index].2 += 1;
+        self.legs[index].3 += packet_len;
+    }
+
+    /// A transport was removed at `removed`: shift per-leg
+    /// counters so they keep naming the same leg (4.127).
+    pub fn on_transport_removed(&mut self, removed: usize) {
+        if removed < self.legs.len() {
+            self.legs.remove(removed);
+        }
     }
 
     /// Render the summary line and reset the window.
@@ -211,8 +238,17 @@ impl SessionSummaryWindow {
             ),
             _ => (0, 0, 0),
         };
+        let legs = self
+            .legs
+            .iter()
+            .enumerate()
+            .map(|(index, (out_pkts, out_bytes, in_pkts, in_bytes))| {
+                format!("{index}:out={out_pkts}/{out_bytes},in={in_pkts}/{in_bytes}")
+            })
+            .collect::<Vec<_>>()
+            .join(";");
         let line = format!(
-            "session summary: transports={} active={} pongs={} rtt_min_ms={} rtt_avg_ms={} rtt_max_ms={} outbound_pkts={} outbound_bytes={} inbound_pkts={} inbound_bytes={}",
+            "session summary: transports={} active={} pongs={} rtt_min_ms={} rtt_avg_ms={} rtt_max_ms={} outbound_pkts={} outbound_bytes={} inbound_pkts={} inbound_bytes={} legs=[{}]",
             transports,
             active_index,
             self.pongs,
@@ -223,6 +259,7 @@ impl SessionSummaryWindow {
             self.outbound_bytes,
             self.inbound_pkts,
             self.inbound_bytes,
+            legs,
         );
         *self = Self::default();
         line
@@ -1027,6 +1064,23 @@ impl<H: PlatformHooks> SessionRuntime<H> {
             signals,
             self.adaptive_epoch.elapsed().as_millis() as u64,
         )
+    }
+
+    /// A transport was removed from the worker's transport vec
+    /// at `removed` (4.127): remap the adaptive table's
+    /// index-keyed flow pins so they keep naming the same leg
+    /// (see `AdaptiveFlowTable::on_transport_removed`). The
+    /// worker calls this at every transport-vec removal,
+    /// alongside its `active_index` adjustment.
+    pub fn note_transport_removed(&mut self, removed: usize) {
+        let dropped = self.adaptive_flows.on_transport_removed(removed);
+        if dropped > 0 {
+            tracing::info!(
+                "Worker: transport[{}] removed; dropped {} adaptive flow pin(s) placed on it",
+                removed,
+                dropped
+            );
+        }
     }
 
     /// Count an inbound (return-path) packet toward its flow's
@@ -2384,6 +2438,8 @@ impl<H: PlatformHooks> SessionRuntime<H> {
                                 last_transport_change = Instant::now();
                                 let mut transport =
                                     transports.remove(vec_index);
+                                    runtime.note_transport_removed(vec_index);
+                                    summary_window.on_transport_removed(vec_index);
                                 let _ = transport.close().await;
                                 path_index_map.on_remove(vec_index);
                                 if vec_index < active_index {
@@ -2548,6 +2604,8 @@ impl<H: PlatformHooks> SessionRuntime<H> {
                                         }
                                         let mut transport =
                                             transports.remove(vec_index);
+                                            runtime.note_transport_removed(vec_index);
+                                            summary_window.on_transport_removed(vec_index);
                                         let _ = transport.close().await;
                                         path_index_map.on_remove(vec_index);
                                         // A removal is a transport
@@ -2763,6 +2821,8 @@ impl<H: PlatformHooks> SessionRuntime<H> {
                                         new_expires,
                                     ) {
                                         let mut old = transports.remove(idx);
+                                        runtime.note_transport_removed(idx);
+                                        summary_window.on_transport_removed(idx);
                                         if idx < active_index {
                                             active_index -= 1;
                                         }
@@ -3081,6 +3141,8 @@ impl<H: PlatformHooks> SessionRuntime<H> {
                                             }
                                             last_transport_change = Instant::now();
                                             transports.remove(index);
+                                            runtime.note_transport_removed(index);
+                                            summary_window.on_transport_removed(index);
                                             path_index_map.on_remove(index);
                                             if index < active_index {
                                                 active_index -= 1;
@@ -3152,6 +3214,8 @@ impl<H: PlatformHooks> SessionRuntime<H> {
                                             }
                                             last_transport_change = Instant::now();
                                             transports.remove(index);
+                                            runtime.note_transport_removed(index);
+                                            summary_window.on_transport_removed(index);
                                             path_index_map.on_remove(index);
                                             if index < active_index {
                                                 active_index -= 1;
@@ -3215,7 +3279,7 @@ impl<H: PlatformHooks> SessionRuntime<H> {
                             if sent {
                                 // Outbound user traffic resets the idle clock.
                                 last_traffic = Instant::now();
-                                summary_window.note_outbound(packet_len);
+                                summary_window.note_outbound(packet_len, &sent_indices);
                                 data_plane.note_outbound_user();
                                 sink.note_outbound_sent(packet_len, &sent_indices);
                             } else {
@@ -3355,7 +3419,7 @@ impl<H: PlatformHooks> SessionRuntime<H> {
                                     if !delivered_to_tun {
                                         sink.queue_inbound(payload);
                                     }
-                                    summary_window.note_inbound(payload_len);
+                                    summary_window.note_inbound(payload_len, index);
                                     data_plane.note_inbound_user(Instant::now());
                                     sink.note_inbound_received(index, payload_len);
                                 }
@@ -3382,6 +3446,8 @@ impl<H: PlatformHooks> SessionRuntime<H> {
                         let was_active = index == active_index;
                         last_transport_change = Instant::now();
                         transports.remove(index);
+                        runtime.note_transport_removed(index);
+                        summary_window.on_transport_removed(index);
                         path_index_map.on_remove(index);
                         if index < active_index {
                             active_index -= 1;
@@ -3644,6 +3710,8 @@ impl<H: PlatformHooks> SessionRuntime<H> {
                         }
                         last_transport_change = Instant::now();
                         let mut expired_transport = transports.remove(index);
+                        runtime.note_transport_removed(index);
+                        summary_window.on_transport_removed(index);
                         path_index_map.on_remove(index);
                         if index < active_index {
                             active_index -= 1;
@@ -3764,6 +3832,8 @@ impl<H: PlatformHooks> SessionRuntime<H> {
                         }
                         last_transport_change = Instant::now();
                         let mut dead_transport = transports.remove(index);
+                        runtime.note_transport_removed(index);
+                        summary_window.on_transport_removed(index);
                         path_index_map.on_remove(index);
                         if index < active_index {
                             active_index -= 1;
@@ -6745,14 +6815,20 @@ mod tests {
         window.note_pong(Some(50));
         window.note_pong(Some(150));
         window.note_pong(None);
-        window.note_outbound(1000);
-        window.note_outbound(500);
-        window.note_inbound(2000);
+        window.note_outbound(1000, &[0]);
+        window.note_outbound(500, &[1]);
+        window.note_inbound(2000, 1);
         let line = window.drain_line(2, 1);
         assert_eq!(
             line,
-            "session summary: transports=2 active=1 pongs=3 rtt_min_ms=50 rtt_avg_ms=100 rtt_max_ms=150 outbound_pkts=2 outbound_bytes=1500 inbound_pkts=1 inbound_bytes=2000"
+            "session summary: transports=2 active=1 pongs=3 rtt_min_ms=50 rtt_avg_ms=100 rtt_max_ms=150 outbound_pkts=2 outbound_bytes=1500 inbound_pkts=1 inbound_bytes=2000 legs=[0:out=1/1000,in=0/0;1:out=1/500,in=1/2000]"
         );
+        // Per-leg counters shift on transport removal (4.127):
+        // leg 1's counters keep naming the same leg at index 0.
+        window.note_outbound(700, &[1]);
+        window.on_transport_removed(0);
+        let line = window.drain_line(1, 0);
+        assert!(line.contains("legs=[0:out=1/700,in=0/0]"), "{line}");
         // The window reset: a second drain is all zeros.
         let line = window.drain_line(1, 0);
         assert!(line.contains("pongs=0"), "{line}");

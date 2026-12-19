@@ -3361,6 +3361,7 @@ async fn run_linux_packet_loop(
                                 }
                                 last_transport_change = Instant::now();
                                 transports.remove(index);
+                                adaptive_flows.on_transport_removed(index);
                                 if index < active_index {
                                     active_index -= 1;
                                 } else if index == active_index
@@ -3387,6 +3388,7 @@ async fn run_linux_packet_loop(
                                 }
                                 last_transport_change = Instant::now();
                                 transports.remove(index);
+                                adaptive_flows.on_transport_removed(index);
                                 if index < active_index {
                                     active_index -= 1;
                                 } else if index == active_index
@@ -3536,6 +3538,7 @@ async fn run_linux_packet_loop(
                 for index in failed {
                     last_transport_change = Instant::now();
                     transports.remove(index);
+                    adaptive_flows.on_transport_removed(index);
                     if transports.is_empty() {
                         anyhow::bail!("all paths lost");
                     }
@@ -3641,6 +3644,7 @@ async fn run_linux_packet_loop(
                     }
                     last_transport_change = Instant::now();
                     transports.remove(index);
+                    adaptive_flows.on_transport_removed(index);
                     if index < active_index {
                         active_index -= 1;
                     } else if index == active_index && active_index >= transports.len() {

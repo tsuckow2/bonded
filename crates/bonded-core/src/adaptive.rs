@@ -1096,6 +1096,73 @@ impl AdaptiveFlowTable {
             entry.last_seen_ms = now_ms;
         }
     }
+
+    /// A transport was removed from the caller's transport vec at
+    /// `removed` (4.127): every leg above it shifts down one, so
+    /// index-keyed strategies must be remapped or they silently
+    /// re-pin flows to a DIFFERENT leg than the one they were
+    /// placed on — with three or more transports, a flow pinned
+    /// to the surviving cellular leg re-pins to whatever shifts
+    /// into its index (e.g. a peer-relay leg whose sends succeed
+    /// into a dead connection's buffers), blackholing the flow
+    /// while heartbeat on the active leg stays healthy. Legs
+    /// below `removed` are untouched; legs above decrement. A
+    /// flow whose placement named the removed leg is dropped
+    /// (its next packet re-creates it on the best remaining leg)
+    /// — except a spread flow with one surviving leg, which
+    /// settles on that leg. Returns how many flows were dropped.
+    /// Callers must call this at every transport-vec removal,
+    /// exactly as they already adjust `active_index`.
+    pub fn on_transport_removed(&mut self, removed: usize) -> usize {
+        fn remap(leg: usize, removed: usize) -> Option<usize> {
+            match leg.cmp(&removed) {
+                std::cmp::Ordering::Less => Some(leg),
+                std::cmp::Ordering::Equal => None,
+                std::cmp::Ordering::Greater => Some(leg - 1),
+            }
+        }
+        let before = self.flows.len();
+        self.flows.retain(|_, entry| {
+            let strategy = match &entry.flow.strategy {
+                Strategy::Single(leg) => remap(*leg, removed).map(Strategy::Single),
+                Strategy::Spread(legs) => {
+                    let legs: Vec<usize> =
+                        legs.iter().filter_map(|leg| remap(*leg, removed)).collect();
+                    match legs.len() {
+                        0 => None,
+                        1 => Some(Strategy::Single(legs[0])),
+                        _ => Some(Strategy::Spread(legs)),
+                    }
+                }
+                Strategy::Duplicating { from, to, until_ms } => {
+                    match (remap(*from, removed), remap(*to, removed)) {
+                        (Some(from), Some(to)) => Some(Strategy::Duplicating {
+                            from,
+                            to,
+                            until_ms: *until_ms,
+                        }),
+                        _ => None,
+                    }
+                }
+                Strategy::DuplicatingWhileDegraded { from, to } => {
+                    match (remap(*from, removed), remap(*to, removed)) {
+                        (Some(from), Some(to)) => {
+                            Some(Strategy::DuplicatingWhileDegraded { from, to })
+                        }
+                        _ => None,
+                    }
+                }
+            };
+            match strategy {
+                Some(strategy) => {
+                    entry.flow.strategy = strategy;
+                    true
+                }
+                None => false,
+            }
+        });
+        before - self.flows.len()
+    }
 }
 
 /// Turn a flow's current strategy into the pin point's try-list
@@ -3115,5 +3182,75 @@ mod tests {
         );
         assert_eq!(d, AdaptiveDecision::Stay);
         assert_eq!(flow.strategy, Strategy::Spread(vec![0, 1]));
+    }
+
+    #[test]
+    fn transport_removal_remaps_pins_to_the_same_leg() {
+        // 4.127 regression: strategies are transport-vec indices,
+        // so removing leg 0 (Wi-Fi) shifts cellular 1 -> 0 and a
+        // peer relay 2 -> 1. Without remapping, a flow pinned to
+        // cellular silently re-pins to the relay that shifted
+        // into index 1 — blackholing it if that leg is dead but
+        // sendable, while heartbeat on the active leg stays up.
+        let engine = adaptive_engine();
+        let signals = three_good_signals();
+        let mut table = AdaptiveFlowTable::new();
+        let packet = udp_packet([93, 184, 216, 34], 51000, 1_000);
+        let pin = table.pin_for_packet(&engine, &packet, 3, 0, &signals, 0);
+        assert_eq!(pin.candidates, vec![0, 1, 2]);
+        for entry in table.flows.values_mut() {
+            entry.flow.strategy = Strategy::Single(1);
+        }
+        assert_eq!(table.on_transport_removed(0), 0);
+        let remaining = vec![
+            signal(Some(80), Some(40), Some(0.02)),
+            signal(Some(90), Some(20), Some(0.01)),
+        ];
+        let pin = table.pin_for_packet(&engine, &packet, 2, 0, &remaining, 100);
+        assert_eq!(pin.candidates, vec![0, 1]);
+        assert!(!pin.duplicate);
+    }
+
+    #[test]
+    fn transport_removal_drops_flows_placed_on_the_removed_leg() {
+        let signals = three_good_signals();
+        let mut table = AdaptiveFlowTable::new();
+        let strategies = [
+            Strategy::Single(0),
+            Strategy::Spread(vec![0, 1]),
+            Strategy::Spread(vec![1, 2]),
+            Strategy::Duplicating {
+                from: 1,
+                to: 2,
+                until_ms: 500,
+            },
+            Strategy::DuplicatingWhileDegraded { from: 0, to: 1 },
+            Strategy::Single(2),
+        ];
+        for (i, strategy) in strategies.into_iter().enumerate() {
+            let mut flow = AdaptiveFlow::new(&signals, 0, None);
+            flow.strategy = strategy;
+            table.flows.insert(
+                i as u64,
+                AdaptiveFlowEntry {
+                    flow,
+                    bytes_total: 0,
+                    last_seen_ms: 0,
+                },
+            );
+        }
+        assert_eq!(table.on_transport_removed(0), 2);
+        assert_eq!(table.len(), 4);
+        assert_eq!(table.flows[&1].flow.strategy, Strategy::Single(0));
+        assert_eq!(table.flows[&2].flow.strategy, Strategy::Spread(vec![0, 1]));
+        assert_eq!(
+            table.flows[&3].flow.strategy,
+            Strategy::Duplicating {
+                from: 0,
+                to: 1,
+                until_ms: 500
+            }
+        );
+        assert_eq!(table.flows[&5].flow.strategy, Strategy::Single(1));
     }
 }
