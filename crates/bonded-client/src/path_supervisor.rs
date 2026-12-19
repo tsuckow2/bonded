@@ -46,18 +46,32 @@ use bytes::Bytes;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-/// Delay between a path being reported lost and the first re-dial.
-/// Loss detection (heartbeat eviction) already lags the real death by
-/// ~20 s, so the first attempt should be prompt.
-const FIRST_RETRY_DELAY: Duration = Duration::from_secs(3);
+/// Delay between a path being reported lost and the first re-dial
+/// (4.126: zero — due immediately). Loss detection already lags the
+/// real death (recv error at best, pong-silence eviction at 30 s
+/// active / 180 s standby), so any extra delay here is pure
+/// recovery latency with no battery benefit: the attempt rate is
+/// bounded by the backoff after a failure, not by this delay.
+const FIRST_RETRY_DELAY: Duration = Duration::ZERO;
 /// Delay before the first re-dial of a path that was already missing
 /// when the session started.
 const INITIAL_MISSING_DELAY: Duration = Duration::from_secs(5);
-/// Whole-attempt deadline for one path's dial (each protocol inside
-/// has its own shorter timeout; this caps the rotation).
-const DIAL_TIMEOUT: Duration = Duration::from_secs(30);
-/// Deadline for the binding PONG, mirroring session-start discovery.
-const BIND_TIMEOUT: Duration = Duration::from_secs(10);
+/// Whole-attempt deadline for one path's dial (4.126: 15 s, was
+/// 30 s). The protocol attempts inside race concurrently, each
+/// capped at `PATH_ESTABLISH_TIMEOUT` (8 s), so a healthy dial
+/// settles within ~8 s; the old 30 s cap only ever bound a hung
+/// pre-flight/bind step and delayed the next attempt by up to
+/// 22 s for nothing. 15 s keeps headroom over the 8 s race.
+const DIAL_TIMEOUT: Duration = Duration::from_secs(15);
+/// Deadline for the binding PONG (4.126: 5 s, was 10 s). The dial
+/// already authenticated, so the PONG is one round trip on an
+/// established transport: in the 2026-12-18 moving-cellular
+/// episode the worst heartbeat RTT on the degraded leg was
+/// 2.18 s, so 5 s is >2x the worst observed RTT while halving
+/// the time a bind failure blocks the next attempt. A false
+/// timeout on an extremely slow path costs one retry after the
+/// (now 60 s) cooldown, not a stall.
+const BIND_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Backoff after the n-th consecutive failed re-dial attempt.
 fn backoff_delay(failed_attempts: u32) -> Duration {
@@ -69,14 +83,28 @@ fn backoff_delay(failed_attempts: u32) -> Duration {
     }
 }
 
-/// Cooldown after a bind PONG timeout (4.58): the dial succeeded
-/// — the server authenticated us — but the first session frame
-/// never arrived (the server logs "failed to receive initial
-/// session frame"). Re-dialing such a path on the 60 s backoff cap
-/// just burns battery on QUIC handshakes that die the same way
-/// (88 overnight on one bench phone, ~15-20/hr); the path waits
-/// 10 minutes before its next attempt instead.
-const BIND_TIMEOUT_COOLDOWN: Duration = Duration::from_secs(600);
+/// Cooldown after a bind PONG timeout (4.58; shortened 4.126):
+/// the dial succeeded — the server authenticated us — but the
+/// first session frame never arrived (the server logs "failed to
+/// receive initial session frame"). 4.58 set this to 600 s on
+/// battery evidence: a bench 6a draining ~3%/hr overnight with
+/// 88 failed QUIC binds (~15-20/hr). That attribution did not
+/// survive: the drain measurement (2026-11-09) predates the
+/// 4.78 fix (2026-11-17) for the outbound TUN thread spinning at
+/// 92-93% of app CPU while idle — a tight loop present since
+/// before the measurement, which explains a 3%/hr idle drain;
+/// ~20 handshakes/hr does not. Tom flagged exactly this
+/// 2026-12-18. Meanwhile the 600 s cooldown is a recovery
+/// hazard for a moving phone: a transient bind timeout (cell
+/// handover mid-dial) parks the path for 10 minutes unless a
+/// path-set change happens to reset it. The cooldown is now
+/// 60 s — the ordinary backoff cap — so a bind timeout retries
+/// at the same bounded rate (~1 handshake/min/path worst case)
+/// as every other failure mode, which was already accepted.
+/// The distinct `BindTimedOut` outcome and the path-set-change
+/// reset are kept: a network change still makes a cooling path
+/// due at once.
+const BIND_TIMEOUT_COOLDOWN: Duration = Duration::from_secs(60);
 
 /// What the supervisor hands back to the worker loop.
 pub enum RedialOutcome {
@@ -347,12 +375,12 @@ impl PathSupervisorState {
 
     /// Record a bind PONG timeout (the dial succeeded but the first
     /// session frame never arrived); returns the cooldown until the
-    /// next attempt. Unlike the ordinary backoff this is 10 minutes
-    /// (`BIND_TIMEOUT_COOLDOWN`): the failure is a property of the
-    /// path, not of the moment, and re-dialing it promptly only
-    /// repeats a handshake that dies the same way. The failure
-    /// count still increments, so a later ordinary failure backs
-    /// off from where the count stands.
+    /// next attempt (`BIND_TIMEOUT_COOLDOWN`, 60 s since 4.126 —
+    /// see the const for why the 4.58 600 s value was retired).
+    /// The path is marked `cooling_down` so a path-set change
+    /// resets it to due-now. The failure count still increments,
+    /// so a later ordinary failure backs off from where the count
+    /// stands.
     pub fn note_bind_timeout(&mut self, path: usize, now: Instant) -> Duration {
         match self.paths.get_mut(&path) {
             Some(PathStatus::Missing {
@@ -375,7 +403,11 @@ impl PathSupervisorState {
     /// now with its failure count reset (exactly as `note_added`
     /// does for a newly appeared path). Paths in an ordinary
     /// backoff keep their schedule — only the cooldown resets.
-    pub fn reset_cooldowns(&mut self, now: Instant) {
+    /// Returns how many cooldowns were reset (4.126: the caller
+    /// logs it — a silent reset made recovery episodes
+    /// undiagnosable from diagnostics).
+    pub fn reset_cooldowns(&mut self, now: Instant) -> usize {
+        let mut reset = 0;
         for status in self.paths.values_mut() {
             if let PathStatus::Missing {
                 failed_attempts,
@@ -387,9 +419,11 @@ impl PathSupervisorState {
                     *failed_attempts = 0;
                     *next_due = now;
                     *cooling_down = false;
+                    reset += 1;
                 }
             }
         }
+        reset
     }
 
     /// Paths whose re-dial is due at `now`, in path order. Parked
@@ -664,7 +698,8 @@ pub fn spawn_path_supervisor(
                             };
                             if was_present {
                                 log(format!(
-                                    "path {path} reported lost; scheduling re-dial"
+                                    "path {path} reported lost; re-dial due in {}s",
+                                    FIRST_RETRY_DELAY.as_secs()
                                 ));
                             }
                         }
@@ -685,6 +720,19 @@ pub fn spawn_path_supervisor(
                                 .expect("supervisor state lock poisoned");
                             let path_set_changed =
                                 !added.is_empty() || !removed.is_empty();
+                            // 4.126: every supervisor-visible
+                            // path-set/address event logs at INFO
+                            // (via the caller's log sink) so a
+                            // recovery episode is diagnosable from
+                            // diagnostics alone.
+                            if path_set_changed
+                                || !parked.is_empty()
+                                || !unparked.is_empty()
+                            {
+                                log(format!(
+                                    "paths update added={added:?} removed={removed:?} parked={parked:?} unparked={unparked:?}"
+                                ));
+                            }
                             for path in removed {
                                 state.note_removed(path);
                             }
@@ -700,7 +748,12 @@ pub fn spawn_path_supervisor(
                             // a network change, so it does not reset
                             // cooldowns (4.64).
                             if path_set_changed {
-                                state.reset_cooldowns(now);
+                                let reset = state.reset_cooldowns(now);
+                                if reset > 0 {
+                                    log(format!(
+                                        "path-set change reset {reset} bind-timeout cooldown(s); due now"
+                                    ));
+                                }
                             }
                             // Server address refresh (4.116): the
                             // DNS record moved under a dead tunnel.
@@ -759,6 +812,19 @@ pub fn spawn_path_supervisor(
                         // hourly aggregates can attribute the
                         // re-dial loop's share of the wakeups.
                         redial_attempts.fetch_add(1, Ordering::Relaxed);
+                        // 4.126: log the attempt itself, not just
+                        // its outcome — an attempt that hangs to
+                        // DIAL_TIMEOUT otherwise leaves no trace
+                        // until it fails.
+                        let bind_address = path_addresses
+                            .read()
+                            .expect("path address map lock poisoned")
+                            .get(&path)
+                            .cloned();
+                        log(format!(
+                            "path {path} re-dial attempt bind_address={}",
+                            bind_address.as_deref().unwrap_or("<unbound>")
+                        ));
                         match attempt_redial(
                             &config,
                             path,
@@ -779,7 +845,10 @@ pub fn spawn_path_supervisor(
                                         .expect("supervisor state lock poisoned")
                                         .note_bound(path);
                                 }
-                                log(format!("path {path} re-dialed and bound"));
+                                log(format!(
+                                    "path {path} re-dialed and bound bind_address={}",
+                                    bind_address.as_deref().unwrap_or("<unbound>")
+                                ));
                                 if outcome_tx
                                     .send(RedialOutcome::Bound {
                                         path_index: path,
@@ -821,8 +890,8 @@ pub fn spawn_path_supervisor(
                             AttemptResult::BindTimedOut(reason) => {
                                 // The dial succeeded but the first
                                 // session frame never arrived: cool
-                                // the path down for 10 minutes
-                                // instead of the ordinary backoff.
+                                // the path down for
+                                // BIND_TIMEOUT_COOLDOWN (60 s).
                                 // A path removed while its dial was
                                 // in flight is no longer in state;
                                 // don't log a phantom cooldown.
@@ -847,6 +916,9 @@ pub fn spawn_path_supervisor(
                                 }
                             }
                             AttemptResult::SessionDead(reason) => {
+                                log(format!(
+                                    "path {path} re-dial fatal ({reason}); session dead"
+                                ));
                                 let _ = outcome_tx.send(RedialOutcome::SessionDead {
                                     reason,
                                     path_index: Some(path),
@@ -892,7 +964,10 @@ mod tests {
         let mut state = PathSupervisorState::new(&[0, 1], &[0, 1], &[], now);
         assert_eq!(state.next_wakeup(), None);
         state.note_lost(1, now);
-        assert!(state.due_paths(now).is_empty());
+        // 4.126: the first re-dial is due immediately — loss
+        // detection already lagged the real death.
+        assert_eq!(FIRST_RETRY_DELAY, Duration::ZERO);
+        assert_eq!(state.due_paths(now), vec![1]);
         assert_eq!(state.due_paths(now + FIRST_RETRY_DELAY), vec![1]);
     }
 
@@ -924,18 +999,18 @@ mod tests {
     }
 
     #[test]
-    fn bind_timeout_cools_down_for_ten_minutes() {
+    fn bind_timeout_cools_down_for_sixty_seconds() {
+        // 4.126: the 4.58 600 s cooldown is retired (its battery
+        // evidence was the pre-4.78 TUN spin loop, not handshake
+        // rate); a bind timeout now retries at the ordinary
+        // backoff cap.
         let now = t0();
         let mut state = PathSupervisorState::new(&[0], &[], &[], now);
         let delay = state.note_bind_timeout(0, now + INITIAL_MISSING_DELAY);
         assert_eq!(delay, BIND_TIMEOUT_COOLDOWN);
-        assert_eq!(delay, Duration::from_secs(600));
-        // Not due at the ordinary 60 s backoff cap, nor at 599 s.
+        assert_eq!(delay, Duration::from_secs(60));
         assert!(state
-            .due_paths(now + INITIAL_MISSING_DELAY + Duration::from_secs(60))
-            .is_empty());
-        assert!(state
-            .due_paths(now + INITIAL_MISSING_DELAY + Duration::from_secs(599))
+            .due_paths(now + INITIAL_MISSING_DELAY + Duration::from_secs(59))
             .is_empty());
         assert_eq!(
             state.due_paths(now + INITIAL_MISSING_DELAY + BIND_TIMEOUT_COOLDOWN),
@@ -960,7 +1035,7 @@ mod tests {
         // A path-set change resets the cooldown to due now, and the
         // failure count with it (so the next ordinary failure backs
         // off from 10 s, not from the cooldown's count).
-        state.reset_cooldowns(at);
+        assert_eq!(state.reset_cooldowns(at), 1);
         assert_eq!(state.due_paths(at), vec![0]);
         assert_eq!(state.next_wakeup(), Some(at));
         let next = state.note_attempt_failed(0, at);
@@ -1054,10 +1129,12 @@ mod tests {
         let mut state = PathSupervisorState::new(&[0], &[], &[], now);
         let at = now + INITIAL_MISSING_DELAY;
         state.note_bind_timeout(0, at);
-        assert!(state.due_paths(at + Duration::from_secs(60)).is_empty());
-        state.note_server_address_changed(at + Duration::from_secs(60));
+        // Still cooling down 30 s in (60 s cooldown since 4.126);
+        // the address change makes it due at once.
+        assert!(state.due_paths(at + Duration::from_secs(30)).is_empty());
+        state.note_server_address_changed(at + Duration::from_secs(30));
         assert_eq!(
-            state.due_paths(at + Duration::from_secs(60)),
+            state.due_paths(at + Duration::from_secs(30)),
             vec![0]
         );
     }
@@ -1117,7 +1194,9 @@ mod tests {
         // one path must not disturb the other's re-dial.
         let at = now + INITIAL_MISSING_DELAY;
         state.note_lost(0, at);
-        assert!(state.due_paths(at).is_empty());
+        // Due at once (4.126 FIRST_RETRY_DELAY = 0); the parked
+        // path 1 stays suppressed.
+        assert_eq!(state.due_paths(at), vec![0]);
         assert_eq!(state.due_paths(at + FIRST_RETRY_DELAY), vec![0]);
         assert_eq!(state.next_wakeup(), Some(at + FIRST_RETRY_DELAY));
     }

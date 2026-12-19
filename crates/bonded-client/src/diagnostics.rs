@@ -195,14 +195,47 @@ fn filter_diagnostics_noise(contents: &str) -> String {
 /// the message portion so a timestamp/level prefix can never cause a
 /// false positive. A line that does not parse as `<epoch_ms> <level>
 /// <message>` is kept (never dropped).
+///
+/// 4.126: `tracing` lines carry a `<target>: ` prefix inside the
+/// message (`bonded_client::session_runtime: Sending heartbeat
+/// ping seq=…`), which the original prefix match never saw past —
+/// so the filter silently dropped nothing but the plain `alog`
+/// protect/bind lines, and heartbeat ping/pong lines flooded both
+/// the on-device ring (evicting failure events before upload) and
+/// the upload itself (2026-12-18 7a upload: 954 pong + 426 ping
+/// lines of 3899). The match now strips an optional target prefix
+/// first, and also matches the FFI's plain duplicate pong line
+/// (`Heartbeat pong received: rtt=…`, removed at the source in
+/// 4.126; old rings still carry it).
 fn is_diagnostics_noise_line(line: &str) -> bool {
-    let message = log_ring_message(line);
+    let message = strip_tracing_target(log_ring_message(line));
     message.starts_with("Sending heartbeat ping seq=")
         || message.starts_with("Heartbeat pong received: seq=")
+        || message.starts_with("Heartbeat pong received: rtt=")
         || (message.starts_with("protect_fd(fd=")
             && message.trim_end().ends_with("-> true"))
         || (message.starts_with("bind_socket_to_network(fd=")
             && message.trim_end().ends_with("-> true"))
+}
+
+/// Strip a `tracing` target prefix (`bonded_client::session_runtime:
+/// `, `quinn_udp: `) from a log message, if present. A target is a
+/// run of `[A-Za-z0-9_:]` ending in `: ` and containing no spaces;
+/// anything else is returned unchanged, so a plain message that
+/// merely contains a colon is never mangled into a false match
+/// (the noise patterns themselves must still match at the start).
+fn strip_tracing_target(message: &str) -> &str {
+    match message.split_once(": ") {
+        Some((target, rest))
+            if !target.is_empty()
+                && target
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':') =>
+        {
+            rest
+        }
+        _ => message,
+    }
 }
 
 /// The message portion of a log-ring line (`<epoch_ms> <level>
@@ -342,5 +375,35 @@ mod tests {
         let filtered = filter_diagnostics_noise(log);
         assert_eq!(filtered.lines().count(), 1);
         assert!(filtered.contains("PeerShare: dialing back"));
+    }
+
+    #[test]
+    fn diagnostics_noise_filter_strips_tracing_target_prefix() {
+        // 4.126 regression: real lines from the 2026-12-18 7a
+        // upload (1797660423_465.log). The tracing target prefix
+        // defeated the original match, so ping/pong lines flooded
+        // the ring and the upload; the FFI's plain duplicate pong
+        // line (`rtt=` with no `seq=`) was never matched either.
+        let log = [
+            "1797659488484 4 bonded_client::session_runtime: Sending heartbeat ping seq=88",
+            "1797659488595 4 bonded_client::session_runtime: Heartbeat pong received: seq=88 rtt=111ms",
+            "1797659488596 4 Heartbeat pong received: rtt=111ms",
+            // Recovery-diagnosis events are kept, prefixed or not.
+            "1797659483237 4 bonded_client::session_runtime: Worker: path-set change removed=[0] added=[]",
+            "1797659484000 4 bonded_client::session_runtime: PathSupervisor: path 1 re-dial failed (dial timed out); next attempt in 10s",
+            "1797659485000 4 bonded_client::session_runtime: Heartbeat pong slow: seq=89 rtt=2181ms path_index=1",
+            "1797659486000 4 bonded_client::session_runtime: session summary: transports=1 active=0 pongs=30 rtt_min_ms=56 rtt_avg_ms=120 rtt_max_ms=258 outbound_pkts=10 outbound_bytes=5000 inbound_pkts=0 inbound_bytes=0",
+            "1797659487000 5 quinn_udp: sendmsg error: Os { code: 5 }",
+        ]
+        .join("\n");
+        let filtered = filter_diagnostics_noise(&log);
+        assert!(!filtered.contains("Sending heartbeat ping"));
+        assert!(!filtered.contains("Heartbeat pong received"));
+        assert!(filtered.contains("path-set change removed=[0]"));
+        assert!(filtered.contains("re-dial failed"));
+        assert!(filtered.contains("Heartbeat pong slow"));
+        assert!(filtered.contains("session summary"));
+        assert!(filtered.contains("sendmsg error"));
+        assert_eq!(filtered.lines().count(), 5);
     }
 }

@@ -1073,7 +1073,13 @@ impl SessionLoopSink for AndroidSessionSink {
             });
         }
         if let Some(rtt) = rtt_ms {
-            alog_info!("Heartbeat pong received: rtt={}ms", rtt);
+            // 4.126: no log line here — the worker already logs
+            // the pong (now at DEBUG, with slow pongs and a
+            // periodic summary at INFO), and this duplicate plain
+            // line escaped the diagnostics noise filter and
+            // flooded the log ring (866 of 1509 retained lines in
+            // one 2026-12-18 upload). The snapshot RTT below is
+            // the live value the UI reads.
             // Every path is pinged on the same tick, so the
             // transport this pong arrived on owns this RTT.
             update_snapshot(&self.snapshot, |session_snapshot| {

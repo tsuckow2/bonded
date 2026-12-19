@@ -93,7 +93,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use bonded_core::adaptive::{AdaptiveFlowTable, AdaptivePin};
 use bonded_core::config::{ClientConfig, SocketNetworkBindFn, SocketProtectFn};
 use bonded_core::heartbeat::{
-    is_idle, next_heartbeat_idle, standby_ping_due, IDLE_INTERVAL, STANDBY_PING_INTERVAL,
+    is_idle, next_heartbeat_idle, pong_silence_timeout, standby_ping_due, IDLE_INTERVAL,
+    STANDBY_PING_INTERVAL,
 };
 use bonded_core::session::{
     decode_observed_network, SessionFrame, SessionHeader, SessionState, FLAG_MULTIPATH_RECV,
@@ -119,6 +120,169 @@ use crate::{establish_transport_paths_with_observer, recv_batch, ClientTransport
 /// the FFI worker loop; the idle interval is
 /// [`IDLE_INTERVAL`] (60 s) from `bonded_core::heartbeat`.
 pub const HEARTBEAT_ACTIVE_INTERVAL: Duration = Duration::from_secs(10);
+
+/// A heartbeat pong slower than this logs at INFO immediately
+/// (4.126). Routine ping/pong lines are DEBUG — they flooded the
+/// diagnostics ring and evicted failure events — so RTT
+/// visibility comes from this slow-pong line plus the periodic
+/// [`SESSION_SUMMARY_INTERVAL`] summary. 1 s is ~5x a healthy
+/// cellular RTT and well under the degraded-leg RTTs seen
+/// 2026-12-18 (up to 2.18 s), so degradation is visible without
+/// per-pong spam.
+pub const SLOW_PONG_RTT_MS: u64 = 1000;
+
+/// Cadence of the INFO session summary (4.126): transports,
+/// active index, pong count + RTT min/avg/max over the window,
+/// and outbound/inbound user packet+byte deltas. One line per
+/// 5 minutes replaces ~90 ping/pong lines and, unlike them,
+/// shows whether user traffic is actually flowing in each
+/// direction — the 2026-12-18 episode (heartbeat alive, user
+/// traffic blackholed) was undiagnosable for lack of exactly
+/// this.
+pub const SESSION_SUMMARY_INTERVAL: Duration = Duration::from_secs(300);
+
+/// Data-plane blackhole watchdog (4.126): outbound user traffic
+/// flowing with zero inbound user traffic for this long, while
+/// heartbeat pongs still arrive, means the control plane is
+/// alive but the data plane is blackholed (2026-12-18: Wi-Fi
+/// path removed 21:51, cellular pongs continued q10 s at
+/// 56-258 ms, no user traffic passed, Tom disconnected manually
+/// ~5 min later; a fresh session recovered in ~1 s). The worker
+/// fails the session so the platform layer restarts it — the
+/// recovery Tom performed by hand. 60 s with at least
+/// [`DATA_PLANE_MIN_OUTBOUND_PKTS`] outbound packets is far
+/// outside any healthy pattern: even a pure upload draws TCP
+/// ACKs inbound, and DNS/UDP exchanges draw replies.
+pub const DATA_PLANE_BLACKHOLE_AFTER: Duration = Duration::from_secs(60);
+/// Minimum outbound user packets since the last inbound user
+/// packet before the watchdog can fire (see
+/// [`DATA_PLANE_BLACKHOLE_AFTER`]): a handful of background
+/// packets into a quiet period must not restart the session.
+pub const DATA_PLANE_MIN_OUTBOUND_PKTS: u64 = 20;
+/// The watchdog only fires while pongs are fresh (control plane
+/// proven alive); with no pongs either, pong-silence eviction is
+/// the mechanism that applies.
+pub const DATA_PLANE_PONG_FRESH_WITHIN: Duration = Duration::from_secs(30);
+
+/// Windowed pong RTT + user-traffic counters for the periodic
+/// session summary (4.126). Pure: the worker feeds events and
+/// drains the window on [`SESSION_SUMMARY_INTERVAL`].
+#[derive(Default)]
+pub struct SessionSummaryWindow {
+    pongs: u64,
+    rtt_min_ms: Option<u64>,
+    rtt_max_ms: u64,
+    rtt_sum_ms: u64,
+    rtt_count: u64,
+    outbound_pkts: u64,
+    outbound_bytes: u64,
+    inbound_pkts: u64,
+    inbound_bytes: u64,
+}
+
+impl SessionSummaryWindow {
+    pub fn note_pong(&mut self, rtt_ms: Option<u64>) {
+        self.pongs += 1;
+        if let Some(rtt) = rtt_ms {
+            self.rtt_min_ms = Some(self.rtt_min_ms.map_or(rtt, |min| min.min(rtt)));
+            self.rtt_max_ms = self.rtt_max_ms.max(rtt);
+            self.rtt_sum_ms += rtt;
+            self.rtt_count += 1;
+        }
+    }
+
+    pub fn note_outbound(&mut self, packet_len: u64) {
+        self.outbound_pkts += 1;
+        self.outbound_bytes += packet_len;
+    }
+
+    pub fn note_inbound(&mut self, packet_len: u64) {
+        self.inbound_pkts += 1;
+        self.inbound_bytes += packet_len;
+    }
+
+    /// Render the summary line and reset the window.
+    pub fn drain_line(&mut self, transports: usize, active_index: usize) -> String {
+        let (rtt_min, rtt_avg, rtt_max) = match self.rtt_min_ms {
+            Some(min) if self.pongs > 0 => (
+                min,
+                self.rtt_sum_ms / self.rtt_count.max(1),
+                self.rtt_max_ms,
+            ),
+            _ => (0, 0, 0),
+        };
+        let line = format!(
+            "session summary: transports={} active={} pongs={} rtt_min_ms={} rtt_avg_ms={} rtt_max_ms={} outbound_pkts={} outbound_bytes={} inbound_pkts={} inbound_bytes={}",
+            transports,
+            active_index,
+            self.pongs,
+            rtt_min,
+            rtt_avg,
+            rtt_max,
+            self.outbound_pkts,
+            self.outbound_bytes,
+            self.inbound_pkts,
+            self.inbound_bytes,
+        );
+        *self = Self::default();
+        line
+    }
+}
+
+/// Data-plane blackhole watchdog state (4.126). Pure: the worker
+/// feeds outbound/inbound user packets and pongs, and asks
+/// [`Self::blackholed`] on each heartbeat tick.
+pub struct DataPlaneWatchdog {
+    last_inbound_user: Instant,
+    outbound_since_inbound: u64,
+    last_pong: Option<Instant>,
+}
+
+impl DataPlaneWatchdog {
+    pub fn new(now: Instant) -> Self {
+        Self {
+            last_inbound_user: now,
+            outbound_since_inbound: 0,
+            last_pong: None,
+        }
+    }
+
+    pub fn note_outbound_user(&mut self) {
+        self.outbound_since_inbound += 1;
+    }
+
+    pub fn note_inbound_user(&mut self, now: Instant) {
+        self.last_inbound_user = now;
+        self.outbound_since_inbound = 0;
+    }
+
+    pub fn note_pong(&mut self, now: Instant) {
+        self.last_pong = Some(now);
+    }
+
+    /// True when user traffic is being sent, none has come back
+    /// for [`DATA_PLANE_BLACKHOLE_AFTER`], and pongs prove the
+    /// control plane is alive — the data plane is blackholed
+    /// and only a session restart recovers it.
+    pub fn blackholed(&self, now: Instant) -> bool {
+        self.outbound_since_inbound >= DATA_PLANE_MIN_OUTBOUND_PKTS
+            && now.duration_since(self.last_inbound_user) >= DATA_PLANE_BLACKHOLE_AFTER
+            && self
+                .last_pong
+                .map(|pong| now.duration_since(pong) <= DATA_PLANE_PONG_FRESH_WITHIN)
+                .unwrap_or(false)
+    }
+
+    /// Seconds since the last inbound user packet (for the
+    /// watchdog's log line).
+    pub fn inbound_silence_secs(&self, now: Instant) -> u64 {
+        now.duration_since(self.last_inbound_user).as_secs()
+    }
+
+    pub fn outbound_since_inbound(&self) -> u64 {
+        self.outbound_since_inbound
+    }
+}
 
 /// Desired battery-saver auto-pause set for one evaluation tick.
 /// Auto-pause parks cellular paths only while ALL of these hold:
@@ -2122,6 +2286,22 @@ impl<H: PlatformHooks> SessionRuntime<H> {
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut last_traffic = Instant::now();
         let mut last_transport_change = Instant::now();
+        // 4.126 logging/recovery state: the periodic session
+        // summary window, the data-plane blackhole watchdog, and
+        // per-transport last-pong times for pong-silence eviction
+        // (the Android worker previously had no silence eviction
+        // at all — only standby ping *send* failures — so a
+        // blackholed active path whose sends still succeeded was
+        // never retired; the Linux loop has had this since the
+        // pong-silence policy landed). Vec-index keyed, reseeded
+        // whenever the transport count changes (indices shift).
+        let mut summary_window = SessionSummaryWindow::default();
+        let mut last_summary = Instant::now();
+        let mut data_plane = DataPlaneWatchdog::new(Instant::now());
+        let mut last_pong_by_index: HashMap<usize, Instant> = (0..transports.len())
+            .map(|index| (index, Instant::now()))
+            .collect();
+        let mut last_pong_transport_count = transports.len();
         // Consume the immediate first tick so the first ping fires after 10s, not instantly.
         heartbeat.tick().await;
 
@@ -2348,8 +2528,8 @@ impl<H: PlatformHooks> SessionRuntime<H> {
                                 );
                             } else {
                                 tracing::info!(
-                                    "Worker: path-set change removed={:?} added={:?}",
-                                    removed, added
+                                    "Worker: path-set change removed={:?} added={:?} bind_addresses={:?}",
+                                    removed, added, bind_addresses
                                 );
                                 // Capture each removed path's
                                 // server-observed address before
@@ -3035,6 +3215,8 @@ impl<H: PlatformHooks> SessionRuntime<H> {
                             if sent {
                                 // Outbound user traffic resets the idle clock.
                                 last_traffic = Instant::now();
+                                summary_window.note_outbound(packet_len);
+                                data_plane.note_outbound_user();
                                 sink.note_outbound_sent(packet_len, &sent_indices);
                             } else {
                                 // Every candidate failed but other
@@ -3107,17 +3289,37 @@ impl<H: PlatformHooks> SessionRuntime<H> {
                                         .unwrap_or(0);
                                     let rtt_ms = last_ping_sent_ms
                                         .map(|sent| now_ms.saturating_sub(sent));
-                                    if let Some(rtt) = rtt_ms {
-                                        tracing::info!(
-                                            "Heartbeat pong received: seq={} rtt={}ms",
-                                            frame.header.sequence, rtt
-                                        );
-                                    } else {
-                                        tracing::info!(
-                                            "Heartbeat pong received: seq={}",
-                                            frame.header.sequence
-                                        );
+                                    // 4.126: routine pongs log at
+                                    // DEBUG (the Android subscriber
+                                    // is INFO+, so they leave the
+                                    // diagnostics ring entirely);
+                                    // RTT visibility is the slow-
+                                    // pong INFO line plus the
+                                    // periodic session summary.
+                                    match rtt_ms {
+                                        Some(rtt) if rtt >= SLOW_PONG_RTT_MS => {
+                                            tracing::info!(
+                                                "Heartbeat pong slow: seq={} rtt={}ms path_index={}",
+                                                frame.header.sequence, rtt, index
+                                            );
+                                        }
+                                        Some(rtt) => {
+                                            tracing::debug!(
+                                                "Heartbeat pong received: seq={} rtt={}ms",
+                                                frame.header.sequence, rtt
+                                            );
+                                        }
+                                        None => {
+                                            tracing::debug!(
+                                                "Heartbeat pong received: seq={}",
+                                                frame.header.sequence
+                                            );
+                                        }
                                     }
+                                    summary_window.note_pong(rtt_ms);
+                                    data_plane.note_pong(Instant::now());
+                                    last_pong_by_index
+                                        .insert(index, Instant::now());
                                     sink.note_pong(
                                         index, observed, asn_org, ptr_hostname, rtt_ms,
                                     );
@@ -3153,6 +3355,8 @@ impl<H: PlatformHooks> SessionRuntime<H> {
                                     if !delivered_to_tun {
                                         sink.queue_inbound(payload);
                                     }
+                                    summary_window.note_inbound(payload_len);
+                                    data_plane.note_inbound_user(Instant::now());
                                     sink.note_inbound_received(index, payload_len);
                                 }
                             }
@@ -3308,7 +3512,10 @@ impl<H: PlatformHooks> SessionRuntime<H> {
                         },
                         payload: Bytes::new(),
                     };
-                    tracing::info!("Sending heartbeat ping seq={}", ping_sequence);
+                    // 4.126: DEBUG, like the pong — routine
+                    // heartbeat lines flooded the diagnostics
+                    // ring and evicted failure events.
+                    tracing::debug!("Sending heartbeat ping seq={}", ping_sequence);
                     // While active, ping the active path every tick
                     // and each standby at the 60 s standby cadence
                     // (4.74), not every path every tick: the old
@@ -3489,12 +3696,148 @@ impl<H: PlatformHooks> SessionRuntime<H> {
                             );
                         }
                     }
+                    // 4.126 pong-silence eviction: a transport
+                    // whose PONGs have stopped for three ping
+                    // intervals is blackholed even if its sends
+                    // still succeed (the Linux loop's policy;
+                    // this worker previously only evicted
+                    // standbys on ping *send* failures, so a
+                    // silently dead active path was never
+                    // retired). The active path is judged
+                    // against its own cadence (30 s active /
+                    // 180 s idle); standbys against the 60 s
+                    // standby cadence (180 s) and only while the
+                    // heartbeat is active — idle standbys are
+                    // silent by design and the server reaps
+                    // them. Reseed on transport-count change
+                    // (vec indices shift) and when leaving the
+                    // idle cadence (standbys were not pinged).
+                    if transports.len() != last_pong_transport_count
+                        || outcome.heartbeat_period_changed
+                    {
+                        last_pong_by_index = (0..transports.len())
+                            .map(|index| (index, Instant::now()))
+                            .collect();
+                        last_pong_transport_count = transports.len();
+                    }
+                    let mut silent: Vec<usize> = Vec::new();
+                    for index in 0..transports.len() {
+                        let timeout = if index == active_index {
+                            pong_silence_timeout(outcome.heartbeat_period)
+                        } else if outcome.heartbeat_idle {
+                            continue;
+                        } else {
+                            pong_silence_timeout(STANDBY_PING_INTERVAL)
+                        };
+                        let is_silent = last_pong_by_index
+                            .get(&index)
+                            .map(|pong| now.duration_since(*pong) > timeout)
+                            .unwrap_or(false);
+                        if is_silent {
+                            tracing::warn!(
+                                "Worker: heartbeat timeout: no PONG on transport[{}] for {}s, dropping blackholed path",
+                                index,
+                                timeout.as_secs()
+                            );
+                            silent.push(index);
+                        }
+                    }
+                    // Descending order: removals leave lower
+                    // indices valid.
+                    silent.sort_unstable_by(|a, b| b.cmp(a));
+                    let mut evicted_any = false;
+                    let mut session_dead = false;
+                    for index in silent {
+                        if transports.len() == 1 {
+                            tracing::error!(
+                                "Worker: only one transport and it is pong-silent, cannot failover"
+                            );
+                            sink.set_error(
+                                "heartbeat timeout: no PONG from the only transport; restarting session"
+                                    .to_owned(),
+                            );
+                            session_dead = true;
+                            break;
+                        }
+                        if let Some(lost_path) = path_index_map.path_of(index) {
+                            let _ = runtime.note_path_lost(lost_path);
+                        }
+                        last_transport_change = Instant::now();
+                        let mut dead_transport = transports.remove(index);
+                        path_index_map.on_remove(index);
+                        if index < active_index {
+                            active_index -= 1;
+                        } else if index == active_index
+                            && active_index >= transports.len()
+                        {
+                            active_index = 0;
+                        }
+                        let _ = tokio::time::timeout(
+                            transport_close_timeout,
+                            dead_transport.close(),
+                        )
+                        .await;
+                        evicted_any = true;
+                    }
+                    if session_dead {
+                        break;
+                    }
+                    if evicted_any {
+                        sink.sync_transport_snapshot(&transports, active_index);
+                        sink.publish_path_stats(
+                            &transports,
+                            &path_index_slots(&path_index_map, transports.len()),
+                            active_index,
+                            &path_addresses.read().expect("path address map lock poisoned"),
+                        );
+                        if runtime
+                            .reevaluate_parking(
+                                is_idle(
+                                    last_traffic,
+                                    last_transport_change,
+                                    Instant::now(),
+                                ),
+                                &path_index_map.path_indexes(),
+                            )
+                            .auto_paused_changed
+                        {
+                            sink.sync_paused_flags(
+                                &paused_paths,
+                                runtime.auto_paused_paths(),
+                            );
+                        }
+                    }
+                    // 4.126 data-plane blackhole watchdog:
+                    // pongs alive but no inbound user traffic
+                    // while outbound flows — fail the session so
+                    // the platform layer restarts it (the
+                    // recovery that worked by hand 2026-12-18).
+                    if data_plane.blackholed(now) {
+                        tracing::error!(
+                            "Worker: data plane blackholed: {} outbound packets, no inbound user traffic for {}s, heartbeat pongs alive; restarting session",
+                            data_plane.outbound_since_inbound(),
+                            data_plane.inbound_silence_secs(now)
+                        );
+                        sink.set_error(
+                            "data plane blackholed (outbound flowing, no inbound, heartbeat alive); restarting session"
+                                .to_owned(),
+                        );
+                        break;
+                    }
+                    // 4.126 periodic session summary (INFO).
+                    if now.duration_since(last_summary) >= SESSION_SUMMARY_INTERVAL {
+                        last_summary = now;
+                        tracing::info!(
+                            "{}",
+                            summary_window.drain_line(transports.len(), active_index)
+                        );
+                    }
                 }
             }
         }
         // Session runtime (4.117 slice 4): stop the supervisor
         // task. The cancel token alone cannot stop it mid-dial
-        // (a dial deadline is 30 s), so shutdown() aborts the
+        // (a dial deadline is 15 s), so shutdown() aborts the
         // task; the worker thread is joined before a new session
         // starts, so no old supervisor can dial alongside the
         // new session's. Every loop exit is a `break` to here
@@ -4513,24 +4856,21 @@ mod tests {
     #[tokio::test]
     async fn lost_path_reaches_the_supervisor_through_the_runtime_channel() {
         // The runtime's note_path_lost reaches the supervisor
-        // task, which applies it to the shared state: the path
-        // becomes due after the 3 s first-retry delay — and no
-        // dial happens before that (shutdown aborts the task
-        // while it is still sleeping).
+        // task, which applies it to the shared state. Since
+        // 4.126 the first re-dial is due immediately, so the
+        // task dials at once; the test config's dial fails and
+        // the path backs off (10 s), so assert due-ness 30 s
+        // out rather than racing the dial itself.
         let now = t0();
         let mut runtime = test_runtime(now);
         assert!(runtime.spawn_supervisor(vec![0, 1], vec![0, 1], 7));
         runtime.note_path_lost(1);
         assert!(
-            poll_until(|| !runtime
-                .supervisor_due_paths(Instant::now() + Duration::from_secs(4))
-                .is_empty())
+            poll_until(|| runtime
+                .supervisor_due_paths(Instant::now() + Duration::from_secs(30))
+                == vec![1])
             .await,
-            "the lost path must become due after the first-retry delay"
-        );
-        assert_eq!(
-            runtime.supervisor_due_paths(Instant::now() + Duration::from_secs(4)),
-            vec![1]
+            "the lost path must reach the supervisor and be scheduled"
         );
         runtime.shutdown();
         // Abort needs the runtime to poll the task once more
@@ -6352,5 +6692,71 @@ mod tests {
         )
         .expect("a restart must start");
         handle2.stop();
+    }
+    #[test]
+    fn data_plane_watchdog_fires_only_on_sustained_outbound_without_inbound() {
+        // 4.126 episode shape: pongs alive, outbound flowing, no
+        // inbound user traffic for 60 s+.
+        let now = t0();
+        let mut watchdog = DataPlaneWatchdog::new(now);
+        for _ in 0..DATA_PLANE_MIN_OUTBOUND_PKTS {
+            watchdog.note_outbound_user();
+        }
+        watchdog.note_pong(now + Duration::from_secs(55));
+        assert!(
+            !watchdog.blackholed(now + Duration::from_secs(59)),
+            "59 s of inbound silence is not yet a blackhole"
+        );
+        assert!(watchdog.blackholed(now + Duration::from_secs(61)));
+        // An inbound packet clears it entirely.
+        watchdog.note_inbound_user(now + Duration::from_secs(61));
+        assert!(!watchdog.blackholed(now + Duration::from_secs(122)));
+        assert_eq!(watchdog.outbound_since_inbound(), 0);
+    }
+
+    #[test]
+    fn data_plane_watchdog_needs_outbound_volume_and_fresh_pongs() {
+        let now = t0();
+        // Too few outbound packets: a quiet period with a few
+        // background packets must not restart the session.
+        let mut quiet = DataPlaneWatchdog::new(now);
+        for _ in 0..(DATA_PLANE_MIN_OUTBOUND_PKTS - 1) {
+            quiet.note_outbound_user();
+        }
+        quiet.note_pong(now + Duration::from_secs(119));
+        assert!(!quiet.blackholed(now + Duration::from_secs(120)));
+        // No fresh pong: pong-silence eviction owns that failure,
+        // the watchdog stays out of it.
+        let mut no_pong = DataPlaneWatchdog::new(now);
+        for _ in 0..DATA_PLANE_MIN_OUTBOUND_PKTS {
+            no_pong.note_outbound_user();
+        }
+        assert!(!no_pong.blackholed(now + Duration::from_secs(120)));
+        no_pong.note_pong(now);
+        assert!(
+            !no_pong.blackholed(now + Duration::from_secs(120)),
+            "a 120 s-old pong is not fresh"
+        );
+    }
+
+    #[test]
+    fn session_summary_window_drains_and_resets() {
+        let mut window = SessionSummaryWindow::default();
+        window.note_pong(Some(50));
+        window.note_pong(Some(150));
+        window.note_pong(None);
+        window.note_outbound(1000);
+        window.note_outbound(500);
+        window.note_inbound(2000);
+        let line = window.drain_line(2, 1);
+        assert_eq!(
+            line,
+            "session summary: transports=2 active=1 pongs=3 rtt_min_ms=50 rtt_avg_ms=100 rtt_max_ms=150 outbound_pkts=2 outbound_bytes=1500 inbound_pkts=1 inbound_bytes=2000"
+        );
+        // The window reset: a second drain is all zeros.
+        let line = window.drain_line(1, 0);
+        assert!(line.contains("pongs=0"), "{line}");
+        assert!(line.contains("outbound_pkts=0"), "{line}");
+        assert!(line.contains("inbound_pkts=0"), "{line}");
     }
 }
