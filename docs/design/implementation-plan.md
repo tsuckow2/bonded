@@ -237,6 +237,8 @@ Build `bonded-core` with the foundational protocol pieces. Everything in this ph
 | 1.13 | Unit tests for transports and schedulers | completed | Added async NaiveTCP loopback exchange test and retained scheduler rotation coverage |
 
 
+| 4.129 | QS tile icon is the logo (Tom 2026-12-21 14:40 PST: "The quick tile logo is just a circle, make it the logo") | IN PROGRESS: BondedTileService manifest icon was @mipmap/ic_launcher (adaptive icon), which QS renders as a tinted monochrome silhouette collapsing to a plain circle. Fix: dedicated res/drawable/ic_qs_tile.xml vector with the Fat-trunk Converge mark geometry from ic_notification.xml (unchanged launcher/notification icons); manifest android:icon points at it and BondedTileService.refreshTile() sets tile.icon at runtime so already-placed tiles pick it up. Legibility: geometry rendered at 24dp and 96dp, three nodes converging to the trunk node clearly readable at tile size. |
+
 Acceptance gate:
 
 - Shared crates build successfully

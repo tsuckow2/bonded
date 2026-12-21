@@ -2,6 +2,7 @@ package com.bonded.bonded_app
 
 import android.content.ComponentName
 import android.content.Context
+import android.graphics.drawable.Icon
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 
@@ -38,6 +39,10 @@ class BondedTileService : TileService() {
                     else -> Tile.STATE_INACTIVE
                 }
         tile.label = "Bonded"
+        // Converge logo mark; the adaptive launcher icon renders as a
+        // plain tinted circle in the QS shade. Set at runtime as well as
+        // in the manifest so already-placed tiles pick it up on refresh.
+        tile.icon = Icon.createWithResource(this, R.drawable.ic_qs_tile)
         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
             tile.subtitle =
                     when (state) {
