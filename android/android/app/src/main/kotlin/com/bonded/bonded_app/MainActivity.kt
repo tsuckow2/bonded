@@ -757,6 +757,10 @@ class MainActivity : FlutterActivity() {
                                                     AppSettingsStore.showPtrHostname(
                                                             this@MainActivity
                                                     ),
+                                            "captivePortalAutoAccept" to
+                                                    AppSettingsStore.captivePortalAutoAccept(
+                                                            this@MainActivity
+                                                    ),
                                             "excludedAppPackages" to
                                                     AppSettingsStore.excludedAppPackages(
                                                             this@MainActivity
@@ -791,6 +795,18 @@ class MainActivity : FlutterActivity() {
                             }
                             (args?.get("showPtrHostname") as? Boolean)?.let {
                                 AppSettingsStore.setShowPtrHostname(this@MainActivity, it)
+                            }
+                            (args?.get("captivePortalAutoAccept") as? Boolean)?.let {
+                                AppSettingsStore.setCaptivePortalAutoAccept(
+                                        this@MainActivity,
+                                        it,
+                                )
+                                if (it) {
+                                    // A network may already be sitting
+                                    // captive; don't wait for the next
+                                    // capability flip.
+                                    BondedVpnService.rescanCaptivePortals()
+                                }
                             }
                             (args?.get("excludedAppPackages") as? List<*>)?.let { raw ->
                                 AppSettingsStore.setExcludedAppPackages(

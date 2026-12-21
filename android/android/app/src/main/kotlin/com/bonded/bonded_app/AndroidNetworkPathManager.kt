@@ -33,11 +33,24 @@ data class NetworkPathBinding(
         // flaps during every network join and gating on it would churn the
         // session.
         val validated: Boolean = true,
+        // NET_CAPABILITY_CAPTIVE_PORTAL at last resolution (plan
+        // 4.128): Android detected a sign-in page on this network.
+        // Recorded for the captive-portal handler and summaries.
+        // A captive flip alone must NOT notify the path set (the
+        // dialable set did not change, and every notify can restart
+        // the session downstream) — trackNetwork compares bindings
+        // with this field masked out for the notify decision.
+        val captivePortal: Boolean = false,
 )
 
 class AndroidNetworkPathManager(
         context: Context,
         private val onPathCountChanged: (Int) -> Unit,
+        // Fired when a tracked network newly reports
+        // NET_CAPABILITY_CAPTIVE_PORTAL (plan 4.128). Separate from
+        // onPathCountChanged: a captive flip is not a path-set
+        // change and must not restart the session.
+        private val onCaptivePortal: ((Network, NetworkPathBinding) -> Unit)? = null,
 ) {
     private val connectivityManager = context.getSystemService(ConnectivityManager::class.java)
 
@@ -135,6 +148,21 @@ class AndroidNetworkPathManager(
                     .mapNotNull { binding -> binding.bindAddress }
                     .distinct()
 
+    /** Current binding for [network], or null if untracked/lost. */
+    fun bindingFor(network: Network): NetworkPathBinding? = trackedNetworks[network]
+
+    /** True when [network] currently reports VALIDATED — the
+     * captive-portal handler's only success signal. */
+    fun isValidated(network: Network): Boolean =
+            trackedNetworks[network]?.validated == true
+
+    /** Snapshot of tracked networks currently flagged captive, for
+     * re-scans (session just came up, toggle just turned on). */
+    fun captiveNetworks(): List<Pair<Network, NetworkPathBinding>> =
+            trackedNetworks.entries
+                    .filter { it.value.captivePortal }
+                    .map { it.key to it.value }
+
     fun activePathSummaries(limit: Int = 4): List<String> {
         return trackedNetworks
                 .values
@@ -150,6 +178,7 @@ class AndroidNetworkPathManager(
                     val stateMarks = buildString {
                         if (binding.suspended) append("(suspended)")
                         if (!binding.validated) append("(unvalidated)")
+                        if (binding.captivePortal) append("(captive-portal)")
                     }
                     "$transportName:${binding.bindAddress ?: "<no-bind-address>"}$stateMarks"
                 }
@@ -336,6 +365,10 @@ class AndroidNetworkPathManager(
                 resolvedCapabilities.hasCapability(
                         NetworkCapabilities.NET_CAPABILITY_VALIDATED
                 )
+        val captivePortal =
+                resolvedCapabilities.hasCapability(
+                        NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL
+                )
 
         val binding =
                 NetworkPathBinding(
@@ -343,15 +376,29 @@ class AndroidNetworkPathManager(
                         bindAddress = resolveBindAddress(network),
                         suspended = suspended,
                         validated = validated,
+                        captivePortal = captivePortal,
                 )
         // Notify only on an actual change: capability callbacks fire for
         // many reasons that do not alter the path set, and every notify can
         // restart the session downstream. A suspension flip changes the
         // binding (and drops the address from activeBindAddresses), so it
         // still propagates as a path-set change with a restart + re-dial.
-        if (trackedNetworks[network] != binding) {
+        // A captive-portal flip (4.128) is masked out of the notify
+        // decision: the dialable set is unchanged, so it goes to the
+        // portal handler instead of the path-set plumbing. The
+        // validated flip that follows a successful accept still
+        // notifies, which re-dials the leg via the existing plumbing.
+        val previous = trackedNetworks[network]
+        if (previous != binding) {
             trackedNetworks[network] = binding
-            notifyPathCountChanged()
+            if (previous == null ||
+                            previous.copy(captivePortal = binding.captivePortal) != binding
+            ) {
+                notifyPathCountChanged()
+            }
+            if (binding.captivePortal && previous?.captivePortal != true) {
+                onCaptivePortal?.invoke(network, binding)
+            }
         }
     }
 

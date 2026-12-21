@@ -2936,6 +2936,31 @@ pub extern "system" fn Java_com_bonded_bonded_1app_BondedVpnService_nativeRefres
     send_path_control(PathControl::RefreshServerAddress { address }) as jni::sys::jboolean
 }
 
+/// Platform INFO line into the native log (plan 4.128): the Kotlin
+/// captive-portal handler records each attempt (portal host, action,
+/// validated/bail reason) so the diagnostics ring — which only tees
+/// the native log — carries it into field uploads. The message is
+/// length-capped and flattened to one line; callers must never pass
+/// page content or credentials.
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bonded_bonded_1app_BondedVpnService_nativeLogInfo(
+    mut env: jni::JNIEnv,
+    _obj: jni::objects::JObject,
+    message: jni::objects::JString,
+) {
+    let message: String = match env.get_string(&message) {
+        Ok(value) => value.into(),
+        Err(_) => return,
+    };
+    let flattened: String = message
+        .chars()
+        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+        .take(512)
+        .collect();
+    tracing::info!("{flattened}");
+}
+
 /// Network path-set update (an interface appeared or vanished):
 /// hands the live worker the current bind-address list so it can
 /// add/remove paths surgically instead of restarting the session.

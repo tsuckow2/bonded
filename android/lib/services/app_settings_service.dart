@@ -22,6 +22,12 @@ class AppSettings {
   /// network. Display-only: the server keeps sending the PTR.
   final bool showPtrHostname;
 
+  /// Captive-portal auto-accept (4.128 slice 1): automatically
+  /// accept simple Wi-Fi sign-in pages on a wanted path. Blanket
+  /// opt-in, default OFF. Pages asking for a password, room
+  /// number, or payment are never submitted.
+  final bool captivePortalAutoAccept;
+
   /// Traffic-mode rule table (4.51): default mode + per-domain/IP
   /// overrides. Serialized as one JSON blob in the same
   /// SharedPreferences store as the other settings — no second store.
@@ -35,6 +41,7 @@ class AppSettings {
     this.excludedAppPackages = const [],
     this.batterySaver = false,
     this.showPtrHostname = false,
+    this.captivePortalAutoAccept = false,
     this.trafficModeSettings = const TrafficModeSettings(),
   });
 
@@ -47,6 +54,7 @@ class AppSettings {
     List<String>? excludedAppPackages,
     bool? batterySaver,
     bool? showPtrHostname,
+    bool? captivePortalAutoAccept,
     TrafficModeSettings? trafficModeSettings,
   }) {
     return AppSettings(
@@ -59,6 +67,8 @@ class AppSettings {
       excludedAppPackages: excludedAppPackages ?? this.excludedAppPackages,
       batterySaver: batterySaver ?? this.batterySaver,
       showPtrHostname: showPtrHostname ?? this.showPtrHostname,
+      captivePortalAutoAccept:
+          captivePortalAutoAccept ?? this.captivePortalAutoAccept,
       trafficModeSettings: trafficModeSettings ?? this.trafficModeSettings,
     );
   }
@@ -75,17 +85,19 @@ class AppSettingsService {
       return AppSettings(
         autoConnectOnOpen: map?['autoConnectOnOpen'] == true,
         autoConnectOnBoot: map?['autoConnectOnBoot'] == true,
-        selectedServerId: (map?['selectedServerId'] as String?)?.isNotEmpty ==
-                true
+        selectedServerId:
+            (map?['selectedServerId'] as String?)?.isNotEmpty == true
             ? map!['selectedServerId'] as String
             : null,
         allowLocalTraffic: map?['allowLocalTraffic'] == true,
-        excludedAppPackages: (map?['excludedAppPackages'] as List?)
+        excludedAppPackages:
+            (map?['excludedAppPackages'] as List?)
                 ?.map((e) => e.toString())
                 .toList() ??
             const [],
         batterySaver: map?['batterySaver'] == true,
         showPtrHostname: map?['showPtrHostname'] == true,
+        captivePortalAutoAccept: map?['captivePortalAutoAccept'] == true,
         trafficModeSettings: _parseTrafficModeSettings(
           map?['trafficRulesJson'] as String?,
         ),
@@ -105,6 +117,7 @@ class AppSettingsService {
         'excludedAppPackages': settings.excludedAppPackages,
         'batterySaver': settings.batterySaver,
         'showPtrHostname': settings.showPtrHostname,
+        'captivePortalAutoAccept': settings.captivePortalAutoAccept,
         'trafficRulesJson': jsonEncode(settings.trafficModeSettings.toJson()),
       });
     } catch (_) {
@@ -125,9 +138,7 @@ class AppSettingsService {
         return TrafficModeSettings.fromJson(decoded);
       }
       if (decoded is Map) {
-        return TrafficModeSettings.fromJson(
-          Map<String, dynamic>.from(decoded),
-        );
+        return TrafficModeSettings.fromJson(Map<String, dynamic>.from(decoded));
       }
     } catch (_) {
       // Fall through to the default table.

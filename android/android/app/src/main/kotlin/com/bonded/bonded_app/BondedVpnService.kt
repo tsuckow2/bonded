@@ -3,6 +3,7 @@ package com.bonded.bonded_app
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -10,6 +11,7 @@ import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
+import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.VpnService
 import android.net.wifi.WifiManager
@@ -32,6 +34,10 @@ import java.net.Inet4Address
 import java.net.Inet6Address
 import java.net.InetAddress
 import java.util.ArrayDeque
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 import org.json.JSONArray
 import org.json.JSONObject
@@ -431,6 +437,16 @@ class BondedVpnService : VpnService() {
     private var inboundDrainThread: Thread? = null
     private var sessionMonitorThread: Thread? = null
     private var networkPathManager: AndroidNetworkPathManager? = null
+
+    /** Captive-portal auto-accept (plan 4.128 slice 1): single
+     * executor for attempts/retries/notification cancels, per-network
+     * attempt budget, in-flight/scheduled dedupe keys. Created
+     * lazily on first captive event; torn down on shutdown. */
+    private var captiveExecutor: ScheduledExecutorService? = null
+    private val captiveBudget = CaptiveAttemptBudget()
+    private val captiveInFlight = mutableSetOf<String>()
+    private val captiveRetryScheduled = mutableSetOf<String>()
+    private var captiveNotificationCancel: ScheduledFuture<*>? = null
     private var multicastLock: WifiManager.MulticastLock? = null
     private var peerDiscoveryWindow: PeerDiscoveryWindowScheduler? = null
     private var activeDeviceId: String? = null
@@ -781,6 +797,10 @@ class BondedVpnService : VpnService() {
         running = running || (vpnInterface != null)
         startPacketIoLoopIfNeeded()
         startSessionMonitorIfNeeded()
+        // A path may already be captive (the flip fired before the
+        // session was up and was gated out): re-scan now that the
+        // session wants its paths (4.128).
+        rescanCaptivePortals()
         emitEvent(
                 "started",
                 if (backgroundRunning) {
@@ -818,6 +838,13 @@ class BondedVpnService : VpnService() {
         peerShareEnabledForSession = false
         networkPathManager?.stop()
         networkPathManager = null
+        captiveExecutor?.shutdownNow()
+        captiveExecutor = null
+        synchronized(captiveInFlight) {
+            captiveInFlight.clear()
+            captiveRetryScheduled.clear()
+        }
+        cancelCaptiveNotification()
         lastNetworkBindingSignature = ""
         sessionStartupInProgress = false
         networkRebindInProgress = false
@@ -1582,6 +1609,10 @@ class BondedVpnService : VpnService() {
 
     private external fun nativeUpdateTrafficRules(trafficRulesJson: String): Boolean
 
+    /** INFO line into the native log/diagnostics ring (4.128:
+     * captive-portal attempt record). */
+    private external fun nativeLogInfo(message: String)
+
     private external fun nativeStopSession()
 
     private external fun nativePausePath(pathIndex: Int, paused: Boolean): Boolean
@@ -2151,19 +2182,247 @@ class BondedVpnService : VpnService() {
 
     private fun ensureNetworkPathManager(): AndroidNetworkPathManager {
         return networkPathManager
-                ?: AndroidNetworkPathManager(this) { count ->
-                val manager = networkPathManager
-                val bindAddresses = manager?.activeBindAddresses().orEmpty()
-                val summaries = manager?.activePathSummaries().orEmpty()
-                    setActiveNetworkPathCount(count)
-                setActiveNetworkBindings(bindAddresses, summaries)
-                emitEvent(
-                    "network_paths",
-                    "Active network paths: $count, bindAddresses=${JSONArray(bindAddresses).toString()}, summaries=${JSONArray(summaries).toString()}"
-                )
-                    handleNetworkPathChange(count)
-                }
+                ?: AndroidNetworkPathManager(
+                                this,
+                                onPathCountChanged = { count ->
+                                    val manager = networkPathManager
+                                    val bindAddresses =
+                                            manager?.activeBindAddresses().orEmpty()
+                                    val summaries =
+                                            manager?.activePathSummaries().orEmpty()
+                                    setActiveNetworkPathCount(count)
+                                    setActiveNetworkBindings(bindAddresses, summaries)
+                                    emitEvent(
+                                            "network_paths",
+                                            "Active network paths: $count, " +
+                                                    "bindAddresses=${JSONArray(bindAddresses)}" +
+                                                    ", summaries=${JSONArray(summaries)}"
+                                    )
+                                    handleNetworkPathChange(count)
+                                },
+                                onCaptivePortal = { network, binding ->
+                                    dispatchCaptivePortal(network, binding)
+                                },
+                        )
                         .also { manager -> networkPathManager = manager }
+    }
+
+    // ── Captive-portal auto-accept (plan 4.128 slice 1) ──────────
+
+    private fun captiveExecutor(): ScheduledExecutorService =
+            captiveExecutor
+                    ?: Executors.newSingleThreadScheduledExecutor { runnable ->
+                                Thread(runnable, "bonded-captive-portal").apply {
+                                    isDaemon = true
+                                }
+                            }
+                            .also { captiveExecutor = it }
+
+    private fun captiveKey(binding: NetworkPathBinding): String {
+        val transportName =
+                when (binding.transport) {
+                    NetworkCapabilities.TRANSPORT_WIFI -> "wifi"
+                    NetworkCapabilities.TRANSPORT_ETHERNET -> "ethernet"
+                    NetworkCapabilities.TRANSPORT_CELLULAR -> "cellular"
+                    else -> "other"
+                }
+        return "$transportName:${binding.bindAddress ?: "?"}"
+    }
+
+    /** Re-check every currently-captive tracked network (session
+     * just came up, or the opt-in toggle just turned on). */
+    fun rescanCaptivePortals() {
+        val manager = networkPathManager ?: return
+        for ((network, binding) in manager.captiveNetworks()) {
+            dispatchCaptivePortal(network, binding)
+        }
+    }
+
+    private fun dispatchCaptivePortal(network: Network, binding: NetworkPathBinding) {
+        if (shutdownInProgress) return
+        val key = captiveKey(binding)
+        synchronized(captiveInFlight) {
+            if (!captiveInFlight.add(key)) return
+        }
+        try {
+            captiveExecutor().execute {
+                try {
+                    runCaptiveAttempt(network, key)
+                } finally {
+                    synchronized(captiveInFlight) { captiveInFlight.remove(key) }
+                }
+            }
+        } catch (_: Exception) {
+            synchronized(captiveInFlight) { captiveInFlight.remove(key) }
+        }
+    }
+
+    private fun runCaptiveAttempt(network: Network, key: String) {
+        val manager = networkPathManager ?: return
+        val binding = manager.bindingFor(network) ?: return
+        val transport =
+                when (binding.transport) {
+                    NetworkCapabilities.TRANSPORT_WIFI -> CaptiveTransport.WIFI
+                    NetworkCapabilities.TRANSPORT_ETHERNET -> CaptiveTransport.ETHERNET
+                    NetworkCapabilities.TRANSPORT_CELLULAR -> CaptiveTransport.CELLULAR
+                    else -> CaptiveTransport.OTHER
+                }
+        val eligible =
+                captiveEligible(
+                        toggleOn = AppSettingsStore.captivePortalAutoAccept(this),
+                        sessionUp = running && vpnInterface != null && !shutdownInProgress,
+                        transport = transport,
+                        captive = binding.captivePortal,
+                        validated = binding.validated,
+                        wantedPath =
+                                binding.bindAddress != null &&
+                                        binding.bindAddress in manager.activeBindAddresses(),
+                        suspended = binding.suspended,
+                )
+        val handler =
+                CaptivePortalHandler(
+                        budget = captiveBudget,
+                        clockMs = { System.currentTimeMillis() },
+                        sleepMs = { Thread.sleep(it) },
+                        isValidated = { manager.isValidated(it) },
+                        fetchAndSubmit = { net: Network ->
+                            // Budget acquired and gates passed: we are
+                            // acting — post the transient notification.
+                            postCaptiveNotification(
+                                    "Accepting Wi-Fi sign-in\u2026",
+                                    timeoutAfterMs = CAPTIVE_ACTING_TIMEOUT_MS,
+                            )
+                            CaptivePortalFetcher(net).run()
+                        },
+                        logInfo = { message -> captiveLogInfo(message) },
+                        notifyAccepted = { /* outcome notification posted below */ },
+                )
+        val result = handler.onCaptive(network, key, eligible)
+        when (result) {
+            CaptiveHandlerResult.VALIDATED -> {
+                postCaptiveNotification(
+                        "Wi-Fi sign-in accepted",
+                        timeoutAfterMs = CAPTIVE_VALIDATED_LINGER_MS + 5_000L,
+                )
+                scheduleCaptiveNotificationCancel(CAPTIVE_VALIDATED_LINGER_MS)
+            }
+            CaptiveHandlerResult.BAILED,
+            CaptiveHandlerResult.SUBMITTED_NOT_VALIDATED -> {
+                postCaptiveNotification(
+                        "Wi-Fi sign-in needs you \u2014 Bonded didn't accept it",
+                        timeoutAfterMs = CAPTIVE_BAIL_LINGER_MS + 5_000L,
+                )
+                scheduleCaptiveNotificationCancel(CAPTIVE_BAIL_LINGER_MS)
+                scheduleCaptiveRetry(network, key)
+            }
+            CaptiveHandlerResult.BUDGET_DENIED -> {
+                // Spacing denial with budget left: the scheduled
+                // retry (if any) still owns the next attempt. If
+                // none is pending and budget remains, schedule one.
+                if (!captiveBudget.exhausted(key)) {
+                    scheduleCaptiveRetry(network, key)
+                }
+            }
+            CaptiveHandlerResult.NOT_ELIGIBLE -> {}
+        }
+    }
+
+    /** Next attempt in ~5 minutes if the network is still captive
+     * and budget remains (the handler re-checks every gate). */
+    private fun scheduleCaptiveRetry(network: Network, key: String) {
+        if (captiveBudget.exhausted(key) || shutdownInProgress) return
+        synchronized(captiveInFlight) {
+            if (!captiveRetryScheduled.add(key)) return
+        }
+        try {
+            captiveExecutor().schedule(
+                    {
+                        synchronized(captiveInFlight) { captiveRetryScheduled.remove(key) }
+                        val manager = networkPathManager
+                        val binding = manager?.bindingFor(network)
+                        if (manager != null && binding != null && binding.captivePortal) {
+                            dispatchCaptivePortal(network, binding)
+                        }
+                    },
+                    CAPTIVE_RETRY_DELAY_MS,
+                    TimeUnit.MILLISECONDS,
+            )
+        } catch (_: Exception) {
+            synchronized(captiveInFlight) { captiveRetryScheduled.remove(key) }
+        }
+    }
+
+    /** INFO log: logcat plus the native diagnostics ring (via
+     * [nativeLogInfo]) so field uploads carry the attempt record.
+     * Never page content — host, action label, reason only. */
+    private fun captiveLogInfo(message: String) {
+        android.util.Log.i("BondedVPN", message)
+        try {
+            nativeLogInfo(message)
+        } catch (_: UnsatisfiedLinkError) {}
+    }
+
+    /**
+     * Transient captive-portal notification (fixed ID, updated in
+     * place, always cancelled programmatically after a short
+     * linger; setTimeoutAfter is the crash-stranding backstop).
+     * The INFO log is the durable record. Silently log-only when
+     * POST_NOTIFICATIONS is not granted — no permission prompt.
+     */
+    private fun postCaptiveNotification(text: String, timeoutAfterMs: Long) {
+        if (Build.VERSION.SDK_INT >= 33 &&
+                        checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
+                                PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
+        try {
+            ensureNotificationChannel()
+            val tapIntent =
+                    PendingIntent.getActivity(
+                            this,
+                            0,
+                            Intent(this, MainActivity::class.java),
+                            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+                    )
+            val notification =
+                    NotificationCompat.Builder(this, NOTIFICATION_CHANNEL_ID)
+                            .setContentTitle("Bonded")
+                            .setContentText(text)
+                            .setSmallIcon(R.drawable.ic_notification)
+                            .setOngoing(false)
+                            .setAutoCancel(true)
+                            .setContentIntent(tapIntent)
+                            .setTimeoutAfter(timeoutAfterMs)
+                            .build()
+            getSystemService(NotificationManager::class.java)
+                    ?.notify(CAPTIVE_NOTIFICATION_ID, notification)
+        } catch (e: Exception) {
+            android.util.Log.w("BondedVPN", "captive notification failed: ${e.message}")
+        }
+    }
+
+    private fun scheduleCaptiveNotificationCancel(delayMs: Long) {
+        captiveNotificationCancel?.cancel(false)
+        captiveNotificationCancel =
+                try {
+                    captiveExecutor().schedule(
+                            { cancelCaptiveNotification() },
+                            delayMs,
+                            TimeUnit.MILLISECONDS,
+                    )
+                } catch (_: Exception) {
+                    null
+                }
+    }
+
+    private fun cancelCaptiveNotification() {
+        captiveNotificationCancel?.cancel(false)
+        captiveNotificationCancel = null
+        try {
+            getSystemService(NotificationManager::class.java)
+                    ?.cancel(CAPTIVE_NOTIFICATION_ID)
+        } catch (_: Exception) {}
     }
 
     private fun handleNetworkPathChange(count: Int) {
@@ -2306,6 +2565,11 @@ class BondedVpnService : VpnService() {
         private const val EXTRA_RUN_IN_BACKGROUND = "run_in_background"
         private const val NOTIFICATION_CHANNEL_ID = "bonded_vpn_background"
         private const val NOTIFICATION_ID = 1001
+        private const val CAPTIVE_NOTIFICATION_ID = 1002
+        private const val CAPTIVE_RETRY_DELAY_MS = 5 * 60_000L
+        private const val CAPTIVE_ACTING_TIMEOUT_MS = 90_000L
+        private const val CAPTIVE_VALIDATED_LINGER_MS = 5_000L
+        private const val CAPTIVE_BAIL_LINGER_MS = 20_000L
         private const val INBOUND_IDLE_SLEEP_MS = 1L
         private const val OUTBOUND_POLL_TIMEOUT_MS = 1000
         private const val MAX_PENDING_OUTBOUND_PACKETS = 256
@@ -2440,6 +2704,13 @@ class BondedVpnService : VpnService() {
         }
 
         fun isBackgroundRunning(): Boolean = running && backgroundRunning
+
+        /** Captive-portal re-scan (4.128): the opt-in toggle just
+         * turned on and a network may already be sitting captive.
+         * No-op when no session is running. */
+        fun rescanCaptivePortals() {
+            activeInstance?.rescanCaptivePortals()
+        }
 
         fun protectDatagramSocketForDebug(socket: DatagramSocket): Boolean {
             val service = activeInstance ?: return false

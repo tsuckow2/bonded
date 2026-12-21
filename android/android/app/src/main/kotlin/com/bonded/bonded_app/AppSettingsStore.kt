@@ -20,6 +20,7 @@ object AppSettingsStore {
     private const val KEY_BATTERY_SAVER = "battery_saver"
     private const val KEY_TRAFFIC_RULES_JSON = "traffic_rules_json"
     private const val KEY_SHOW_PTR_HOSTNAME = "show_ptr_hostname"
+    private const val KEY_CAPTIVE_PORTAL_AUTO_ACCEPT = "captive_portal_auto_accept"
 
     private fun prefs(context: Context) =
             context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -107,6 +108,20 @@ object AppSettingsStore {
 
     fun setShowPtrHostname(context: Context, value: Boolean) {
         prefs(context).edit().putBoolean(KEY_SHOW_PTR_HOSTNAME, value).apply()
+    }
+
+    /**
+     * Captive-portal auto-accept (plan 4.128 slice 1): when ON,
+     * simple Wi-Fi sign-in pages on a wanted path are accepted
+     * automatically (one-click terms only; pages asking for a
+     * password, room number, or payment are never submitted).
+     * Blanket opt-in, default OFF.
+     */
+    fun captivePortalAutoAccept(context: Context): Boolean =
+            prefs(context).getBoolean(KEY_CAPTIVE_PORTAL_AUTO_ACCEPT, false)
+
+    fun setCaptivePortalAutoAccept(context: Context, value: Boolean) {
+        prefs(context).edit().putBoolean(KEY_CAPTIVE_PORTAL_AUTO_ACCEPT, value).apply()
     }
 
     /** The record the main screen's dropdown has selected, falling back to

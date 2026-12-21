@@ -86,8 +86,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ),
             value: _settings.autoConnectOnOpen,
             onChanged: _settingsLoaded
-                ? (value) =>
-                      _save(_settings.copyWith(autoConnectOnOpen: value))
+                ? (value) => _save(_settings.copyWith(autoConnectOnOpen: value))
                 : null,
           ),
           SwitchListTile(
@@ -99,8 +98,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ),
             value: _settings.autoConnectOnBoot,
             onChanged: _settingsLoaded
-                ? (value) =>
-                      _save(_settings.copyWith(autoConnectOnBoot: value))
+                ? (value) => _save(_settings.copyWith(autoConnectOnBoot: value))
                 : null,
           ),
           const Divider(),
@@ -119,8 +117,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ),
             value: _settings.allowLocalTraffic,
             onChanged: _settingsLoaded
-                ? (value) =>
-                      _save(_settings.copyWith(allowLocalTraffic: value))
+                ? (value) => _save(_settings.copyWith(allowLocalTraffic: value))
                 : null,
           ),
           SwitchListTile(
@@ -134,8 +131,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ),
             value: _settings.batterySaver,
             onChanged: _settingsLoaded
-                ? (value) =>
-                      _save(_settings.copyWith(batterySaver: value))
+                ? (value) => _save(_settings.copyWith(batterySaver: value))
                 : null,
           ),
           ListTile(
@@ -155,15 +151,36 @@ class _SettingsScreenState extends State<SettingsScreen> {
           ),
           ListTile(
             title: const Text('Traffic modes & rules'),
-            subtitle: Text(
-              _trafficModeSummary(_settings),
-            ),
+            subtitle: Text(_trafficModeSummary(_settings)),
             trailing: const Icon(Icons.arrow_forward),
             onTap: _settingsLoaded
                 ? () async {
                     await Navigator.of(context).pushNamed('/traffic-rules');
                     if (mounted) _loadSettings();
                   }
+                : null,
+          ),
+          const Divider(),
+          const ListTile(
+            title: Text(
+              'Wi-Fi sign-in pages',
+              style: TextStyle(fontWeight: FontWeight.w700),
+            ),
+          ),
+          SwitchListTile(
+            title: const Text('Accept simple sign-in pages automatically'),
+            subtitle: const Text(
+              'When a Wi-Fi network shows a simple sign-in page, '
+              'Bonded accepts it for you so the connection can be '
+              'used. This accepts the network\'s terms on your '
+              'behalf. Pages asking for a password, room number, '
+              'or payment are never submitted — those still need '
+              'you. Off unless you turn it on.',
+            ),
+            value: _settings.captivePortalAutoAccept,
+            onChanged: _settingsLoaded
+                ? (value) =>
+                      _save(_settings.copyWith(captivePortalAutoAccept: value))
                 : null,
           ),
           const Divider(),
@@ -182,8 +199,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ),
             value: _settings.showPtrHostname,
             onChanged: _settingsLoaded
-                ? (value) =>
-                      _save(_settings.copyWith(showPtrHostname: value))
+                ? (value) => _save(_settings.copyWith(showPtrHostname: value))
                 : null,
           ),
           const Divider(),
@@ -199,8 +215,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
               showAboutDialog(
                 context: context,
                 applicationName: 'Bonded VPN',
-                applicationVersion:
-                    _versionLabel.isEmpty ? null : _versionLabel,
+                applicationVersion: _versionLabel.isEmpty
+                    ? null
+                    : _versionLabel,
                 children: [
                   const Text(
                     'Bonded is a secure VPN solution with multi-path support.',

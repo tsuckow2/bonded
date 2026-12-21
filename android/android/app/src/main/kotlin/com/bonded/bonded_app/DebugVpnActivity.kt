@@ -431,7 +431,11 @@ class DebugVpnActivity : Activity() {
             val message = intent.getStringExtra(EXTRA_MESSAGE) ?: "bonded-tcp-probe"
 
             thread(name = "debug-tcp-connect-network", isDaemon = true) {
-                val manager = AndroidNetworkPathManager(applicationContext) {}
+                val manager =
+                        AndroidNetworkPathManager(
+                                applicationContext,
+                                onPathCountChanged = {},
+                        )
                 try {
                     manager.start()
                     manager.connectTcpViaTrackedNetwork(bindIp, targetIp, port, timeoutMs).use { socket ->
