@@ -28,6 +28,14 @@ class AppSettings {
   /// number, or payment are never submitted.
   final bool captivePortalAutoAccept;
 
+  /// Captive-portal bail capture (4.128 slice 2): when a sign-in
+  /// page can't be accepted automatically, include a redacted copy
+  /// of the page in diagnostic logs to improve detection. Separate
+  /// opt-in from auto-accept and from diagnostics upload, default
+  /// OFF; capture also requires diagnostics upload enabled for the
+  /// active record.
+  final bool captivePortalCapture;
+
   /// Traffic-mode rule table (4.51): default mode + per-domain/IP
   /// overrides. Serialized as one JSON blob in the same
   /// SharedPreferences store as the other settings — no second store.
@@ -42,6 +50,7 @@ class AppSettings {
     this.batterySaver = false,
     this.showPtrHostname = false,
     this.captivePortalAutoAccept = false,
+    this.captivePortalCapture = false,
     this.trafficModeSettings = const TrafficModeSettings(),
   });
 
@@ -55,6 +64,7 @@ class AppSettings {
     bool? batterySaver,
     bool? showPtrHostname,
     bool? captivePortalAutoAccept,
+    bool? captivePortalCapture,
     TrafficModeSettings? trafficModeSettings,
   }) {
     return AppSettings(
@@ -69,6 +79,7 @@ class AppSettings {
       showPtrHostname: showPtrHostname ?? this.showPtrHostname,
       captivePortalAutoAccept:
           captivePortalAutoAccept ?? this.captivePortalAutoAccept,
+      captivePortalCapture: captivePortalCapture ?? this.captivePortalCapture,
       trafficModeSettings: trafficModeSettings ?? this.trafficModeSettings,
     );
   }
@@ -98,6 +109,7 @@ class AppSettingsService {
         batterySaver: map?['batterySaver'] == true,
         showPtrHostname: map?['showPtrHostname'] == true,
         captivePortalAutoAccept: map?['captivePortalAutoAccept'] == true,
+        captivePortalCapture: map?['captivePortalCapture'] == true,
         trafficModeSettings: _parseTrafficModeSettings(
           map?['trafficRulesJson'] as String?,
         ),
@@ -118,6 +130,7 @@ class AppSettingsService {
         'batterySaver': settings.batterySaver,
         'showPtrHostname': settings.showPtrHostname,
         'captivePortalAutoAccept': settings.captivePortalAutoAccept,
+        'captivePortalCapture': settings.captivePortalCapture,
         'trafficRulesJson': jsonEncode(settings.trafficModeSettings.toJson()),
       });
     } catch (_) {

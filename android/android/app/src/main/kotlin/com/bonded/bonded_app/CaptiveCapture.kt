@@ -1,0 +1,534 @@
+package com.bonded.bonded_app
+
+import java.net.URL
+
+/**
+ * Captive-portal bail page capture, slice 2 (plan 4.128).
+ *
+ * When an auto-accept attempt does not complete (classifier bail or
+ * submitted-but-never-validated), a redacted copy of the portal page
+ * can ride the diagnostics log so detection can be improved from
+ * real pages. This is a separate opt-in from auto-accept and from
+ * diagnostics upload, default OFF, and capture fires only when all
+ * three gates hold (see [captiveCaptureAllowed]):
+ *
+ *  (a) an auto-accept attempt ran and did not complete,
+ *  (b) diagnostics upload is enabled for the active record,
+ *  (c) the capture toggle is on.
+ *
+ * Redaction is a pure function ([redactCaptivePage]) applied before
+ * anything is stored or logged, biased to over-redact: a miss is a
+ * privacy bug, an over-redacted class name is not. Rules:
+ *
+ *  - every input/button/option `value` stripped (hidden tokens and
+ *    pre-filled room/name/email alike); name/type kept;
+ *  - URL query strings and fragments stripped everywhere (href,
+ *    action, src, redirect chain, URLs in text); scheme+host+path
+ *    kept, userinfo dropped, javascript:/data:/mailto: URLs dropped;
+ *  - cookie values never captured (names only); Cookie/Set-Cookie
+ *    header text in a page has its values stripped;
+ *  - MAC addresses, IPv4/IPv6 addresses, and email addresses
+ *    replaced;
+ *  - long token-like strings replaced: alphanumeric/base64 runs of
+ *    16+ chars, hyphen/underscore-joined runs of 16+ chars carrying
+ *    a digit or mixed case, JWTs, UUIDs, percent-encoded runs, and
+ *    sensitive `key=value` assignments (token/session/password/...);
+ *  - script and style bodies stripped (they can embed tokens and
+ *    identifiers), tags kept with redacted attributes; event
+ *    handlers, inline style, srcdoc, srcset, and data-* values
+ *    stripped; textarea/option bodies (pre-filled values) stripped;
+ *    HTML comments stripped;
+ *  - size-capped after redaction with a truncation marker.
+ *
+ * Transport: the diagnostics upload envelope is a single `log_text`
+ * field tail-capped at 512 KiB — there is no attachment mechanism —
+ * so the capture rides the diagnostics ring as a delimited block,
+ * capped at [CAPTIVE_CAPTURE_MAX_BYTES] (32 KiB) of page so one
+ * capture cannot evict the rest of the ring/upload. Logcat only
+ * ever gets a one-line summary, never the capture itself.
+ */
+
+/** Page cap for one capture, after redaction. Ring-only transport
+ * (see above): 32 KiB is ~6% of the 512 KiB upload tail cap. */
+internal const val CAPTIVE_CAPTURE_MAX_BYTES = 32 * 1024
+
+internal const val CAPTIVE_CAPTURE_TRUNCATION_MARKER =
+        "\n[truncated: redacted capture capped at $CAPTIVE_CAPTURE_MAX_BYTES bytes]\n"
+
+/** The portal page as fetched, before any redaction. Held in memory
+ * only for the attempt; never logged raw. [cookieNames] carries
+ * names only — cookie values are never captured. */
+internal data class CaptivePageSnapshot(
+        val html: String,
+        val pageUrl: String,
+        val redirectChain: List<String> = emptyList(),
+        val cookieNames: List<String> = emptyList(),
+)
+
+/** The two user-controlled capture gates, read fresh at capture
+ * time. Both default OFF. */
+internal data class CaptiveCaptureConsent(
+        val diagnosticsUploadEnabled: Boolean = false,
+        val captureToggleOn: Boolean = false,
+)
+
+/** Capture gate: all three conditions, no exceptions. Gate (a) is
+ * the attempt outcome itself — the handler only reaches a capture
+ * call site on bail or submitted-but-never-validated — and is
+ * spelled out here so the matrix is testable in one place. */
+internal fun captiveCaptureAllowed(
+        attemptDidNotComplete: Boolean,
+        diagnosticsUploadEnabled: Boolean,
+        captureToggleOn: Boolean,
+): Boolean = attemptDidNotComplete && diagnosticsUploadEnabled && captureToggleOn
+
+private const val REDACTED = "[redacted]"
+
+private val URL_ATTRS =
+        setOf(
+                "href", "action", "src", "poster", "background", "formaction",
+                "cite", "data", "longdesc", "manifest", "codebase", "dynsrc",
+                "lowsrc", "xlink:href", "usemap", "profile", "xmlns",
+        )
+
+/**
+ * Strip a URL to scheme+host+path: query, fragment, and userinfo
+ * dropped; javascript:/data:/vbscript:/mailto:/tel: URLs (which can
+ * embed arbitrary payloads or an email address) dropped whole. The
+ * remainder still passes secret redaction (an IP-literal host or a
+ * token-like path segment must not survive).
+ */
+internal fun stripUrlQueryAndFragment(rawUrl: String): String {
+    val url = decodeEntities(rawUrl).trim()
+    if (url.isEmpty()) return url
+    val lower = url.lowercase()
+    if (lower.startsWith("javascript:") || lower.startsWith("data:") ||
+                    lower.startsWith("vbscript:") || lower.startsWith("mailto:") ||
+                    lower.startsWith("tel:")
+    ) {
+        return REDACTED
+    }
+    var end = url.length
+    val queryAt = url.indexOf('?')
+    if (queryAt >= 0) end = minOf(end, queryAt)
+    val fragmentAt = url.indexOf('#')
+    if (fragmentAt >= 0) end = minOf(end, fragmentAt)
+    var stripped = url.substring(0, end)
+    // Drop userinfo: scheme://user:pass@host -> scheme://host, and
+    // the protocol-relative //user:pass@host form.
+    val authorityStart =
+            when {
+                stripped.contains("://") -> stripped.indexOf("://") + 3
+                stripped.startsWith("//") -> 2
+                else -> -1
+            }
+    if (authorityStart >= 0) {
+        val authorityEnd =
+                stripped.indexOf('/', authorityStart).let { if (it < 0) stripped.length else it }
+        val authority = stripped.substring(authorityStart, authorityEnd)
+        val at = authority.lastIndexOf('@')
+        if (at >= 0) {
+            stripped =
+                    stripped.substring(0, authorityStart) +
+                            authority.substring(at + 1) +
+                            stripped.substring(authorityEnd)
+        }
+    }
+    return redactSecrets(stripped, stripUrls = false)
+}
+
+/** Secret-pattern redaction for text and attribute values. Order
+ * matters: structured headers/assignments first, then addresses,
+ * then generic token runs. */
+internal fun redactSecrets(text: String, stripUrls: Boolean = true): String {
+    var out = text
+    // Cookie / Set-Cookie header text: keep names, strip values.
+    out =
+            Regex("""(?i)\b(set-cookie|cookie)(\s*:\s*)([^\r\n<]+)""").replace(out) { match ->
+                val names =
+                        match.groupValues[3].split(';').mapNotNull { part ->
+                            val name = part.trim().substringBefore('=').trim()
+                            name.takeIf { it.isNotEmpty() && it.length <= 64 }
+                        }
+                val rendered =
+                        if (names.isEmpty()) {
+                            REDACTED
+                        } else {
+                            names.joinToString("; ") { "$it=$REDACTED" }
+                        }
+                "${match.groupValues[1]}${match.groupValues[2]}$rendered"
+            }
+    // Authorization headers, any scheme.
+    out =
+            Regex("""(?i)\b(authorization)(\s*:\s*)\S+(?:\s+\S+)?""")
+                    .replace(out, "$1$2$REDACTED")
+    // Sensitive key=value / key: value assignments.
+    out =
+            Regex(
+                            """(?i)\b(password|passwd|pwd|secret|token|access[_-]?token|refresh[_-]?token|id[_-]?token|session(?:id)?|sid|csrf|xsrf|api[_-]?key|auth|credential|private[_-]?key|mac(?:[_-]?address)?|device[_-]?id|client[_-]?id|user[_-]?id|username|e-?mail|room|guest|last[_-]?name|surname|phone)(\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s&;<>]+)"""
+                    )
+                    .replace(out, "$1$2$REDACTED")
+    // Room/unit numbers in prose ("your room: 412").
+    out =
+            Regex("""(?i)\b(room|unit)(\s*(?:#|number|no\.?)?\s*[:#]?\s*)\d{1,6}\b""")
+                    .replace(out, "$1$2$REDACTED")
+    // JWTs and UUIDs (their dot/hyphen segments can each be short).
+    out =
+            Regex("""\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b""")
+                    .replace(out, REDACTED)
+    out =
+            Regex(
+                            """\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"""
+                    )
+                    .replace(out, REDACTED)
+    // Email addresses.
+    out =
+            Regex("""\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b""")
+                    .replace(out, REDACTED)
+    // MAC addresses: colon, hyphen, Cisco dot, and bare 12-hex with
+    // at least one digit and one a-f letter.
+    out =
+            Regex("""\b(?:[0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}\b""").replace(out, REDACTED)
+    out =
+            Regex("""\b(?:[0-9a-fA-F]{4}\.){2}[0-9a-fA-F]{4}\b""").replace(out, REDACTED)
+    out =
+            Regex("""\b(?=[0-9a-fA-F]*\d)(?=[0-9a-fA-F]*[a-fA-F])[0-9a-fA-F]{12}\b""")
+                    .replace(out, REDACTED)
+    // IPv6: full form, and any form containing "::" (a bare
+    // colon-group run without "::" and fewer than 8 groups is a
+    // time or a MAC, handled above / left alone).
+    out =
+            Regex("""\b(?:[0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}\b""")
+                    .replace(out, REDACTED)
+    out =
+            Regex(
+                            """\b(?:[0-9a-fA-F]{1,4}:){1,7}:(?:[0-9a-fA-F]{1,4}(?::[0-9a-fA-F]{1,4})*)?(?:%[A-Za-z0-9]+)?\b"""
+                    )
+                    .replace(out, REDACTED)
+    out =
+            Regex("""::(?:[0-9a-fA-F]{1,4}(?::[0-9a-fA-F]{1,4})*)?(?:%[A-Za-z0-9]+)?\b""")
+                    .replace(out, REDACTED)
+    // IPv4 (with optional CIDR suffix). Version strings like
+    // 1.2.3.4 are redacted too — over-redaction is the safe side.
+    out = Regex("""\b\d{1,3}(?:\.\d{1,3}){3}(?:/\d{1,2})?\b""").replace(out, REDACTED)
+    // URLs in text: query/fragment/userinfo stripped. (Skipped
+    // when called from stripUrlQueryAndFragment itself.)
+    if (stripUrls) {
+        out =
+                Regex("""(?i)\bhttps?://[^\s"'<>]+""").replace(out) { match ->
+                    stripUrlQueryAndFragment(match.value)
+                }
+    }
+    // Relative URLs in text/attribute values: query stripped.
+    out = Regex("""(/[A-Za-z0-9._~/-]*)\?[^\s"'<>]*""").replace(out, "$1")
+    // Percent-encoded runs.
+    out = Regex("""(?:%[0-9a-fA-F]{2}){6,}""").replace(out, REDACTED)
+    // Hyphen/underscore-joined token runs (base64url, snake-case
+    // tokens): 16+ chars carrying a digit or mixed case. Plain
+    // lowercase kebab-case class names survive.
+    out =
+            Regex("""[A-Za-z0-9]+(?:[-_]+[A-Za-z0-9]+)+""").replace(out) { match ->
+                val value = match.value
+                val tokenLike =
+                        value.length >= 16 &&
+                                (value.any { it.isDigit() } ||
+                                        (value.any { it.isUpperCase() } &&
+                                                value.any { it.isLowerCase() }))
+                if (tokenLike) REDACTED else value
+            }
+    // Alphanumeric / standard-base64 runs of 16+ chars (hex tokens,
+    // session ids, long digit runs). Long plain words are redacted
+    // too — the spec's bias is to over-redact.
+    out = Regex("""[A-Za-z0-9+/]{16,}={0,2}""").replace(out, REDACTED)
+    return out
+}
+
+private val TAG_PARSE_REGEX =
+        Regex("""<(/?)([a-zA-Z][a-zA-Z0-9:-]*)((?:\s+(?:[^<>"']|"[^"]*"|'[^']*')*?)?)(/?)>""")
+private val ATTR_PARSE_REGEX =
+        Regex("""([a-zA-Z_:][a-zA-Z0-9_:.-]*)(\s*=\s*("[^"]*"|'[^']*'|[^\s"'`=<>]+))?""")
+
+private fun escapeAttrValue(value: String): String =
+        value.replace("&", "&amp;")
+                .replace("<", "&lt;")
+                .replace(">", "&gt;")
+                .replace("\"", "&quot;")
+
+private fun redactAttrValue(
+        tag: String,
+        attr: String,
+        rawValue: String,
+        siblingAttrs: Map<String, String>,
+): String {
+    val value = decodeEntities(rawValue)
+    return when {
+        // Event handlers are JS: can embed anything.
+        attr.length > 2 && attr.startsWith("on") -> REDACTED
+        attr == "style" || attr == "srcdoc" || attr == "srcset" ||
+                attr == "imagesrcset" -> REDACTED
+        attr.startsWith("data-") -> REDACTED
+        // ALL form values stripped, hidden and pre-filled alike.
+        attr == "value" && (tag == "input" || tag == "button" || tag == "option") -> ""
+        tag == "meta" && attr == "content" -> {
+            val metaName =
+                    (siblingAttrs["name"] ?: siblingAttrs["http-equiv"] ?: "")
+                            .lowercase()
+            if (Regex("token|csrf|xsrf|session|auth|secret|key").containsMatchIn(metaName)) {
+                REDACTED
+            } else {
+                redactSecrets(value)
+            }
+        }
+        attr == "ping" ->
+                value.split(Regex("\\s+"))
+                        .filter { it.isNotEmpty() }
+                        .joinToString(" ") { stripUrlQueryAndFragment(it) }
+        attr in URL_ATTRS ||
+                attr.endsWith(":href") || attr.endsWith(":action") ||
+                attr.endsWith(":src") -> stripUrlQueryAndFragment(value)
+        else -> redactSecrets(value)
+    }
+}
+
+private fun redactTags(html: String): String =
+        TAG_PARSE_REGEX.replace(html) { match ->
+            val closing = match.groupValues[1]
+            val tag = match.groupValues[2].lowercase()
+            val rawAttrs = match.groupValues[3]
+            val selfClosing = match.groupValues[4]
+            if (closing == "/") {
+                return@replace "</$tag>"
+            }
+            val parsed =
+                    ATTR_PARSE_REGEX.findAll(rawAttrs).map { attrMatch ->
+                        val name = attrMatch.groupValues[1].lowercase()
+                        val rawValue =
+                                attrMatch.groupValues[3].let { quoted ->
+                                    when {
+                                        quoted.length >= 2 &&
+                                                (quoted.first() == '"' ||
+                                                        quoted.first() == '\'') ->
+                                                quoted.substring(1, quoted.length - 1)
+                                        else -> quoted
+                                    }
+                                }
+                        val hasValue = attrMatch.groupValues[2].isNotEmpty()
+                        Triple(name, rawValue, hasValue)
+                    }.toList()
+            val siblingAttrs = parsed.associate { it.first to decodeEntities(it.second) }
+            val renderedAttrs =
+                    parsed.joinToString("") { (name, rawValue, hasValue) ->
+                        if (!hasValue) {
+                            " $name"
+                        } else {
+                            val redacted = redactAttrValue(tag, name, rawValue, siblingAttrs)
+                            " $name=\"${escapeAttrValue(redacted)}\""
+                        }
+                    }
+            "<$tag$renderedAttrs$selfClosing>"
+        }
+
+/** Cap [text] at [maxBytes] UTF-8 bytes, ending with the
+ * truncation marker when anything was cut. Cuts on a char
+ * boundary; the marker counts against the cap. */
+internal fun capCaptureBytes(text: String, maxBytes: Int): String {
+    val bytes = text.toByteArray(Charsets.UTF_8)
+    if (bytes.size <= maxBytes) return text
+    val markerBytes = CAPTIVE_CAPTURE_TRUNCATION_MARKER.toByteArray(Charsets.UTF_8).size
+    val budget = (maxBytes - markerBytes).coerceAtLeast(0)
+    var end = budget
+    // Back off to a UTF-8 char boundary.
+    while (end > 0 && (bytes[end].toInt() and 0xC0) == 0x80) {
+        end -= 1
+    }
+    return String(bytes, 0, end, Charsets.UTF_8) + CAPTIVE_CAPTURE_TRUNCATION_MARKER
+}
+
+/**
+ * Redact a captured portal page. Pure. Script/style bodies are
+ * stripped (tags kept, attributes redacted) — they can embed
+ * tokens and identifiers and are not needed to improve form/link
+ * detection. Comments, textarea/option bodies likewise. The result
+ * is capped at [maxBytes] with a truncation marker.
+ */
+internal fun redactCaptivePage(
+        html: String,
+        maxBytes: Int = CAPTIVE_CAPTURE_MAX_BYTES,
+): String {
+    var out = html
+    out = out.replace(Regex("""(?s)<!--.*?-->"""), "")
+    out = out.replace(Regex("""(?s)<!\[CDATA\[.*?\]\]>"""), "")
+    // Script/style/textarea/option bodies: keep the tags (structure
+    // for detection), drop the bodies (secrets / pre-filled values).
+    for (tag in listOf("script", "style", "textarea", "option")) {
+        out =
+                out.replace(
+                        Regex("""(?is)(<$tag\b[^>]*>).*?(</$tag\s*>)"""),
+                        "$1$2",
+                )
+        // Unclosed element running to end of page: truncate from
+        // the first opening tag with no closing tag after it.
+        // (A plain regex would match the first, already-closed
+        // element and eat the rest of the page.)
+        val opening = Regex("""(?is)<$tag\b[^>]*>""")
+        for (match in opening.findAll(out)) {
+            if (!out.substring(match.range.last + 1)
+                            .contains("</$tag", ignoreCase = true)
+            ) {
+                out = out.substring(0, match.range.last + 1) + "</$tag>"
+                break
+            }
+        }
+    }
+    out = redactTags(out)
+    out = redactSecrets(out)
+    // A page must not be able to forge the capture delimiters.
+    out =
+            out.replace(
+                    Regex("""(?i)captive-portal capture (begin|end)"""),
+                    "captive-portal capture [marker removed]",
+            )
+    return capCaptureBytes(out, maxBytes)
+}
+
+private fun sanitizeFingerprintText(raw: String, maxChars: Int = 32): String =
+        redactSecrets(decodeEntities(raw))
+                .replace(Regex("""[\[\],|\r\n]+"""), " ")
+                .replace(Regex("\\s+"), " ")
+                .trim()
+                .take(maxChars)
+
+private fun fingerprintList(items: List<String>, cap: Int): String {
+    if (items.isEmpty()) return "[]"
+    val shown = items.take(cap).joinToString(",")
+    val extra = items.size - cap
+    return if (extra > 0) "[$shown,+$extra]" else "[$shown]"
+}
+
+/**
+ * One-line structural fingerprint for the bail log, logged
+ * regardless of the capture toggle (it rides the existing
+ * diagnostics INFO line, which the native side caps at 512 chars —
+ * this stays under that). Bail reason, portal host, form count,
+ * input types/names (never values), button/link texts, JS-shell
+ * flag, page size. All free text passes secret redaction.
+ */
+internal fun captiveStructuralFingerprint(
+        reason: String,
+        page: CaptivePageSnapshot?,
+        host: String?,
+): String {
+    val html = page?.html ?: ""
+    val rawHost =
+            host
+                    ?: page?.let {
+                        try {
+                            URL(it.pageUrl).host
+                        } catch (_: Exception) {
+                            null
+                        }
+                    }
+                    ?: "?"
+    val safeHost = redactSecrets(rawHost).ifEmpty { "?" }
+    val formCount = Regex("""(?i)<form\b""").findAll(html).count()
+    val inputs =
+            TAG_REGEX.findAll(html)
+                    .filter { it.groupValues[1].equals("input", ignoreCase = true) }
+                    .map { tag ->
+                        val attrs = parseAttrs(tag.groupValues[2])
+                        val type =
+                                (attrs["type"]?.lowercase()?.ifEmpty { "text" } ?: "text")
+                                        .take(16)
+                        val name = sanitizeFingerprintText(attrs["name"] ?: "")
+                        "$type:${name.ifEmpty { "-" }}"
+                    }
+                    .toList()
+    val buttons = mutableListOf<String>()
+    for (tag in TAG_REGEX.findAll(html)) {
+        val attrs = parseAttrs(tag.groupValues[2])
+        when (tag.groupValues[1].lowercase()) {
+            "input" -> {
+                val type = attrs["type"]?.lowercase().orEmpty()
+                if (type == "submit" || type == "button") {
+                    sanitizeFingerprintText(attrs["value"] ?: "")
+                            .takeIf { it.isNotEmpty() }
+                            ?.let { buttons.add(it) }
+                }
+            }
+            "button" -> {
+                val close = html.indexOf("</button>", tag.range.last, ignoreCase = true)
+                val inner =
+                        if (close >= 0) {
+                            visibleText(html.substring(tag.range.last + 1, close))
+                        } else {
+                            ""
+                        }
+                sanitizeFingerprintText(inner.ifBlank { attrs["value"] ?: "" })
+                        .takeIf { it.isNotEmpty() }
+                        ?.let { buttons.add(it) }
+            }
+        }
+    }
+    val links =
+            Regex("""(?is)<a\b[^>]*>(.*?)</a>""").findAll(html)
+                    .map { sanitizeFingerprintText(visibleText(it.groupValues[1])) }
+                    .filter { it.isNotEmpty() }
+                    .toList()
+    val scriptCount = Regex("""(?i)<script\b""").findAll(html).count()
+    val jsShell = reason == "js-shell" || (scriptCount > 0 && visibleText(html).length < 200)
+    val pageBytes = html.toByteArray(Charsets.UTF_8).size
+    val line =
+            "captive-portal fingerprint reason=$reason host=$safeHost forms=$formCount " +
+                    "inputs=${fingerprintList(inputs, 12)} " +
+                    "buttons=${fingerprintList(buttons, 6)} " +
+                    "links=${fingerprintList(links, 6)} " +
+                    "jsShell=$jsShell pageBytes=$pageBytes"
+    return if (line.length <= 500) line else line.take(497) + "..."
+}
+
+/**
+ * The delimited capture block for the diagnostics ring: bail
+ * reason + timestamp header, redacted page URL / redirect chain /
+ * cookie names (never values), then the redacted page. The whole
+ * block stays within [maxBytes] plus the fixed header/footer
+ * lines. One block per attempt — the handler owns that.
+ */
+internal fun buildCaptiveCaptureBlock(
+        reason: String,
+        timestampMs: Long,
+        page: CaptivePageSnapshot,
+        maxBytes: Int = CAPTIVE_CAPTURE_MAX_BYTES,
+): String {
+    val host =
+            try {
+                URL(page.pageUrl).host
+            } catch (_: Exception) {
+                "?"
+            }
+    val safeReason = reason.replace(Regex("""[^A-Za-z0-9:._-]"""), "-")
+    val header = StringBuilder()
+    header.append(
+            "=== captive-portal capture begin reason=$safeReason ts=$timestampMs " +
+                    "host=${redactSecrets(host)} ===\n"
+    )
+    header.append("page: ${stripUrlQueryAndFragment(page.pageUrl)}\n")
+    if (page.redirectChain.isNotEmpty()) {
+        val chain =
+                page.redirectChain.take(6)
+                        .joinToString(" -> ") { stripUrlQueryAndFragment(it) }
+        header.append("redirects: $chain\n")
+    }
+    if (page.cookieNames.isNotEmpty()) {
+        val names =
+                page.cookieNames.distinct().take(12)
+                        .joinToString(",") { sanitizeFingerprintText(it, 64) }
+        header.append("cookies: $names\n")
+    }
+    header.append("--- redacted page (script/style bodies and form values stripped) ---\n")
+    val footer = "\n=== captive-portal capture end ===\n"
+    val overhead =
+            header.toString().toByteArray(Charsets.UTF_8).size +
+                    footer.toByteArray(Charsets.UTF_8).size
+    val redacted = redactCaptivePage(page.html, (maxBytes - overhead).coerceAtLeast(0))
+    return header.toString() + redacted + footer
+}

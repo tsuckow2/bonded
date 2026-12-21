@@ -21,6 +21,7 @@ object AppSettingsStore {
     private const val KEY_TRAFFIC_RULES_JSON = "traffic_rules_json"
     private const val KEY_SHOW_PTR_HOSTNAME = "show_ptr_hostname"
     private const val KEY_CAPTIVE_PORTAL_AUTO_ACCEPT = "captive_portal_auto_accept"
+    private const val KEY_CAPTIVE_PORTAL_CAPTURE = "captive_portal_capture"
 
     private fun prefs(context: Context) =
             context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -122,6 +123,21 @@ object AppSettingsStore {
 
     fun setCaptivePortalAutoAccept(context: Context, value: Boolean) {
         prefs(context).edit().putBoolean(KEY_CAPTIVE_PORTAL_AUTO_ACCEPT, value).apply()
+    }
+
+    /**
+     * Captive-portal bail capture (plan 4.128 slice 2): when ON, a
+     * sign-in page that could not be accepted automatically is
+     * included, redacted, in diagnostic logs to improve detection.
+     * Separate opt-in from auto-accept and from diagnostics upload,
+     * default OFF; capture additionally requires diagnostics upload
+     * enabled for the active record.
+     */
+    fun captivePortalCapture(context: Context): Boolean =
+            prefs(context).getBoolean(KEY_CAPTIVE_PORTAL_CAPTURE, false)
+
+    fun setCaptivePortalCapture(context: Context, value: Boolean) {
+        prefs(context).edit().putBoolean(KEY_CAPTIVE_PORTAL_CAPTURE, value).apply()
     }
 
     /** The record the main screen's dropdown has selected, falling back to

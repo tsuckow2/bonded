@@ -183,6 +183,24 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       _save(_settings.copyWith(captivePortalAutoAccept: value))
                 : null,
           ),
+          SwitchListTile(
+            title: const Text(
+              'Include redacted sign-in pages in diagnostic logs',
+            ),
+            subtitle: const Text(
+              'When a sign-in page can\'t be accepted automatically, '
+              'include a redacted copy of the page in diagnostic logs '
+              'to improve detection. Passwords, form entries, and '
+              'tokens are removed first. This only happens if '
+              'diagnostic log uploads are also turned on for your '
+              'server. Off unless you turn it on.',
+            ),
+            value: _settings.captivePortalCapture,
+            onChanged: _settingsLoaded
+                ? (value) =>
+                      _save(_settings.copyWith(captivePortalCapture: value))
+                : null,
+          ),
           const Divider(),
           const ListTile(
             title: Text(

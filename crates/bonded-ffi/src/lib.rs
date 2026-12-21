@@ -2961,6 +2961,33 @@ pub extern "system" fn Java_com_bonded_bonded_1app_BondedVpnService_nativeLogInf
     tracing::info!("{flattened}");
 }
 
+/// Delimited diagnostics block into the log ring ONLY — never
+/// logcat (plan 4.128 slice 2: redacted captive-portal bail page
+/// capture). The upload envelope is a single `log_text` field with
+/// no attachment mechanism, so the capture rides the ring; the
+/// caller caps it at 32 KiB and this caps again at 40k chars as a
+/// backstop. No-op when the ring was never initialized (diagnostics
+/// upload off at session start) — the caller's gates already
+/// require diagnostics upload enabled for the record.
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bonded_bonded_1app_BondedVpnService_nativeLogDiagnosticsBlock(
+    mut env: jni::JNIEnv,
+    _obj: jni::objects::JObject,
+    message: jni::objects::JString,
+) {
+    let message: String = match env.get_string(&message) {
+        Ok(value) => value.into(),
+        Err(_) => return,
+    };
+    let capped: String = message
+        .chars()
+        .filter(|c| *c != '\r')
+        .take(40_000)
+        .collect();
+    log_ring_append(4, &capped);
+}
+
 /// Network path-set update (an interface appeared or vanished):
 /// hands the live worker the current bind-address list so it can
 /// add/remove paths surgically instead of restarting the session.

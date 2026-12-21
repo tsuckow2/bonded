@@ -33,6 +33,13 @@ import javax.net.ssl.SSLException
  * The classifier, eligibility gate, budget, and handler state
  * machine are pure (no Android APIs) and unit-tested with fixtures;
  * only [CaptivePortalFetcher] touches the network.
+ *
+ * Slice 2 (bail page capture, CaptiveCapture.kt): every bail /
+ * submitted-but-never-validated outcome logs a one-line structural
+ * fingerprint, and — only when diagnostics upload is enabled for
+ * the record AND the separate capture opt-in is on — a redacted
+ * copy of the page rides the diagnostics ring. Raw page content is
+ * held in memory for the attempt only and never logged.
  */
 
 /** Transport classes the eligibility gate reasons about, mapped from
@@ -163,11 +170,11 @@ private fun inputBailReason(type: String, attrs: Map<String, String>): String? {
 
 private data class ParsedTag(val name: String, val attrs: Map<String, String>, val innerText: String)
 
-private val TAG_REGEX = Regex("""<([a-zA-Z][a-zA-Z0-9]*)\b([^>]*)>""")
+internal val TAG_REGEX = Regex("""<([a-zA-Z][a-zA-Z0-9]*)\b([^>]*)>""")
 private val ATTR_REGEX =
         Regex("""([a-zA-Z-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'`>]+))""")
 
-private fun parseAttrs(raw: String): Map<String, String> =
+internal fun parseAttrs(raw: String): Map<String, String> =
         ATTR_REGEX.findAll(raw).associate { match ->
             match.groupValues[1].lowercase() to
                     decodeEntities(
@@ -192,7 +199,7 @@ internal fun decodeEntities(text: String): String =
                     match.groupValues[1].toIntOrNull(16)?.toChar()?.toString() ?: ""
                 }
 
-private fun visibleText(html: String): String =
+internal fun visibleText(html: String): String =
         decodeEntities(
                         html.replace(Regex("(?is)<script\\b.*?</script>"), " ")
                                 .replace(Regex("(?is)<style\\b.*?</style>"), " ")
@@ -439,9 +446,19 @@ internal sealed class CaptiveAttemptOutcome {
     /** The accept action was submitted; [host] is the portal host,
      * [label] the matched button/link text. Validation is judged
      * separately — this alone is never success. */
-    data class Submitted(val host: String, val label: String) : CaptiveAttemptOutcome()
+    data class Submitted(
+            val host: String,
+            val label: String,
+            /** Portal page as fetched (pre-submit), for the slice-2
+             * fingerprint / redacted capture. Never logged raw. */
+            val page: CaptivePageSnapshot? = null,
+    ) : CaptiveAttemptOutcome()
 
-    data class Bailed(val reason: String, val host: String?) : CaptiveAttemptOutcome()
+    data class Bailed(
+            val reason: String,
+            val host: String?,
+            val page: CaptivePageSnapshot? = null,
+    ) : CaptiveAttemptOutcome()
 }
 
 internal enum class CaptiveHandlerResult {
@@ -466,6 +483,15 @@ internal class CaptivePortalHandler<N>(
         private val fetchAndSubmit: (N) -> CaptiveAttemptOutcome,
         private val logInfo: (String) -> Unit,
         private val notifyAccepted: (String) -> Unit,
+        /** Slice-2 capture gates (b)+(c), read fresh at capture
+         * time. Defaults deny capture. */
+        private val captureConsent: () -> CaptiveCaptureConsent = {
+            CaptiveCaptureConsent()
+        },
+        /** Receives (reason, delimited redacted capture block).
+         * Glue writes it to the diagnostics ring only; logcat gets
+         * a one-line summary. */
+        private val captureSink: (String, String) -> Unit = { _, _ -> },
         private val validatedWaitMs: Long = 30_000L,
         private val validatedPollMs: Long = 1_000L,
 ) {
@@ -487,12 +513,52 @@ internal class CaptivePortalHandler<N>(
         logInfo(
                 "captive-portal: attempt ${budget.attemptsUsed(key)} for $key; fetching probe"
         )
+        // Slice 2: at most one capture per attempt, and only when
+        // the attempt did not complete (the call sites below are
+        // bail / submitted-but-never-validated) AND diagnostics
+        // upload is enabled for the record AND the capture opt-in
+        // is on. Redaction happens inside buildCaptiveCaptureBlock,
+        // before anything reaches the sink.
+        var captureDone = false
+        fun captureOnce(reason: String, page: CaptivePageSnapshot?) {
+            if (captureDone || page == null || page.html.isBlank()) return
+            val consent =
+                    try {
+                        captureConsent()
+                    } catch (_: Exception) {
+                        return
+                    }
+            if (!captiveCaptureAllowed(
+                            attemptDidNotComplete = true,
+                            diagnosticsUploadEnabled = consent.diagnosticsUploadEnabled,
+                            captureToggleOn = consent.captureToggleOn,
+                    )
+            ) {
+                return
+            }
+            captureDone = true
+            try {
+                captureSink(reason, buildCaptiveCaptureBlock(reason, clockMs(), page))
+            } catch (_: Exception) {
+                // Capture must never break the attempt flow.
+            }
+        }
         return when (val outcome = fetchAndSubmit(network)) {
             is CaptiveAttemptOutcome.Bailed -> {
                 logInfo(
                         "captive-portal: bailed for $key host=${outcome.host ?: "?"} " +
                                 "reason=${outcome.reason}"
                 )
+                // Structural fingerprint rides the bail log
+                // regardless of the capture toggle.
+                logInfo(
+                        captiveStructuralFingerprint(
+                                outcome.reason,
+                                outcome.page,
+                                outcome.host,
+                        )
+                )
+                captureOnce(outcome.reason, outcome.page)
                 CaptiveHandlerResult.BAILED
             }
             is CaptiveAttemptOutcome.Submitted -> {
@@ -526,6 +592,14 @@ internal class CaptivePortalHandler<N>(
                         "captive-portal: submitted for $key host=${outcome.host} but network " +
                                 "did not validate within ${validatedWaitMs}ms"
                 )
+                logInfo(
+                        captiveStructuralFingerprint(
+                                "submitted-not-validated",
+                                outcome.page,
+                                outcome.host,
+                        )
+                )
+                captureOnce("submitted-not-validated", outcome.page)
                 CaptiveHandlerResult.SUBMITTED_NOT_VALIDATED
             }
         }
@@ -547,6 +621,24 @@ internal class CaptivePortalFetcher(private val network: Network) {
     private val cookies = mutableListOf<Cookie>()
     private val deadlineMs = System.currentTimeMillis() + ATTEMPT_BUDGET_MS
 
+    /** Every URL requested, in order (probe + redirects; submit
+     * requests append after the portal snapshot is taken). Only
+     * ever emitted query/fragment-stripped, in a capture block. */
+    private val redirectChain = mutableListOf<String>()
+
+    /** Portal page as fetched, for fingerprint/capture on bail —
+     * including a submit that then throws. In memory only. */
+    private var portalPage: CaptivePageSnapshot? = null
+
+    private fun snapshot(body: String, url: String): CaptivePageSnapshot =
+            CaptivePageSnapshot(
+                    html = body,
+                    pageUrl = url,
+                    redirectChain = redirectChain.toList(),
+                    // Names only — cookie values are never captured.
+                    cookieNames = cookies.map { it.name }.distinct(),
+            )
+
     private data class Response(
             val status: Int,
             val url: String,
@@ -557,33 +649,49 @@ internal class CaptivePortalFetcher(private val network: Network) {
     fun run(): CaptiveAttemptOutcome {
         return try {
             val probe = requestFollowingRedirects("GET", PROBE_URL, null)
+            val page = snapshot(probe.body, probe.url)
+            portalPage = page
             when {
                 probe.status == 204 ->
-                    CaptiveAttemptOutcome.Bailed("probe-passed", hostOf(probe.url))
+                    CaptiveAttemptOutcome.Bailed("probe-passed", hostOf(probe.url), page)
                 probe.body.isBlank() ->
-                    CaptiveAttemptOutcome.Bailed("empty-portal-page", hostOf(probe.url))
+                    CaptiveAttemptOutcome.Bailed(
+                            "empty-portal-page",
+                            hostOf(probe.url),
+                            page,
+                    )
                 else ->
                     when (val classification = classifyCaptivePage(probe.body, probe.url)) {
                         is CaptiveClassification.Bail ->
                             CaptiveAttemptOutcome.Bailed(
                                     classification.reason,
                                     hostOf(probe.url),
+                                    page,
                             )
                         is CaptiveClassification.Accept -> {
                             submit(classification.action)
                             CaptiveAttemptOutcome.Submitted(
                                     hostOf(classification.action.url),
                                     classification.action.label,
+                                    page,
                             )
                         }
                     }
             }
         } catch (e: SSLException) {
-            CaptiveAttemptOutcome.Bailed("tls-error", null)
+            CaptiveAttemptOutcome.Bailed("tls-error", null, portalPage)
         } catch (e: IOException) {
-            CaptiveAttemptOutcome.Bailed("network-error:${e.javaClass.simpleName}", null)
+            CaptiveAttemptOutcome.Bailed(
+                    "network-error:${e.javaClass.simpleName}",
+                    null,
+                    portalPage,
+            )
         } catch (e: Exception) {
-            CaptiveAttemptOutcome.Bailed("error:${e.javaClass.simpleName}", null)
+            CaptiveAttemptOutcome.Bailed(
+                    "error:${e.javaClass.simpleName}",
+                    null,
+                    portalPage,
+            )
         }
     }
 
@@ -617,6 +725,7 @@ internal class CaptivePortalFetcher(private val network: Network) {
         var currentBody = body
         var redirects = 0
         while (true) {
+            redirectChain.add(currentUrl)
             val response = request(currentMethod, currentUrl, currentBody)
             val location = response.location
             if (response.status in REDIRECT_STATUSES && location != null) {

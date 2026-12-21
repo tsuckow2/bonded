@@ -1613,6 +1613,10 @@ class BondedVpnService : VpnService() {
      * captive-portal attempt record). */
     private external fun nativeLogInfo(message: String)
 
+    /** Delimited block into the diagnostics ring ONLY, never
+     * logcat (4.128 slice 2: redacted captive-portal capture). */
+    private external fun nativeLogDiagnosticsBlock(message: String)
+
     private external fun nativeStopSession()
 
     private external fun nativePausePath(pathIndex: Int, paused: Boolean): Boolean
@@ -2296,6 +2300,25 @@ class BondedVpnService : VpnService() {
                         },
                         logInfo = { message -> captiveLogInfo(message) },
                         notifyAccepted = { /* outcome notification posted below */ },
+                        captureConsent = {
+                            // Gates (b)+(c), read fresh: diagnostics
+                            // upload enabled for the exact active
+                            // record (no preferred-record fallback)
+                            // AND the separate capture opt-in.
+                            CaptiveCaptureConsent(
+                                    diagnosticsUploadEnabled =
+                                            activeDeviceId?.let { id ->
+                                                PairedServerStore.loadAll(this)
+                                                        .firstOrNull { it.id == id }
+                                                        ?.diagnosticsUploadEnabled
+                                            } ?: false,
+                                    captureToggleOn =
+                                            AppSettingsStore.captivePortalCapture(this),
+                            )
+                        },
+                        captureSink = { reason, block ->
+                            captiveCaptureLog(reason, block)
+                        },
                 )
         val result = handler.onCaptive(network, key, eligible)
         when (result) {
@@ -2360,6 +2383,19 @@ class BondedVpnService : VpnService() {
         try {
             nativeLogInfo(message)
         } catch (_: UnsatisfiedLinkError) {}
+    }
+
+    /** Redacted bail capture (4.128 slice 2): the full delimited
+     * block goes to the diagnostics ring only; logcat (and the
+     * ring's INFO line) gets a one-line summary, never the page. */
+    private fun captiveCaptureLog(reason: String, block: String) {
+        try {
+            nativeLogDiagnosticsBlock(block)
+        } catch (_: UnsatisfiedLinkError) {}
+        captiveLogInfo(
+                "captive-portal: redacted capture stored in diagnostics " +
+                        "reason=$reason bytes=${block.toByteArray(Charsets.UTF_8).size}"
+        )
     }
 
     /**

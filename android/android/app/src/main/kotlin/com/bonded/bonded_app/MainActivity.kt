@@ -761,6 +761,10 @@ class MainActivity : FlutterActivity() {
                                                     AppSettingsStore.captivePortalAutoAccept(
                                                             this@MainActivity
                                                     ),
+                                            "captivePortalCapture" to
+                                                    AppSettingsStore.captivePortalCapture(
+                                                            this@MainActivity
+                                                    ),
                                             "excludedAppPackages" to
                                                     AppSettingsStore.excludedAppPackages(
                                                             this@MainActivity
@@ -807,6 +811,12 @@ class MainActivity : FlutterActivity() {
                                     // capability flip.
                                     BondedVpnService.rescanCaptivePortals()
                                 }
+                            }
+                            (args?.get("captivePortalCapture") as? Boolean)?.let {
+                                AppSettingsStore.setCaptivePortalCapture(
+                                        this@MainActivity,
+                                        it,
+                                )
                             }
                             (args?.get("excludedAppPackages") as? List<*>)?.let { raw ->
                                 AppSettingsStore.setExcludedAppPackages(
