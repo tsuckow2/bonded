@@ -809,6 +809,12 @@ class BondedVpnService : VpnService() {
                     "VPN started"
                 },
         )
+        // Update-restart restore (4.130): the receiver's attempt note
+        // lands in the diagnostics ring now that the native session
+        // (and its log ring) exists.
+        intent?.getStringExtra(EXTRA_RESTORE_NOTE)?.let { note ->
+            diagLogInfo("$note; session started")
+        }
         return START_STICKY
     }
 
@@ -2298,7 +2304,7 @@ class BondedVpnService : VpnService() {
                             )
                             CaptivePortalFetcher(net).run()
                         },
-                        logInfo = { message -> captiveLogInfo(message) },
+                        logInfo = { message -> diagLogInfo(message) },
                         notifyAccepted = { /* outcome notification posted below */ },
                         captureConsent = {
                             // Gates (b)+(c), read fresh: diagnostics
@@ -2378,7 +2384,7 @@ class BondedVpnService : VpnService() {
     /** INFO log: logcat plus the native diagnostics ring (via
      * [nativeLogInfo]) so field uploads carry the attempt record.
      * Never page content — host, action label, reason only. */
-    private fun captiveLogInfo(message: String) {
+    private fun diagLogInfo(message: String) {
         android.util.Log.i("BondedVPN", message)
         try {
             nativeLogInfo(message)
@@ -2392,7 +2398,7 @@ class BondedVpnService : VpnService() {
         try {
             nativeLogDiagnosticsBlock(block)
         } catch (_: UnsatisfiedLinkError) {}
-        captiveLogInfo(
+        diagLogInfo(
                 "captive-portal: redacted capture stored in diagnostics " +
                         "reason=$reason bytes=${block.toByteArray(Charsets.UTF_8).size}"
         )
@@ -2599,6 +2605,7 @@ class BondedVpnService : VpnService() {
         private const val ACTION_STOP = "com.bonded.bonded_app.vpn.STOP"
         private const val EXTRA_DEVICE_ID = "device_id"
         private const val EXTRA_RUN_IN_BACKGROUND = "run_in_background"
+        private const val EXTRA_RESTORE_NOTE = "restore_note"
         private const val NOTIFICATION_CHANNEL_ID = "bonded_vpn_background"
         private const val NOTIFICATION_ID = 1001
         private const val CAPTIVE_NOTIFICATION_ID = 1002
@@ -2647,12 +2654,32 @@ class BondedVpnService : VpnService() {
 
         @Volatile private var activeNetworkPathSummaries: List<String> = emptyList()
 
-        fun start(context: Context, deviceId: String, runInBackground: Boolean = false) {
+        /**
+         * Start a session. By default this is a user-initiated connect
+         * and records desired intent for update-restart restore
+         * (4.130, [SessionDesired]) before issuing the start, so the
+         * intent survives even if the start then fails. The network
+         * test harness passes [markDesired]=false: a test session must
+         * not create intent the user never expressed. [restoreNote]
+         * is INFO-logged into the diagnostics ring once the session
+         * is up.
+         */
+        fun start(
+                context: Context,
+                deviceId: String,
+                runInBackground: Boolean = false,
+                markDesired: Boolean = true,
+                restoreNote: String? = null,
+        ) {
+            if (markDesired) {
+                SessionDesired.markDesired(context, deviceId)
+            }
             val intent =
                     Intent(context, BondedVpnService::class.java)
                             .setAction(ACTION_START)
                             .putExtra(EXTRA_DEVICE_ID, deviceId)
                             .putExtra(EXTRA_RUN_IN_BACKGROUND, runInBackground)
+                            .putExtra(EXTRA_RESTORE_NOTE, restoreNote)
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 context.startForegroundService(intent)
@@ -2661,7 +2688,20 @@ class BondedVpnService : VpnService() {
             }
         }
 
-        fun stop(context: Context) {
+        /**
+         * Stop the session. By default this is a user disconnect and
+         * clears desired intent (4.130) — including the battery
+         * guard's VPN_STOP policy stop, so an update never resurrects
+         * a guard-stopped session. The test harness passes
+         * [clearDesired]=false so ending a test session does not
+         * destroy intent the user expressed earlier. Internal
+         * shutdowns (watchdog, error recovery, failed start) never
+         * come through here and leave intent untouched.
+         */
+        fun stop(context: Context, clearDesired: Boolean = true) {
+            if (clearDesired) {
+                SessionDesired.clearDesired(context)
+            }
             val intent = Intent(context, BondedVpnService::class.java).setAction(ACTION_STOP)
             try {
                 context.startService(intent)

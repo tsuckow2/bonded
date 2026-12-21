@@ -181,11 +181,27 @@ object VpnStarter {
      * nothing paired or the start could not be issued. */
     fun startSelected(context: Context): Boolean {
         val record = AppSettingsStore.selectedRecord(context) ?: return false
+        return startRecord(context, record.id)
+    }
+
+    /** Start a specific record's session in the background. Returns
+     * false when the start could not be issued. [restoreNote] is
+     * carried into the diagnostics ring by the service (4.130). */
+    fun startRecord(
+            context: Context,
+            recordId: String,
+            restoreNote: String? = null,
+    ): Boolean {
         return try {
-            BondedVpnService.start(context, record.id, runInBackground = true)
+            BondedVpnService.start(
+                    context,
+                    recordId,
+                    runInBackground = true,
+                    restoreNote = restoreNote,
+            )
             true
         } catch (e: Exception) {
-            android.util.Log.w(TAG, "startSelected failed: ${e.message}")
+            android.util.Log.w(TAG, "startRecord failed: ${e.message}")
             false
         }
     }

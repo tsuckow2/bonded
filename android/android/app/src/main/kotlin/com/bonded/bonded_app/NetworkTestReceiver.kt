@@ -239,7 +239,7 @@ class NetworkTestReceiver : BroadcastReceiver() {
                 // Start VPN with the first available paired device
                 val pairedServer = PairedServerStore.selectPreferredRecord(PairedServerStore.loadAll(context))
                 if (pairedServer != null) {
-                    BondedVpnService.start(context, pairedServer.id, runInBackground = false)
+                    BondedVpnService.start(context, pairedServer.id, runInBackground = false, markDesired = false)
                     logI("VPN connect requested for device: ${pairedServer.id}")
                 } else {
                     logE("No paired servers available for VPN connection")
@@ -247,7 +247,7 @@ class NetworkTestReceiver : BroadcastReceiver() {
             }
             "com.bonded.bonded_app.TEST_VPN_DISCONNECT" -> {
                 logI(">>> Requesting VPN Disconnect")
-                BondedVpnService.stop(context)
+                BondedVpnService.stop(context, clearDesired = false)
                 logI("VPN disconnect requested")
             }
             "com.bonded.bonded_app.TEST_DNS" -> {

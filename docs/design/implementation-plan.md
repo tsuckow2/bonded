@@ -238,6 +238,7 @@ Build `bonded-core` with the foundational protocol pieces. Everything in this ph
 
 
 | 4.129 | QS tile icon is the logo (Tom 2026-12-21 14:40 PST: "The quick tile logo is just a circle, make it the logo") | COMPLETE 2026-12-21, Play internal v475 (versionCode 475 = count 355 + 120, code commit 9ada012; tracks read-back internal name=v475 status=completed versions=475). BondedTileService manifest icon was @mipmap/ic_launcher (adaptive icon), which QS renders as a tinted monochrome silhouette collapsing to a plain circle. Fix: dedicated res/drawable/ic_qs_tile.xml vector with the Fat-trunk Converge mark geometry from ic_notification.xml (unchanged launcher/notification icons); manifest android:icon points at it and BondedTileService.refreshTile() sets tile.icon at runtime so already-placed tiles pick it up. Legibility: geometry rendered at 24dp and 96dp, three nodes converging to the trunk node clearly readable at tile size. |
+| 4.130 | Update-restart restore: if VPN was desired before an app update, restart it after (Tom authorized 2026-12-21) | IN PROGRESS 2026-12-21 (branch update-restore-4.130 off retransmit-redundancy-4.121). Design: MY_PACKAGE_REPLACED broadcast + persisted desired-intent flag (set on user connect, cleared on user disconnect incl. battery-guard VPN_STOP; watchdog/error/internal restarts untouched; test harness opts out) with persisted record id, selected-record fallback; consent gate via VpnService.prepare; no new toggle; force-stop caveat accepted. |
 
 Acceptance gate:
 

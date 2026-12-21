@@ -121,6 +121,19 @@
             </intent-filter>
         </receiver>
 
+        <!-- Update-restart restore (4.130): restart a desired session
+             after an app update. MY_PACKAGE_REPLACED is a protected
+             broadcast (system-only sender, no permission needed, not
+             delivered on first install). -->
+        <receiver
+            android:name=".PackageReplacedReceiver"
+            android:exported="true"
+            android:enabled="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED"/>
+            </intent-filter>
+        </receiver>
+
         <!-- Quick Settings tile. -->
         <service
             android:name=".BondedTileService"

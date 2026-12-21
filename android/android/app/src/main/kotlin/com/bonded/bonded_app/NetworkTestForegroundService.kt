@@ -200,7 +200,7 @@ class NetworkTestForegroundService : Service() {
         logI(">>> Requesting VPN Connect")
         val pairedServer = PairedServerStore.selectPreferredRecord(PairedServerStore.loadAll(this))
         if (pairedServer != null) {
-            BondedVpnService.start(this, pairedServer.id, runInBackground = false)
+            BondedVpnService.start(this, pairedServer.id, runInBackground = false, markDesired = false)
             logI("VPN connect requested for device: ${pairedServer.id}")
         } else {
             logE("No paired servers available for VPN connection")
@@ -209,7 +209,7 @@ class NetworkTestForegroundService : Service() {
 
     private fun testVpnDisconnect() {
         logI(">>> Requesting VPN Disconnect")
-        BondedVpnService.stop(this)
+        BondedVpnService.stop(this, clearDesired = false)
         logI("VPN disconnect requested")
     }
 
