@@ -92,17 +92,18 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bonded_core::adaptive::{AdaptiveFlowTable, AdaptivePin};
 use bonded_core::config::{ClientConfig, SocketNetworkBindFn, SocketProtectFn};
+use bonded_core::dns_observed::ObservedAddition;
 use bonded_core::heartbeat::{
     is_idle, next_heartbeat_idle, pong_silence_timeout, standby_ping_due, IDLE_INTERVAL,
     STANDBY_PING_INTERVAL,
 };
+use bonded_core::loss_window::{selected_counters, LossWindow};
 use bonded_core::session::{
     decode_observed_network, SessionFrame, SessionHeader, SessionState, FLAG_MULTIPATH_RECV,
-    FLAG_NETWORK_NAME, FLAG_PATH_RETIRE, FLAG_PING, FLAG_PONG, FLAG_REDUNDANT,
-    FLAG_SESSION_EPOCH,
+    FLAG_NETWORK_NAME, FLAG_PATH_RETIRE, FLAG_PING, FLAG_PONG, FLAG_REDUNDANT, FLAG_SESSION_EPOCH,
 };
-use bonded_core::dns_observed::ObservedAddition;
 use bonded_core::traffic_mode::{PathSignal, TrafficModeEngine};
+use bonded_core::transport::WireStats;
 use bytes::Bytes;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -133,7 +134,8 @@ pub const SLOW_PONG_RTT_MS: u64 = 1000;
 
 /// Cadence of the INFO session summary (4.126): transports,
 /// active index, pong count + RTT min/avg/max over the window,
-/// and outbound/inbound user packet+byte deltas. One line per
+/// outbound/inbound user packet+byte deltas, and (4.131) each
+/// leg's windowed loss rate (`lost10s=`). One line per
 /// 5 minutes replaces ~90 ping/pong lines and, unlike them,
 /// shows whether user traffic is actually flowing in each
 /// direction — the 2026-12-18 episode (heartbeat alive, user
@@ -178,13 +180,33 @@ pub struct SessionSummaryWindow {
     outbound_bytes: u64,
     inbound_pkts: u64,
     inbound_bytes: u64,
-    /// Per-leg user counters by transport vec index (4.127):
-    /// (outbound_pkts, outbound_bytes, inbound_pkts,
-    /// inbound_bytes). The aggregate line alone cannot show
+    /// Per-leg counters by transport vec index (4.127; loss
+    /// window 4.131). The aggregate line alone cannot show
     /// WHICH leg carried (or blackholed) the traffic — the
     /// 2026-12-18 episode's missing evidence. Shifted on
-    /// transport removal like every index-keyed state.
-    legs: Vec<(u64, u64, u64, u64)>,
+    /// transport removal like every index-keyed state, so a
+    /// leg's counters and loss window keep naming the same leg.
+    legs: Vec<SummaryLeg>,
+}
+
+/// One leg's session-summary state: user packet/byte counters
+/// over the summary window plus the rolling 10 s loss window
+/// behind the leg's `lost10s=` field (4.131), fed from the same
+/// counter deltas (QUIC lost/sent or TCP retrans/sent, shared
+/// selection) as the snapshot's `retransRate10s`.
+#[derive(Default)]
+struct SummaryLeg {
+    outbound_pkts: u64,
+    outbound_bytes: u64,
+    inbound_pkts: u64,
+    inbound_bytes: u64,
+    loss: LossWindow,
+    /// Baseline cumulative loss counters for the window deltas;
+    /// `None` before the first measured tick or while unmeasured
+    /// (WireGuard). Reset with the summary window on drain: the
+    /// first tick after a drain only baselines, and the 5-minute
+    /// cadence leaves plenty of ticks before the next drain.
+    prev_loss: Option<(u64, u64)>,
 }
 
 impl SessionSummaryWindow {
@@ -203,10 +225,10 @@ impl SessionSummaryWindow {
         self.outbound_bytes += packet_len;
         for index in sent_indices {
             if *index >= self.legs.len() {
-                self.legs.resize(index + 1, (0, 0, 0, 0));
+                self.legs.resize_with(index + 1, SummaryLeg::default);
             }
-            self.legs[*index].0 += 1;
-            self.legs[*index].1 += packet_len;
+            self.legs[*index].outbound_pkts += 1;
+            self.legs[*index].outbound_bytes += packet_len;
         }
     }
 
@@ -214,10 +236,10 @@ impl SessionSummaryWindow {
         self.inbound_pkts += 1;
         self.inbound_bytes += packet_len;
         if index >= self.legs.len() {
-            self.legs.resize(index + 1, (0, 0, 0, 0));
+            self.legs.resize_with(index + 1, SummaryLeg::default);
         }
-        self.legs[index].2 += 1;
-        self.legs[index].3 += packet_len;
+        self.legs[index].inbound_pkts += 1;
+        self.legs[index].inbound_bytes += packet_len;
     }
 
     /// A transport was removed at `removed`: shift per-leg
@@ -228,8 +250,48 @@ impl SessionSummaryWindow {
         }
     }
 
-    /// Render the summary line and reset the window.
-    pub fn drain_line(&mut self, transports: usize, active_index: usize) -> String {
+    /// Feed one heartbeat tick's per-leg wire stats into the
+    /// legs' loss windows (4.131), in transport vec order. The
+    /// worker calls this on the same tick that refreshes the
+    /// snapshot's wire stats, so the summary's `lost10s=` is the
+    /// same windowed rate the UI token shows. Baseline/reset/
+    /// unmeasured semantics match every other window feed: first
+    /// measured tick baselines, a counter reset saturates and
+    /// re-baselines, unmeasured clears the baseline. Legs are
+    /// sized to the transport set so an idle leg still appears
+    /// in the line (with `lost10s=none` while unmeasured).
+    pub fn note_wire_stats(&mut self, now_secs: u64, wire_stats: &[Option<WireStats>]) {
+        if self.legs.len() < wire_stats.len() {
+            self.legs.resize_with(wire_stats.len(), SummaryLeg::default);
+        }
+        for (index, stats) in wire_stats.iter().enumerate() {
+            let current = stats.as_ref().and_then(selected_counters);
+            let leg = &mut self.legs[index];
+            match (leg.prev_loss, current) {
+                (Some((prev_retrans, prev_segs)), Some((retrans, segs))) => {
+                    leg.loss.record(
+                        now_secs,
+                        retrans.saturating_sub(prev_retrans),
+                        segs.saturating_sub(prev_segs),
+                    );
+                    leg.prev_loss = Some((retrans, segs));
+                }
+                (None, Some(current)) => {
+                    leg.prev_loss = Some(current);
+                }
+                (_, None) => {
+                    leg.prev_loss = None;
+                }
+            }
+        }
+    }
+
+    /// Render the summary line and reset the window. Per-leg
+    /// fields are `out=<pkts>/<bytes>,in=<pkts>/<bytes>,lost10s=
+    /// <x.x%|none>` (4.131): `none` while the leg's 10 s window
+    /// holds no first transmissions (idle or WireGuard), never a
+    /// fabricated 0.0%.
+    pub fn drain_line(&mut self, transports: usize, active_index: usize, now_secs: u64) -> String {
         let (rtt_min, rtt_avg, rtt_max) = match self.rtt_min_ms {
             Some(min) if self.pongs > 0 => (
                 min,
@@ -240,10 +302,18 @@ impl SessionSummaryWindow {
         };
         let legs = self
             .legs
-            .iter()
+            .iter_mut()
             .enumerate()
-            .map(|(index, (out_pkts, out_bytes, in_pkts, in_bytes))| {
-                format!("{index}:out={out_pkts}/{out_bytes},in={in_pkts}/{in_bytes}")
+            .map(|(index, leg)| {
+                let lost = leg
+                    .loss
+                    .rate(now_secs)
+                    .map(|rate| format!("{:.1}%", rate * 100.0))
+                    .unwrap_or_else(|| "none".to_owned());
+                format!(
+                    "{index}:out={}/{},in={}/{},lost10s={lost}",
+                    leg.outbound_pkts, leg.outbound_bytes, leg.inbound_pkts, leg.inbound_bytes
+                )
             })
             .collect::<Vec<_>>()
             .join(";");
@@ -3558,6 +3628,19 @@ impl<H: PlatformHooks> SessionRuntime<H> {
                     // go stale between republishes. Rows are in
                     // transport-vec order, matching `transports`.
                     sink.refresh_wire_stats(&transports);
+                    // 4.131: feed the summary legs' loss windows
+                    // from the same live counters, so the 5-minute
+                    // summary line carries each leg's lost10s=.
+                    summary_window.note_wire_stats(
+                        SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0),
+                        &transports
+                            .iter()
+                            .map(|transport| transport.wire_stats())
+                            .collect::<Vec<_>>(),
+                    );
                     let now_ms = SystemTime::now()
                         .duration_since(UNIX_EPOCH)
                         .map(|d| d.as_millis() as u64)
@@ -3899,7 +3982,14 @@ impl<H: PlatformHooks> SessionRuntime<H> {
                         last_summary = now;
                         tracing::info!(
                             "{}",
-                            summary_window.drain_line(transports.len(), active_index)
+                            summary_window.drain_line(
+                                transports.len(),
+                                active_index,
+                                SystemTime::now()
+                                    .duration_since(UNIX_EPOCH)
+                                    .map(|d| d.as_secs())
+                                    .unwrap_or(0),
+                            )
                         );
                     }
                 }
@@ -6818,21 +6908,74 @@ mod tests {
         window.note_outbound(1000, &[0]);
         window.note_outbound(500, &[1]);
         window.note_inbound(2000, 1);
-        let line = window.drain_line(2, 1);
+        let line = window.drain_line(2, 1, 1_000);
         assert_eq!(
             line,
-            "session summary: transports=2 active=1 pongs=3 rtt_min_ms=50 rtt_avg_ms=100 rtt_max_ms=150 outbound_pkts=2 outbound_bytes=1500 inbound_pkts=1 inbound_bytes=2000 legs=[0:out=1/1000,in=0/0;1:out=1/500,in=1/2000]"
+            "session summary: transports=2 active=1 pongs=3 rtt_min_ms=50 rtt_avg_ms=100 rtt_max_ms=150 outbound_pkts=2 outbound_bytes=1500 inbound_pkts=1 inbound_bytes=2000 legs=[0:out=1/1000,in=0/0,lost10s=none;1:out=1/500,in=1/2000,lost10s=none]"
         );
         // Per-leg counters shift on transport removal (4.127):
         // leg 1's counters keep naming the same leg at index 0.
         window.note_outbound(700, &[1]);
         window.on_transport_removed(0);
-        let line = window.drain_line(1, 0);
-        assert!(line.contains("legs=[0:out=1/700,in=0/0]"), "{line}");
+        let line = window.drain_line(1, 0, 1_000);
+        assert!(
+            line.contains("legs=[0:out=1/700,in=0/0,lost10s=none]"),
+            "{line}"
+        );
         // The window reset: a second drain is all zeros.
-        let line = window.drain_line(1, 0);
+        let line = window.drain_line(1, 0, 1_000);
         assert!(line.contains("pongs=0"), "{line}");
         assert!(line.contains("outbound_pkts=0"), "{line}");
         assert!(line.contains("inbound_pkts=0"), "{line}");
+    }
+
+    #[test]
+    fn session_summary_legs_carry_windowed_loss() {
+        // 4.131: each leg's lost10s= is the rolling 10 s windowed
+        // rate from the same counter deltas as retransRate10s —
+        // QUIC lost/sent here, TCP retrans/sent on the other leg,
+        // none for an unmeasured (WireGuard) leg.
+        use bonded_core::transport::WireStats;
+        let quic = |lost: u64, sent: u64| {
+            Some(WireStats {
+                quic_lost_packets: Some(lost),
+                quic_sent_packets: Some(sent),
+                ..Default::default()
+            })
+        };
+        let tcp = |retrans: u64, segs: u64| {
+            Some(WireStats {
+                tcp_retrans_segments: Some(retrans),
+                tcp_data_segments: Some(segs),
+                ..Default::default()
+            })
+        };
+        let mut window = SessionSummaryWindow::default();
+        // Tick 1 baselines both measured legs.
+        window.note_wire_stats(1_000, &[quic(100, 10_000), tcp(0, 0), None]);
+        // Tick 2: QUIC delta (10, 1010) -> 1.0%; TCP delta
+        // (25, 1025) -> 2.5%; WireGuard stays unmeasured.
+        window.note_wire_stats(1_005, &[quic(110, 11_010), tcp(25, 1_025), None]);
+        window.note_outbound(1000, &[0]);
+        let line = window.drain_line(3, 0, 1_005);
+        assert!(
+            line.contains(
+                "legs=[0:out=1/1000,in=0/0,lost10s=1.0%;1:out=0/0,in=0/0,lost10s=2.5%;2:out=0/0,in=0/0,lost10s=none]"
+            ),
+            "{line}"
+        );
+        // The loss window shifts with its leg on removal (4.127):
+        // after removing leg 0, the TCP leg's rate names index 0.
+        window.note_wire_stats(1_006, &[quic(110, 11_010), tcp(25, 1_025), None]);
+        window.note_wire_stats(1_007, &[quic(110, 11_010), tcp(50, 2_050), None]);
+        window.on_transport_removed(0);
+        let line = window.drain_line(2, 0, 1_007);
+        assert!(line.contains("0:out=0/0,in=0/0,lost10s=2.5%"), "{line}");
+        // Stale window: 10 s after the last delta the rate is
+        // none again, never a stale percent.
+        window.note_wire_stats(1_008, &[tcp(50, 2_050), None]);
+        window.note_wire_stats(1_009, &[tcp(75, 3_075), None]);
+        let line = window.drain_line(2, 0, 1_020);
+        assert!(line.contains("lost10s=none"), "{line}");
     }
 }

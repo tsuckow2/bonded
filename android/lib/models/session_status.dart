@@ -100,6 +100,13 @@ class PathStat {
   /// transports and when the server's charter holds no name.
   final String? deviceName;
 
+  /// Stable per-leg identity for a peer relay (4.114 in Rust,
+  /// exported to the snapshot in 4.131); null for direct transports
+  /// and snapshots from older builds. A renewed peer leg gets a new
+  /// id, so history keyed by it never attributes the old leg's
+  /// samples to its replacement (the 4.127 index-shift lesson).
+  final int? peerLegId;
+
   /// This path's grade (4.117 slice 2), computed by the Rust core
   /// from the snapshot stream and carried in the snapshot itself;
   /// null until the path has samples. The single source the UI
@@ -124,11 +131,15 @@ class PathStat {
   final int? tcpRetransSegments;
   final int? tcpDataSegments;
 
-  /// This path's TCP retransmit rate over the rolling 10 s window
-  /// (4.121 slice 3), as a fraction 0–1 — NOT an integer percent:
-  /// the grade/adaptive thresholds live at 0.1%/2%/5%/10%. Null
-  /// while the window holds no first transmissions for this path
-  /// (idle, or a leg that cannot observe TCP retransmits).
+  /// This path's retransmit/loss rate over the rolling 10 s window
+  /// (4.121 slice 3 for TCP, 4.131 for QUIC), as a fraction 0–1 —
+  /// NOT an integer percent: the grade/adaptive thresholds live at
+  /// 0.1%/2%/5%/10%. QUIC legs feed quinn lost/sent counter deltas
+  /// into the same window (rate = lost / (sent - lost), the
+  /// first-transmissions equivalent); TCP legs feed retransmitted /
+  /// first transmissions. Null while the window holds no first
+  /// transmissions for this path (idle, or WireGuard, which cannot
+  /// observe loss).
   final double? retransRate10s;
 
   const PathStat({
@@ -146,6 +157,7 @@ class PathStat {
     this.networkPtr,
     this.peerId,
     this.deviceName,
+    this.peerLegId,
     this.quicPingFrames,
     this.quicLostPackets,
     this.quicLostBytes,
@@ -175,8 +187,7 @@ class PathStat {
           (map['serverSeenAddress'] as String?)?.trim().isNotEmpty == true
           ? map['serverSeenAddress'] as String
           : null,
-      bindAddress:
-          (map['bindAddress'] as String?)?.trim().isNotEmpty == true
+      bindAddress: (map['bindAddress'] as String?)?.trim().isNotEmpty == true
           ? map['bindAddress'] as String
           : null,
       networkAsnOrg:
@@ -189,13 +200,11 @@ class PathStat {
       peerId: (map['peerId'] as String?)?.trim().isNotEmpty == true
           ? map['peerId'] as String
           : null,
-      deviceName:
-          (map['deviceName'] as String?)?.trim().isNotEmpty == true
+      peerLegId: (map['peerLegId'] as num?)?.toInt(),
+      deviceName: (map['deviceName'] as String?)?.trim().isNotEmpty == true
           ? map['deviceName'] as String
           : null,
-      grade: TransportGrade.fromMap(
-        map['grade'] as Map<dynamic, dynamic>?,
-      ),
+      grade: TransportGrade.fromMap(map['grade'] as Map<dynamic, dynamic>?),
       sentShare10s: (map['sentShare10s'] as num?)?.toInt(),
       tcpRetransSegments: (map['tcpRetransSegments'] as num?)?.toInt(),
       tcpDataSegments: (map['tcpDataSegments'] as num?)?.toInt(),
@@ -238,6 +247,26 @@ class PathStat {
   /// spreading and failover; they are only listed separately in the
   /// UI, not ranked below direct paths.
   bool get isPeerRelay => peerId != null;
+
+  /// Stable identity for per-leg history (4.131 loss graph): never
+  /// the snapshot vec position, which shifts when a leg is removed
+  /// (4.127). Peer legs key by their stable leg id; direct legs by
+  /// bind address (unique per path, regression 3), falling back to
+  /// the supervisor path index for unbound paths. A leg that
+  /// changes key (bind address appears, peer leg renews) starts a
+  /// fresh series and the old one gaps out — samples are never
+  /// attributed to a different leg.
+  String get lossHistoryKey {
+    final legId = peerLegId;
+    if (legId != null) return 'peer-leg:$legId';
+    final peer = peerId;
+    if (peer != null) {
+      return 'peer:$peer:$kind:${serverSeenAddress ?? ''}';
+    }
+    final bind = bindAddress;
+    if (bind != null) return 'direct:$bind';
+    return 'direct-path:${pathIndex ?? '?'}';
+  }
 
   /// Just the IP of [serverSeenAddress] (the public egress address for
   /// this path), without the ephemeral source port.
@@ -324,8 +353,7 @@ class RelayedPeer {
   factory RelayedPeer.fromMap(Map<dynamic, dynamic> map) {
     return RelayedPeer(
       peerId: map['peerId'] as String? ?? '',
-      deviceName:
-          (map['deviceName'] as String?)?.trim().isNotEmpty == true
+      deviceName: (map['deviceName'] as String?)?.trim().isNotEmpty == true
           ? map['deviceName'] as String
           : null,
       upBytes: (map['upBytes'] as num?)?.toInt() ?? 0,
@@ -351,17 +379,21 @@ class SessionStatus {
   final int peerRelayCount;
   final int outboundBytes;
   final int inboundBytes;
+
   /// Bytes relayed for others by this session's provider legs:
   /// up = consumer -> server, down = server -> consumer.
   final int relayedUpBytes;
   final int relayedDownBytes;
+
   /// Peers this device is currently providing for (4.91): one
   /// entry per served consumer. Empty when peer-share never
   /// provided.
   final List<RelayedPeer> relayedPeers;
+
   /// Session heartbeat PINGs sent by the native worker (all paths,
   /// all ticks). Wakeup accounting for the battery profiler.
   final int heartbeatPingsSent;
+
   /// Relay pump tasks started / ended (one per accepted leg).
   /// Wakeup accounting for the battery profiler.
   final int relayTasksStarted;

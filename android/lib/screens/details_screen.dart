@@ -6,6 +6,7 @@ import '../models/pairing_model.dart';
 import '../models/session_status.dart';
 import '../services/background_service.dart';
 import '../services/pairing_service.dart';
+import '../widgets/session_charts.dart';
 
 /// The old dashboard, demoted to what it was actually good at: a
 /// read-only deep view of the current session and the selected server.
@@ -28,6 +29,16 @@ class _DetailsScreenState extends State<DetailsScreen> {
   StreamSubscription<BackgroundServiceEvent>? _eventsSubscription;
   Timer? _pollTimer;
 
+  // Per-leg windowed-loss history (4.131), sampled on the 2 s poll
+  // like the home screen's latency samples (which are 1 s x 180;
+  // here 2 s x 150 ≈ 5 min). Direct and peer legs keep separate
+  // histories, matching the separate Paths / Peer connections
+  // cards. History only accumulates while this screen is open —
+  // the same limitation as the home latency graph.
+  final LossHistory _directLossHistory = LossHistory();
+  final LossHistory _peerLossHistory = LossHistory();
+  int _lossSampledConnectedAtMs = 0;
+
   @override
   void initState() {
     super.initState();
@@ -43,7 +54,7 @@ class _DetailsScreenState extends State<DetailsScreen> {
     }, onError: (_) {});
     _pollTimer = Timer.periodic(
       const Duration(seconds: 2),
-      (_) => _refreshStatus(),
+      (_) => _refreshStatus(sampleLoss: true),
     );
   }
 
@@ -68,7 +79,7 @@ class _DetailsScreenState extends State<DetailsScreen> {
     }
   }
 
-  Future<void> _refreshStatus() async {
+  Future<void> _refreshStatus({bool sampleLoss = false}) async {
     try {
       final running =
           await _channel.invokeMethod<bool>('getVpnStatus') ?? false;
@@ -76,11 +87,46 @@ class _DetailsScreenState extends State<DetailsScreen> {
         'getVpnSessionStatus',
       );
       if (!mounted) return;
+      final status = SessionStatus.fromMap(raw);
       setState(() {
         _vpnRunning = running;
-        _status = SessionStatus.fromMap(raw);
+        _status = status;
       });
+      // Sample loss history on the poll tick only (not on every
+      // background event) so samples stay evenly spaced in time.
+      if (sampleLoss) _sampleLossHistory(status, running);
     } catch (_) {}
+  }
+
+  void _sampleLossHistory(SessionStatus status, bool running) {
+    if (!running || !status.isConnected) return;
+    if (status.connectedAtMs != _lossSampledConnectedAtMs) {
+      // A new session's legs are not the old session's legs.
+      _lossSampledConnectedAtMs = status.connectedAtMs;
+      _directLossHistory.clear();
+      _peerLossHistory.clear();
+    }
+    _directLossHistory.sample({
+      for (final path in status.directPaths)
+        path.lossHistoryKey: (
+          label: '${_pathLabelFor(status, path)} · ${path.kind}',
+          rate: path.retransRate10s,
+        ),
+    });
+    _peerLossHistory.sample({
+      for (final path in status.peerTransports)
+        path.lossHistoryKey: (
+          label: '${path.displayName} · ${path.kind}',
+          rate: path.retransRate10s,
+        ),
+    });
+    if (mounted) setState(() {});
+  }
+
+  String _pathLabelFor(SessionStatus status, PathStat path) {
+    final (label, address) = status.describePathFor(path);
+    if (address != null) return '$label ($address)';
+    return label;
   }
 
   String get _statusText {
@@ -97,7 +143,10 @@ class _DetailsScreenState extends State<DetailsScreen> {
       appBar: AppBar(
         title: const Text('Session details'),
         actions: [
-          IconButton(icon: const Icon(Icons.refresh), onPressed: _refreshStatus),
+          IconButton(
+            icon: const Icon(Icons.refresh),
+            onPressed: _refreshStatus,
+          ),
         ],
       ),
       body: SingleChildScrollView(
@@ -109,7 +158,10 @@ class _DetailsScreenState extends State<DetailsScreen> {
               title: 'Session',
               rows: [
                 ('Status', _statusText),
-                ('Server', _status.serverAddress.isEmpty ? '—' : _status.serverAddress),
+                (
+                  'Server',
+                  _status.serverAddress.isEmpty ? '—' : _status.serverAddress,
+                ),
                 ('Default transport', _status.activeTransport),
                 ('Session transports', '${_status.transportCount}'),
                 ('Network paths', '${_status.networkPathCount}'),
@@ -144,16 +196,33 @@ class _DetailsScreenState extends State<DetailsScreen> {
                 ],
               ),
             ],
+            if (!_directLossHistory.isEmpty) ...[
+              const SizedBox(height: 12),
+              _LossCard(
+                title: 'Loss history (10s window, last ~5 min)',
+                history: _directLossHistory,
+              ),
+            ],
             if (_status.peerTransports.isNotEmpty) ...[
               const SizedBox(height: 12),
               _Card(title: 'Peer connections', rows: _peerRows()),
+            ],
+            if (!_peerLossHistory.isEmpty) ...[
+              const SizedBox(height: 12),
+              _LossCard(
+                title: 'Peer loss history (10s window, last ~5 min)',
+                history: _peerLossHistory,
+              ),
             ],
             if (_pairedServer != null) ...[
               const SizedBox(height: 12),
               _Card(
                 title: 'Trust and transport',
                 rows: [
-                  ('Trusted identity', _shortKey(_pairedServer!.serverIdentityPublicKey)),
+                  (
+                    'Trusted identity',
+                    _shortKey(_pairedServer!.serverIdentityPublicKey),
+                  ),
                   (
                     'Advertised protocols',
                     _pairedServer!.supportedProtocols.isEmpty
@@ -167,8 +236,14 @@ class _DetailsScreenState extends State<DetailsScreen> {
                 title: 'Peer sharing',
                 rows: [
                   ('Enabled', _pairedServer!.peerShareEnabled ? 'Yes' : 'No'),
-                  ('Bind address', _display(_pairedServer!.peerShareBindAddress)),
-                  ('Advertise IP', _display(_pairedServer!.peerShareAdvertiseIp)),
+                  (
+                    'Bind address',
+                    _display(_pairedServer!.peerShareBindAddress),
+                  ),
+                  (
+                    'Advertise IP',
+                    _display(_pairedServer!.peerShareAdvertiseIp),
+                  ),
                   ('Max consumers', '${_pairedServer!.peerShareMaxConsumers}'),
                   (
                     'Bandwidth cap',
@@ -246,8 +321,8 @@ class _DetailsScreenState extends State<DetailsScreen> {
     final legNumber = <String, int>{};
     final rows = <(String, String)>[];
     for (final path in _status.peerTransports) {
-      final leg =
-          (legNumber[path.peerId ?? ''] = (legNumber[path.peerId ?? ''] ?? 0) + 1);
+      final leg = (legNumber[path.peerId ?? ''] =
+          (legNumber[path.peerId ?? ''] ?? 0) + 1);
       // 4.106: the friendly device name when the server knows one,
       // else the short peer id as before.
       final label = '${path.displayName} · leg $leg';
@@ -270,6 +345,34 @@ class _DetailsScreenState extends State<DetailsScreen> {
   }
 
   static String _display(String value) => value.isEmpty ? 'Not set' : value;
+}
+
+/// Loss-history card (4.131): the per-leg chart with the
+/// sustained-duplication threshold lines (5% on / 1% off).
+class _LossCard extends StatelessWidget {
+  final String title;
+  final LossHistory history;
+  const _LossCard({required this.title, required this.history});
+
+  @override
+  Widget build(BuildContext context) {
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              title,
+              style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
+            ),
+            const SizedBox(height: 8),
+            LossChart(series: history.series),
+          ],
+        ),
+      ),
+    );
+  }
 }
 
 class _Card extends StatelessWidget {

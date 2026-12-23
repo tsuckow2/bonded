@@ -518,9 +518,7 @@ impl AdaptiveFlow {
                         None => {
                             self.recovered_since_ms = Some(now_ms);
                         }
-                        Some(since)
-                            if now_ms.saturating_sub(since) >= SUSTAINED_DUP_OFF_MS =>
-                        {
+                        Some(since) if now_ms.saturating_sub(since) >= SUSTAINED_DUP_OFF_MS => {
                             self.strategy = Strategy::Single(from);
                             self.last_change_ms = Some(now_ms);
                             self.above_on_ticks = 0;
@@ -800,9 +798,9 @@ impl AdaptiveFlow {
     /// (4.121 slice 5): the best leg by BestTransport ranking
     /// other than `leg` that is known-healthy — not paused, not
     /// grading 99, and with a measured loss rate at or below
-    /// [`MOVE_LOSS_OK_RATE`] (2%): the recent rate when known,
-    /// else the cumulative rate (a QUIC leg has no recent window,
-    /// so its cumulative rate is the only loss evidence). A leg
+    /// [`MOVE_LOSS_OK_RATE`] (2%): the recent rate when known
+    /// (QUIC and TCP legs both feed the recent window since
+    /// 4.131), else the cumulative rate. A leg
     /// with no measured loss at all is not known-healthy.
     /// `None` when no leg qualifies — the flow stays, and the
     /// entry clock keeps counting, so it enters as soon as a
@@ -2952,7 +2950,8 @@ mod tests {
 
     #[test]
     fn quic_leg_with_clean_cumulative_loss_is_a_valid_target() {
-        // Leg 1 is a QUIC leg: no recent window (None), but its
+        // Leg 1 has no recent window sample (None — idle leg; since
+        // 4.131 a busy QUIC leg feeds the window), but its
         // cumulative loss is 1% — clean enough to duplicate onto.
         // The recent rate governs when known; the cumulative rate
         // is the fallback evidence when the window is absent.

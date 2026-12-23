@@ -185,6 +185,11 @@ data class SessionPathStat(
          * null for direct transports and when the server's charter
          * holds no name — the UI falls back to the short peer id. */
         val deviceName: String? = null,
+        /** Stable per-leg identity for a peer relay (4.114 in Rust,
+         * exported in 4.131); null for direct transports. The Dart
+         * loss-history graph keys peer series by it, so a renewed
+         * leg never inherits its predecessor's samples. */
+        val peerLegId: Long? = null,
         /** QUIC PING frames sent on this path's connection (quinn
          * frame_tx.ping, cumulative). Null when the transport cannot
          * observe them (WebSocketTls); a re-dialed path restarts
@@ -220,13 +225,13 @@ data class SessionPathStat(
          * path restarts from zero. */
         val tcpRetransSegments: Long? = null,
         val tcpDataSegments: Long? = null,
-        /** This path's TCP retransmit rate over the rolling 10 s
-         * window (4.121 slice 3), as a fraction 0–1 — NOT an
-         * integer percent: the grade/adaptive thresholds live at
-         * 0.1%/2%/5%/10%, so an int percent cannot show them.
-         * Null while the window holds no first transmissions for
-         * this path (idle, or a leg that cannot observe TCP
-         * retransmits). */
+        /** This path's retransmit/loss rate over the rolling 10 s
+         * window (4.121 slice 3 for TCP, 4.131 for QUIC), as a
+         * fraction 0–1 — NOT an integer percent: the
+         * grade/adaptive thresholds live at 0.1%/2%/5%/10%, so an
+         * int percent cannot show them. Null while the window
+         * holds no first transmissions for this path (idle, or
+         * WireGuard, which cannot observe loss). */
         val retransRate10s: Double? = null,
 )
 
@@ -310,6 +315,9 @@ internal fun parseSessionPaths(array: JSONArray?): List<SessionPathStat> {
                         deviceName =
                                 if (item.isNull("peerDeviceName")) null
                                 else item.optString("peerDeviceName").takeIf { it.isNotEmpty() },
+                        peerLegId =
+                                if (item.isNull("peerLegId")) null
+                                else item.optLong("peerLegId", 0),
                         quicPingFrames =
                                 if (item.isNull("quicPingFrames")) null
                                 else item.optLong("quicPingFrames", 0),
@@ -409,6 +417,7 @@ internal fun sessionPathStatToMap(path: SessionPathStat): Map<String, Any?> =
                 "networkPtr" to path.networkPtr,
                 "peerId" to path.peerId,
                 "deviceName" to path.deviceName,
+                "peerLegId" to path.peerLegId,
                 "quicPingFrames" to path.quicPingFrames,
                 "quicLostPackets" to path.quicLostPackets,
                 "quicLostBytes" to path.quicLostBytes,

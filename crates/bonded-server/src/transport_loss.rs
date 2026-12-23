@@ -49,7 +49,7 @@ use std::sync::RwLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bonded_core::grade::MIN_LOSS_SENT_PACKETS;
-use bonded_core::loss_window::LossWindow;
+use bonded_core::loss_window::{selected_counters, LossWindow};
 use bonded_core::transport::{Transport, WireStats};
 
 /// How long PING arrival instants are retained per transport. Covers
@@ -188,21 +188,6 @@ pub fn retransmit_rate_for(stats: &WireStats) -> Option<f64> {
     None
 }
 
-/// The cumulative counter pair [`retransmit_rate_for`] selects from
-/// one `wire_stats` snapshot — the pair the window deltas are
-/// computed against. QUIC wins when both pairs are present (same
-/// preference as the rate: mixing would double-count one leg's
-/// loss). `None` while neither pair is fully measured.
-fn selected_counters(stats: &WireStats) -> Option<(u64, u64)> {
-    if let (Some(lost), Some(sent)) = (stats.quic_lost_packets, stats.quic_sent_packets) {
-        return Some((lost, sent));
-    }
-    if let (Some(retrans), Some(segs)) = (stats.tcp_retrans_segments, stats.tcp_data_segments) {
-        return Some((retrans, segs));
-    }
-    None
-}
-
 /// Unix time in whole seconds (wall clock, for the window's
 /// per-second buckets — same shape as the FFI's `unix_now_secs`).
 fn unix_now_secs() -> u64 {
@@ -237,7 +222,7 @@ impl TransportLossStore {
     /// The cumulative counters and `retransmit_rate` keep updating
     /// as before (diagnostics); the refresh also feeds its counter
     /// delta into the transport's 10 s rolling window, mirroring
-    /// the FFI's `record_tcp_counters` (4.121 slice 3) exactly: the
+    /// the FFI's `record_loss_counters` (4.121 slice 3) exactly: the
     /// first refresh only baselines (no delta known yet); a counter
     /// reset (a re-dialed transport restarts from zero) saturates
     /// to a zero delta and re-baselines, never a negative one;

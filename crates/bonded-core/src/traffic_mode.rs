@@ -222,17 +222,18 @@ pub struct PathSignal {
     /// Per-transport grade total (0–100) from 4.50, if computed.
     pub grade: Option<u8>,
     /// Windowed (last 10 s) transport loss rate, if observed
-    /// (4.121 slice 5): the recent loss the sustained-duplication
-    /// policy ([`crate::adaptive::AdaptiveFlow::decide`]) reads,
-    /// as a fraction 0–1. The FFI feeds it from the snapshot's
-    /// `retransRate10s` window; the CLI from per-tick TCP deltas
-    /// over the same 10 s window. TCP-only today — the window is
-    /// fed from TCP retransmit counters, so a QUIC leg reads
-    /// `None` and can never trigger sustained duplication (its
-    /// cumulative `loss_rate` still drives the degradation
-    /// handover, and can qualify it as a duplicate target when at
-    /// or below 2%). `None` is unknown, never a fabricated 0: an
-    /// idle leg reads `None`, not clean.
+    /// (4.121 slice 5; QUIC legs since 4.131): the recent loss
+    /// the sustained-duplication policy
+    /// ([`crate::adaptive::AdaptiveFlow::decide`]) reads, as a
+    /// fraction 0–1. The FFI feeds it from the snapshot's
+    /// `retransRate10s` window; the CLI from per-tick counter
+    /// deltas over the same 10 s window. Both windows take QUIC
+    /// lost/sent and TCP retrans/sent deltas (shared selection in
+    /// `crate::loss_window`), so sustained duplication can trigger
+    /// on QUIC legs — the common case, previously blind. Only
+    /// WireGuard legs (no loss counters) always read `None`.
+    /// `None` is unknown, never a fabricated 0: an idle leg reads
+    /// `None`, not clean.
     pub recent_loss_rate: Option<f64>,
     /// Whether this transport is paused (debug pause or
     /// battery-saver auto-pause). The policy never picks a paused

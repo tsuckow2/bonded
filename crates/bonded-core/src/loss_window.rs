@@ -23,9 +23,30 @@
 //! `None` while the window holds no first transmissions (idle, or an
 //! all-retransmit window) — never 0 or infinity.
 //!
+//! QUIC legs feed the same window since 4.131 (the server's window
+//! already did since 4.122): [`selected_counters`] picks the QUIC
+//! (lost, sent) pair, and the rate is lost / (sent - lost).
+//! Denominator semantics: quinn's `sent_packets` counts every
+//! packet built on the path (quinn-proto packet builder increments
+//! it per packet, retransmissions included — a retransmitted frame
+//! rides a new packet), and `lost_packets` counts packets declared
+//! lost, whose data quinn retransmits. So `sent - lost` is the
+//! first-transmissions equivalent, exactly mirroring TCP's
+//! `data_segs_out - total_retrans` (approximate in the same way:
+//! ACK-only/probe packets inflate `sent` slightly, coalesced
+//! retransmissions deflate the lost≈retransmitted identity — both
+//! second-order). The cumulative QUIC rate elsewhere stays
+//! lost / sent; the windowed rate is the one the redundancy
+//! thresholds (5% on / 1% off) were calibrated against on TCP, and
+//! client and server windows now compute it identically.
+//!
 //! No minimum-sample gate lives here: the server's accessor applies
 //! its own gate (None while < 100 first transmissions), and the
-//! client's `recent_loss_rate` must keep its current behavior.
+//! client's `recent_loss_rate` / `retransRate10s` keep their
+//! existing gate — `None` only while the window holds no first
+//! transmissions. Adding the server's 100-packet gate client-side
+//! would blank the UI token on light traffic and change TCP
+//! behavior; 4.131 deliberately does not.
 //!
 //! Std-only: no FFI/JNI deps, so the server, the client, and the
 //! Android native target all share the one implementation.
@@ -36,6 +57,34 @@
 //! `unix_now_secs()`.
 
 use std::collections::VecDeque;
+
+use crate::transport::WireStats;
+
+/// The cumulative (retransmitted-or-lost, sent) counter pair one
+/// transport's window deltas are computed against (4.131: the one
+/// shared selection, previously open-coded in the server's
+/// `transport_loss`, the FFI's TCP-only feed, and the CLI window).
+/// A path is one transport kind, so at most one pair is `Some`; if
+/// both are `Some`, QUIC wins (the same preference as the grade
+/// tracker and the cumulative loss signal — mixing the two would
+/// double-count one leg's loss). `None` while neither pair is
+/// fully measured (WireGuard: unmeasured by design).
+///
+/// Feed deltas of the returned pair into [`LossWindow::record`] as
+/// (retrans_delta, segs_delta): for TCP that is (retransmitted
+/// segments, data segments sent); for QUIC (lost packets, sent
+/// packets). Either way the window rate is retransmitted-or-lost
+/// over first transmissions (`sent - retransmitted-or-lost`) —
+/// see the module doc for the QUIC denominator semantics.
+pub fn selected_counters(stats: &WireStats) -> Option<(u64, u64)> {
+    if let (Some(lost), Some(sent)) = (stats.quic_lost_packets, stats.quic_sent_packets) {
+        return Some((lost, sent));
+    }
+    if let (Some(retrans), Some(segs)) = (stats.tcp_retrans_segments, stats.tcp_data_segments) {
+        return Some((retrans, segs));
+    }
+    None
+}
 
 /// One second's worth of retransmit deltas for the window:
 /// (retransmitted segments, data segments sent) in that second.
@@ -224,6 +273,65 @@ mod tests {
         // leave and the rate is None again.
         assert!((window.rate(1_010).unwrap() - 20.0 / 2000.0).abs() < 1e-9);
         assert_eq!(window.rate(1_015), None);
+    }
+
+    #[test]
+    fn selected_counters_quic_wins_and_unmeasured_is_none() {
+        use super::selected_counters;
+        use crate::transport::WireStats;
+        // QUIC leg: (lost, sent).
+        let quic = WireStats {
+            quic_lost_packets: Some(3),
+            quic_sent_packets: Some(103),
+            ..Default::default()
+        };
+        assert_eq!(selected_counters(&quic), Some((3, 103)));
+        // TCP leg: (retransmitted, data segments sent).
+        let tcp = WireStats {
+            tcp_retrans_segments: Some(3),
+            tcp_data_segments: Some(103),
+            ..Default::default()
+        };
+        assert_eq!(selected_counters(&tcp), Some((3, 103)));
+        // Both pairs present: QUIC wins, never mixed.
+        let both = WireStats {
+            quic_lost_packets: Some(3),
+            quic_sent_packets: Some(103),
+            tcp_retrans_segments: Some(50),
+            tcp_data_segments: Some(100),
+            ..Default::default()
+        };
+        assert_eq!(selected_counters(&both), Some((3, 103)));
+        // WireGuard / unmeasured: no pair, no window feed.
+        assert_eq!(selected_counters(&WireStats::default()), None);
+        // Half a pair is not a measurement.
+        let half = WireStats {
+            quic_lost_packets: Some(3),
+            ..Default::default()
+        };
+        assert_eq!(selected_counters(&half), None);
+    }
+
+    #[test]
+    fn loss_window_quic_deltas_give_lost_over_first_transmissions() {
+        // 4.131 denominator: 25 lost of 1025 sent packets (sent
+        // includes the retransmission packets) -> 25 first
+        // transmissions short of 1025, rate 25/1000 — NOT 25/1025,
+        // the cumulative lost/sent definition.
+        let mut window = LossWindow::default();
+        window.record(1_000, 25, 1_025);
+        assert!((window.rate(1_000).unwrap() - 0.025).abs() < 1e-9);
+        // Gate: a window whose sent delta is all lost packets
+        // holds no first transmissions -> None, never infinity.
+        // (The client gate is first>0 only; the server accessor
+        // adds its 100-first-transmissions gate on top.)
+        let mut degenerate = LossWindow::default();
+        degenerate.record(1_000, 5, 5);
+        assert_eq!(degenerate.rate(1_000), None);
+        // Clean QUIC leg with traffic reads exactly 0.
+        let mut clean = LossWindow::default();
+        clean.record(1_000, 0, 500);
+        assert_eq!(clean.rate(1_000), Some(0.0));
     }
 
     #[test]

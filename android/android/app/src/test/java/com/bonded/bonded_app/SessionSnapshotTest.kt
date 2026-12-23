@@ -526,6 +526,38 @@ class SessionSnapshotTest {
     }
 
     @Test
+    fun parseSessionPaths_peerLegId_roundTripsToDartKey() {
+        // 4.131: the stable peer-leg id Rust emits under
+        // "peerLegId" must reach the parsed model AND the
+        // Dart-side map under the same key — the Dart loss-history
+        // graph keys peer series by it. Direct legs and old
+        // snapshots read null, never a fabricated id.
+        val paths =
+                parseSessionPaths(
+                        JSONArray(
+                                """[
+                                    {"kind": "PeerRelay", "active": true,
+                                     "outboundBytes": 100, "inboundBytes": 90, "lastRttMs": 12,
+                                     "peerId": "providerKey12345678", "peerLegId": 7,
+                                     "retransRate10s": 0.023},
+                                    {"pathIndex": 0, "kind": "QUIC", "active": true,
+                                     "outboundBytes": 0, "inboundBytes": 0, "lastRttMs": 0,
+                                     "peerLegId": null, "retransRate10s": 0.01}
+                                ]"""
+                        )
+                )
+        assertEquals(2, paths.size)
+        assertEquals(7L, paths[0].peerLegId)
+        assertEquals(7L, sessionPathStatToMap(paths[0])["peerLegId"])
+        assertNull(paths[1].peerLegId)
+        assertNull(sessionPathStatToMap(paths[1])["peerLegId"])
+        // 4.131: a QUIC leg's windowed rate is a real value now,
+        // forwarded like any other leg's.
+        assertEquals(0.01, paths[1].retransRate10s!!, 1e-9)
+        assertEquals(0.01, sessionPathStatToMap(paths[1])["retransRate10s"] as Double, 1e-9)
+    }
+
+    @Test
     fun parseSessionPaths_ignoresStaleDeviceNameKey() {
         // 4.117 pinning test: paths never carry "deviceName" on the
         // wire — a fixture using it must NOT populate the model, or
