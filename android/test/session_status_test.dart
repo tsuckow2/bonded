@@ -495,6 +495,40 @@ void main() {
     expect(formatLossRate(null), '— lost (10s)');
   });
 
+  test('inner-TCP rates parse, null when absent (4.132)', () {
+    final status = SessionStatus.fromMap(<String, dynamic>{
+      'state': 'connected',
+      'innerOutRetransRate10s': 0.025,
+      'innerInRetransRate10s': 0,
+      'innerOutDupAckRate10s': null,
+      'innerInDupAckRate10s': 0.1,
+      'paths': <Map<String, dynamic>>[],
+    });
+    expect(status.innerOutRetransRate10s, closeTo(0.025, 1e-9));
+    expect(status.innerInRetransRate10s, 0);
+    expect(status.innerOutDupAckRate10s, isNull);
+    expect(status.innerInDupAckRate10s, closeTo(0.1, 1e-9));
+    // Older snapshot without the fields: all null, never 0.
+    final old = SessionStatus.fromMap(<String, dynamic>{'state': 'connected'});
+    expect(old.innerOutRetransRate10s, isNull);
+    expect(old.innerInDupAckRate10s, isNull);
+  });
+
+  test('formatInnerTcp shows worse direction per side (4.132)', () {
+    final status = SessionStatus.fromMap(<String, dynamic>{
+      'state': 'connected',
+      'innerOutRetransRate10s': 0.004,
+      'innerInRetransRate10s': 0.012,
+      'innerOutDupAckRate10s': 0.03,
+      'innerInDupAckRate10s': null,
+    });
+    expect(formatInnerTcp(status), '1.2% retrans · 3.0% dup-ACK (10s)');
+    expect(
+      formatInnerTcp(SessionStatus.empty),
+      '— retrans · — dup-ACK (10s)',
+    );
+  });
+
   test('session-wide lossRate includes TCP counters (4.121 slice 3)', () {
     SessionStatus statusWith(List<Map<String, dynamic>> paths) {
       return SessionStatus.fromMap(<String, dynamic>{

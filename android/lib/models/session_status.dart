@@ -30,6 +30,23 @@ String formatLossRate(double? rate) {
   return '${(rate * 100).toStringAsFixed(1)}% lost (10s)';
 }
 
+/// Display form of the aggregate inner-TCP rates (4.132):
+/// "1.2% retrans · 3.0% dup-ACK (10s)", each side the worse of
+/// the two directions (the direction split lives in the graph
+/// legend and the session summary). A side with no measurement
+/// either direction reads "—". Rates are fractions 0–1.
+String formatInnerTcp(SessionStatus status) {
+  String side(double? a, double? b, String label) {
+    final rates = [a, b].whereType<double>();
+    if (rates.isEmpty) return '— $label';
+    final worse = rates.reduce((x, y) => x > y ? x : y);
+    return '${(worse * 100).toStringAsFixed(1)}% $label';
+  }
+
+  return '${side(status.innerOutRetransRate10s, status.innerInRetransRate10s, 'retrans')}'
+      ' · ${side(status.innerOutDupAckRate10s, status.innerInDupAckRate10s, 'dup-ACK')} (10s)';
+}
+
 class PathStat {
   /// Supervisor path index; null for peer-relay transports.
   final int? pathIndex;
@@ -407,6 +424,19 @@ class SessionStatus {
   final List<PathStat> paths;
   final InterceptionInfo? interception;
 
+  /// Aggregate inner-TCP retransmit / dup-ACK rates over the
+  /// rolling 10 s window (4.132), fractions 0–1, per direction.
+  /// Outbound retransmits are this device's stack resending;
+  /// inbound are the server's. Dup-ACK direction is the ACK's
+  /// direction. Null while the window holds no data segments /
+  /// pure ACKs that direction, and for snapshots from builds
+  /// that predate the fields. Aggregate only — no per-flow data
+  /// exists in the snapshot.
+  final double? innerOutRetransRate10s;
+  final double? innerInRetransRate10s;
+  final double? innerOutDupAckRate10s;
+  final double? innerInDupAckRate10s;
+
   const SessionStatus({
     required this.state,
     required this.serverAddress,
@@ -429,6 +459,10 @@ class SessionStatus {
     required this.networkPathSummaries,
     required this.paths,
     required this.interception,
+    this.innerOutRetransRate10s,
+    this.innerInRetransRate10s,
+    this.innerOutDupAckRate10s,
+    this.innerInDupAckRate10s,
   });
 
   static const empty = SessionStatus(
@@ -492,6 +526,11 @@ class SessionStatus {
       paths: (map['paths'] as List? ?? const [])
           .map((e) => PathStat.fromMap(Map<dynamic, dynamic>.from(e as Map)))
           .toList(),
+      innerOutRetransRate10s: (map['innerOutRetransRate10s'] as num?)
+          ?.toDouble(),
+      innerInRetransRate10s: (map['innerInRetransRate10s'] as num?)?.toDouble(),
+      innerOutDupAckRate10s: (map['innerOutDupAckRate10s'] as num?)?.toDouble(),
+      innerInDupAckRate10s: (map['innerInDupAckRate10s'] as num?)?.toDouble(),
       interception: map['interception'] == null
           ? null
           : InterceptionInfo.fromMap(

@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+
 import '../models/pairing_model.dart';
 import '../models/session_status.dart';
 import '../services/background_service.dart';
@@ -37,6 +38,12 @@ class _DetailsScreenState extends State<DetailsScreen> {
   // the same limitation as the home latency graph.
   final LossHistory _directLossHistory = LossHistory();
   final LossHistory _peerLossHistory = LossHistory();
+
+  // Aggregate inner-TCP history (4.132): four fixed series
+  // (retransmit + dup-ACK, both directions) in the same buffer
+  // shape. No threshold lines — no policy consumes these rates
+  // yet.
+  final LossHistory _innerTcpHistory = LossHistory();
   int _lossSampledConnectedAtMs = 0;
 
   @override
@@ -105,6 +112,7 @@ class _DetailsScreenState extends State<DetailsScreen> {
       _lossSampledConnectedAtMs = status.connectedAtMs;
       _directLossHistory.clear();
       _peerLossHistory.clear();
+      _innerTcpHistory.clear();
     }
     _directLossHistory.sample({
       for (final path in status.directPaths)
@@ -119,6 +127,24 @@ class _DetailsScreenState extends State<DetailsScreen> {
           label: '${path.displayName} · ${path.kind}',
           rate: path.retransRate10s,
         ),
+    });
+    _innerTcpHistory.sample({
+      'inner-out-retrans': (
+        label: 'Retransmits · outbound',
+        rate: status.innerOutRetransRate10s,
+      ),
+      'inner-in-retrans': (
+        label: 'Retransmits · inbound',
+        rate: status.innerInRetransRate10s,
+      ),
+      'inner-out-dupack': (
+        label: 'Dup-ACKs · outbound',
+        rate: status.innerOutDupAckRate10s,
+      ),
+      'inner-in-dupack': (
+        label: 'Dup-ACKs · inbound',
+        rate: status.innerInDupAckRate10s,
+      ),
     });
     if (mounted) setState(() {});
   }
@@ -168,6 +194,7 @@ class _DetailsScreenState extends State<DetailsScreen> {
                 ('Uptime', _uptime(isConnected)),
                 ('Sent', _fmtBytes(_status.outboundBytes)),
                 ('Received', _fmtBytes(_status.inboundBytes)),
+                ('Inner TCP', formatInnerTcp(_status)),
               ],
             ),
             if (_status.directPaths.isNotEmpty) ...[
@@ -212,6 +239,15 @@ class _DetailsScreenState extends State<DetailsScreen> {
               _LossCard(
                 title: 'Peer loss history (10s window, last ~5 min)',
                 history: _peerLossHistory,
+              ),
+            ],
+            if (!_innerTcpHistory.isEmpty) ...[
+              const SizedBox(height: 12),
+              _LossCard(
+                title: 'Inner TCP history (10s window, last ~5 min)',
+                history: _innerTcpHistory,
+                showThresholds: false,
+                floorRate: 0.02,
               ),
             ],
             if (_pairedServer != null) ...[
@@ -352,7 +388,14 @@ class _DetailsScreenState extends State<DetailsScreen> {
 class _LossCard extends StatelessWidget {
   final String title;
   final LossHistory history;
-  const _LossCard({required this.title, required this.history});
+  final bool showThresholds;
+  final double floorRate;
+  const _LossCard({
+    required this.title,
+    required this.history,
+    this.showThresholds = true,
+    this.floorRate = 0.06,
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -367,7 +410,16 @@ class _LossCard extends StatelessWidget {
               style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
             ),
             const SizedBox(height: 8),
-            LossChart(series: history.series),
+            LossChart(
+              series: history.series,
+              showThresholds: showThresholds,
+              floorRate: floorRate,
+              formatValue: showThresholds
+                  ? formatLossRate
+                  : (rate) => rate == null
+                        ? '—'
+                        : '${(rate * 100).toStringAsFixed(1)}%',
+            ),
           ],
         ),
       ),

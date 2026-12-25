@@ -12,6 +12,7 @@ use bonded_client::{peer_listener::PeerShareRelayStats, ClientTransport};
 use bonded_core::config::ClientConfig;
 use bonded_core::config::SocketNetworkBindFn;
 use bonded_core::config::SocketProtectFn;
+use bonded_core::inner_tcp::InnerTcpRates;
 use bonded_core::loss_window::{selected_counters, LossWindow};
 use bonded_core::session::SessionFrame;
 use std::collections::{HashMap, VecDeque};
@@ -994,6 +995,12 @@ impl SessionLoopSink for AndroidSessionSink {
         record_interception(&self.snapshot, path_index, detail);
     }
 
+    fn note_inner_tcp(&self, rates: InnerTcpRates) {
+        update_snapshot(&self.snapshot, |session_snapshot| {
+            session_snapshot.inner_tcp = rates;
+        });
+    }
+
     fn record_interception_if_absent(&self, path_index: Option<usize>, detail: String) {
         let already_recorded = self
             .snapshot
@@ -1336,6 +1343,12 @@ struct AndroidSessionSnapshot {
     /// app surfaces it as a dedicated warning naming the connection
     /// that presented the unverifiable credentials.
     interception: Option<InterceptionRecord>,
+    /// Aggregate inner-TCP rates (4.132): retransmit and
+    /// dup-ACK fractions over the rolling 10 s window, both
+    /// directions, published by the worker on each heartbeat
+    /// tick. `None` per rate while its window holds no
+    /// denominator events. Aggregate only — no per-flow data.
+    inner_tcp: InnerTcpRates,
 }
 
 impl AndroidSessionSnapshot {
@@ -1595,6 +1608,13 @@ fn grade_json(grade: &bonded_core::grade::Grade) -> String {
     )
 }
 
+/// Serialize an optional rate fraction for the snapshot JSON:
+/// the number, or `null` while unmeasured — never a fabricated 0.
+fn rate_json(rate: Option<f64>) -> String {
+    rate.map(|rate| rate.to_string())
+        .unwrap_or_else(|| "null".to_owned())
+}
+
 fn snapshot_json(
     snapshot: &mut AndroidSessionSnapshot,
     grades: &[Option<bonded_core::grade::Grade>],
@@ -1820,7 +1840,7 @@ fn snapshot_json(
         .join(",");
 
     format!(
-        "{{\"state\":\"{}\",\"serverAddress\":\"{}\",\"activeTransport\":\"{}\",\"transportCount\":{},\"peerRelayCount\":{},\"outboundPackets\":{},\"inboundPackets\":{},\"outboundBytes\":{},\"inboundBytes\":{},\"relayedUpBytes\":{},\"relayedDownBytes\":{},\"relayedPeers\":[{}],\"heartbeatPingsSent\":{},\"supervisorRedialAttempts\":{},\"relayTasksStarted\":{},\"relayTasksEnded\":{},\"connectedAtMs\":{},\"lastError\":{},\"peerShareError\":{},\"interception\":{},\"paths\":[{}]}}",
+        "{{\"state\":\"{}\",\"serverAddress\":\"{}\",\"activeTransport\":\"{}\",\"transportCount\":{},\"peerRelayCount\":{},\"outboundPackets\":{},\"inboundPackets\":{},\"outboundBytes\":{},\"inboundBytes\":{},\"relayedUpBytes\":{},\"relayedDownBytes\":{},\"relayedPeers\":[{}],\"heartbeatPingsSent\":{},\"supervisorRedialAttempts\":{},\"relayTasksStarted\":{},\"relayTasksEnded\":{},\"connectedAtMs\":{},\"lastError\":{},\"peerShareError\":{},\"interception\":{},\"innerOutRetransRate10s\":{},\"innerInRetransRate10s\":{},\"innerOutDupAckRate10s\":{},\"innerInDupAckRate10s\":{},\"paths\":[{}]}}",
         escape_json(&snapshot.state),
         escape_json(&snapshot.server_address),
         escape_json(&snapshot.active_transport),
@@ -1859,6 +1879,10 @@ fn snapshot_json(
         last_error,
         peer_share_error,
         interception,
+        rate_json(snapshot.inner_tcp.outbound_retransmit),
+        rate_json(snapshot.inner_tcp.inbound_retransmit),
+        rate_json(snapshot.inner_tcp.outbound_dup_ack),
+        rate_json(snapshot.inner_tcp.inbound_dup_ack),
         paths,
     )
 }
@@ -2299,6 +2323,7 @@ fn start_session(
         retransmit: RetransmitWindow::default(),
         prev_loss: Vec::new(),
         interception: None,
+        inner_tcp: InnerTcpRates::default(),
     }));
 
     // Socket protect/bind closures (Android only): the platform
@@ -3266,6 +3291,7 @@ mod tests {
             retransmit: Default::default(),
             prev_loss: Vec::new(),
             interception: None,
+            inner_tcp: super::InnerTcpRates::default(),
         };
         let json = super::snapshot_json(&mut snapshot, &[]);
         assert!(
@@ -3395,6 +3421,7 @@ mod tests {
             retransmit: Default::default(),
             prev_loss: Vec::new(),
             interception: None,
+            inner_tcp: super::InnerTcpRates::default(),
         };
         let json = super::snapshot_json(&mut snapshot, &[]);
         assert!(
@@ -3472,6 +3499,7 @@ mod tests {
             retransmit: Default::default(),
             prev_loss: Vec::new(),
             interception: None,
+            inner_tcp: super::InnerTcpRates::default(),
         };
         let json = super::snapshot_json(&mut snapshot, &[]);
         assert!(
@@ -3546,6 +3574,7 @@ mod tests {
             retransmit: Default::default(),
             prev_loss: Vec::new(),
             interception: None,
+            inner_tcp: super::InnerTcpRates::default(),
         };
         let json = super::snapshot_json(&mut snapshot, &[]);
         assert!(
@@ -3784,6 +3813,7 @@ mod tests {
             retransmit: Default::default(),
             prev_loss: Vec::new(),
             interception: None,
+            inner_tcp: super::InnerTcpRates::default(),
         }
     }
 
@@ -4002,6 +4032,27 @@ mod tests {
         // paused, so the policy never picks it as a target.
         assert_eq!(signals[1].recent_loss_rate, None);
         assert!(signals[1].paused);
+    }
+
+    #[test]
+    fn inner_tcp_rates_serialize_as_fractions_or_null() {
+        // 4.132: aggregate inner-TCP rates ride the snapshot as
+        // fractions, null while unmeasured — never fabricated 0.
+        let mut snapshot = grade_test_snapshot(vec![]);
+        let json = super::snapshot_json(&mut snapshot, &[]);
+        assert!(json.contains("\"innerOutRetransRate10s\":null"), "{json}");
+        assert!(json.contains("\"innerInDupAckRate10s\":null"), "{json}");
+        snapshot.inner_tcp = super::InnerTcpRates {
+            outbound_retransmit: Some(0.025),
+            inbound_retransmit: Some(0.0),
+            outbound_dup_ack: None,
+            inbound_dup_ack: Some(0.1),
+        };
+        let json = super::snapshot_json(&mut snapshot, &[]);
+        assert!(json.contains("\"innerOutRetransRate10s\":0.025"), "{json}");
+        assert!(json.contains("\"innerInRetransRate10s\":0"), "{json}");
+        assert!(json.contains("\"innerOutDupAckRate10s\":null"), "{json}");
+        assert!(json.contains("\"innerInDupAckRate10s\":0.1"), "{json}");
     }
 
     #[test]

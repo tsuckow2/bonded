@@ -97,6 +97,7 @@ use bonded_core::heartbeat::{
     is_idle, next_heartbeat_idle, pong_silence_timeout, standby_ping_due, IDLE_INTERVAL,
     STANDBY_PING_INTERVAL,
 };
+use bonded_core::inner_tcp::{InnerDirection, InnerTcpRates, InnerTcpTracker};
 use bonded_core::loss_window::{selected_counters, LossWindow};
 use bonded_core::session::{
     decode_observed_network, SessionFrame, SessionHeader, SessionState, FLAG_MULTIPATH_RECV,
@@ -116,6 +117,15 @@ use crate::peer_runtime;
 use bonded_core::peer_share::PeerShareDialBackNotification;
 use crate::platform::PlatformHooks;
 use crate::{establish_transport_paths_with_observer, recv_batch, ClientTransport};
+
+/// Whole seconds since the Unix epoch (the loss/inner-TCP
+/// windows' clock), 0 if the system clock is before the epoch.
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
 
 /// Heartbeat interval while active (10 s). Was a local const in
 /// the FFI worker loop; the idle interval is
@@ -187,6 +197,11 @@ pub struct SessionSummaryWindow {
     /// transport removal like every index-keyed state, so a
     /// leg's counters and loss window keep naming the same leg.
     legs: Vec<SummaryLeg>,
+    /// Latest inner-TCP rates (4.132), refreshed by the worker
+    /// on each heartbeat tick from its tracker; rendered as the
+    /// line's `inner_tcp=[...]` field. Aggregate only — no
+    /// per-flow data ever reaches the summary.
+    inner_tcp: InnerTcpRates,
 }
 
 /// One leg's session-summary state: user packet/byte counters
@@ -286,6 +301,14 @@ impl SessionSummaryWindow {
         }
     }
 
+    /// Record the latest inner-TCP rates for the next drain
+    /// (4.132). The tracker itself lives in the worker (flow
+    /// state must survive summary drains); only the four
+    /// aggregate rates cross into the window.
+    pub fn note_inner_tcp(&mut self, rates: InnerTcpRates) {
+        self.inner_tcp = rates;
+    }
+
     /// Render the summary line and reset the window. Per-leg
     /// fields are `out=<pkts>/<bytes>,in=<pkts>/<bytes>,lost10s=
     /// <x.x%|none>` (4.131): `none` while the leg's 10 s window
@@ -317,8 +340,19 @@ impl SessionSummaryWindow {
             })
             .collect::<Vec<_>>()
             .join(";");
+        let pct = |rate: Option<f64>| {
+            rate.map(|rate| format!("{:.1}%", rate * 100.0))
+                .unwrap_or_else(|| "none".to_owned())
+        };
+        let inner_tcp = format!(
+            "out_retrans={},in_retrans={},out_dup_ack={},in_dup_ack={}",
+            pct(self.inner_tcp.outbound_retransmit),
+            pct(self.inner_tcp.inbound_retransmit),
+            pct(self.inner_tcp.outbound_dup_ack),
+            pct(self.inner_tcp.inbound_dup_ack),
+        );
         let line = format!(
-            "session summary: transports={} active={} pongs={} rtt_min_ms={} rtt_avg_ms={} rtt_max_ms={} outbound_pkts={} outbound_bytes={} inbound_pkts={} inbound_bytes={} legs=[{}]",
+            "session summary: transports={} active={} pongs={} rtt_min_ms={} rtt_avg_ms={} rtt_max_ms={} outbound_pkts={} outbound_bytes={} inbound_pkts={} inbound_bytes={} legs=[{}] inner_tcp=[{}]",
             transports,
             active_index,
             self.pongs,
@@ -330,6 +364,7 @@ impl SessionSummaryWindow {
             self.inbound_pkts,
             self.inbound_bytes,
             legs,
+            inner_tcp,
         );
         *self = Self::default();
         line
@@ -1542,6 +1577,11 @@ pub trait SessionLoopSink: Send + Sync {
     fn note_outbound_sent(&self, packet_len: u64, sent_indices: &[usize]);
     /// Count one received inbound user packet on transport `index`.
     fn note_inbound_received(&self, index: usize, payload_len: u64);
+    /// Publish the latest aggregate inner-TCP rates (4.132) for
+    /// the snapshot. Default no-op: only the Android snapshot
+    /// surfaces them; the summary line carries them everywhere
+    /// the worker runs.
+    fn note_inner_tcp(&self, _rates: InnerTcpRates) {}
     /// The server-observed address of a direct path's snapshot row,
     /// for the retire frames a path-set change sends (`None` when
     /// the path has no row or no observed address yet).
@@ -2420,6 +2460,11 @@ impl<H: PlatformHooks> SessionRuntime<H> {
         // pong-silence policy landed). Vec-index keyed, reseeded
         // whenever the transport count changes (indices shift).
         let mut summary_window = SessionSummaryWindow::default();
+        // Inner-TCP retransmit/dup-ACK tracker (4.132): fed
+        // every user packet both directions below, read on the
+        // heartbeat tick for the snapshot + summary. Per-session
+        // state; dropping the worker resets it.
+        let mut inner_tcp = InnerTcpTracker::new();
         let mut last_summary = Instant::now();
         let mut data_plane = DataPlaneWatchdog::new(Instant::now());
         let mut last_pong_by_index: HashMap<usize, Instant> = (0..transports.len())
@@ -3033,6 +3078,16 @@ impl<H: PlatformHooks> SessionRuntime<H> {
                             }
 
                             let packet_len = packet.len() as u64;
+                            // Inner-TCP tracking (4.132): the
+                            // packet as the phone's stack sent
+                            // it, before any leg choice — a
+                            // retransmit here is the phone
+                            // resending, whatever leg carries it.
+                            inner_tcp.observe(
+                                &packet,
+                                InnerDirection::Outbound,
+                                unix_now_secs(),
+                            );
                             // Multipath spreading: pin this packet's
                             // flow to a transport by hash, so every
                             // path carries real traffic instead of
@@ -3481,6 +3536,15 @@ impl<H: PlatformHooks> SessionRuntime<H> {
                                     // flow the table already
                                     // tracks is counted.
                                     runtime.note_inbound(&payload);
+                                    // Inner-TCP tracking (4.132):
+                                    // inbound segments are the
+                                    // server smoltcp stack's
+                                    // transmissions to the phone.
+                                    inner_tcp.observe(
+                                        &payload,
+                                        InnerDirection::Inbound,
+                                        unix_now_secs(),
+                                    );
                                     let payload_len = payload.len() as u64;
                                     let delivered_to_tun = hooks
                                         .write_to_tun(&payload)
@@ -3632,15 +3696,20 @@ impl<H: PlatformHooks> SessionRuntime<H> {
                     // from the same live counters, so the 5-minute
                     // summary line carries each leg's lost10s=.
                     summary_window.note_wire_stats(
-                        SystemTime::now()
-                            .duration_since(UNIX_EPOCH)
-                            .map(|d| d.as_secs())
-                            .unwrap_or(0),
+                        unix_now_secs(),
                         &transports
                             .iter()
                             .map(|transport| transport.wire_stats())
                             .collect::<Vec<_>>(),
                     );
+                    // 4.132: publish inner-TCP rates to the
+                    // snapshot and the summary window on the
+                    // same tick. Rates are 10 s windowed, so
+                    // tick cadence (10 s active / 60 s idle)
+                    // only bounds freshness, like lost10s.
+                    let inner_rates = inner_tcp.rates(unix_now_secs());
+                    summary_window.note_inner_tcp(inner_rates);
+                    sink.note_inner_tcp(inner_rates);
                     let now_ms = SystemTime::now()
                         .duration_since(UNIX_EPOCH)
                         .map(|d| d.as_millis() as u64)
@@ -6911,7 +6980,7 @@ mod tests {
         let line = window.drain_line(2, 1, 1_000);
         assert_eq!(
             line,
-            "session summary: transports=2 active=1 pongs=3 rtt_min_ms=50 rtt_avg_ms=100 rtt_max_ms=150 outbound_pkts=2 outbound_bytes=1500 inbound_pkts=1 inbound_bytes=2000 legs=[0:out=1/1000,in=0/0,lost10s=none;1:out=1/500,in=1/2000,lost10s=none]"
+            "session summary: transports=2 active=1 pongs=3 rtt_min_ms=50 rtt_avg_ms=100 rtt_max_ms=150 outbound_pkts=2 outbound_bytes=1500 inbound_pkts=1 inbound_bytes=2000 legs=[0:out=1/1000,in=0/0,lost10s=none;1:out=1/500,in=1/2000,lost10s=none] inner_tcp=[out_retrans=none,in_retrans=none,out_dup_ack=none,in_dup_ack=none]"
         );
         // Per-leg counters shift on transport removal (4.127):
         // leg 1's counters keep naming the same leg at index 0.
@@ -6927,6 +6996,29 @@ mod tests {
         assert!(line.contains("pongs=0"), "{line}");
         assert!(line.contains("outbound_pkts=0"), "{line}");
         assert!(line.contains("inbound_pkts=0"), "{line}");
+    }
+
+    #[test]
+    fn session_summary_carries_inner_tcp_rates() {
+        // 4.132: aggregate inner-TCP rates render in the line,
+        // none while unmeasured, percent with one decimal.
+        let mut window = SessionSummaryWindow::default();
+        window.note_inner_tcp(InnerTcpRates {
+            outbound_retransmit: Some(0.025),
+            inbound_retransmit: Some(0.0),
+            outbound_dup_ack: None,
+            inbound_dup_ack: Some(0.1),
+        });
+        let line = window.drain_line(1, 0, 1_000);
+        assert!(
+            line.contains(
+                "inner_tcp=[out_retrans=2.5%,in_retrans=0.0%,out_dup_ack=none,in_dup_ack=10.0%]"
+            ),
+            "{line}"
+        );
+        // Drain resets to none.
+        let line = window.drain_line(1, 0, 1_000);
+        assert!(line.contains("out_retrans=none"), "{line}");
     }
 
     #[test]

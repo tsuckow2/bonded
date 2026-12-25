@@ -289,12 +289,32 @@ class LossChart extends StatelessWidget {
   final List<LossSeries> series;
   final double height;
 
-  const LossChart({super.key, required this.series, this.height = 96});
+  /// Draw the sustained-duplication threshold lines (leg loss
+  /// only; inner-TCP rates have no policy thresholds yet, 4.132,
+  /// so their chart draws none rather than inventing some).
+  final bool showThresholds;
 
-  /// Y-axis top: at least 6% (both threshold lines visible with
-  /// headroom), else the largest sample.
+  /// Y-axis floor. Leg loss floors at 6% so both thresholds stay
+  /// visible; inner-TCP rates typically live under 1%, so their
+  /// chart floors lower.
+  final double floorRate;
+
+  /// Legend value formatter; leg loss uses the "x% lost (10s)"
+  /// token, inner-TCP series pass a plain percent.
+  final String Function(double?) formatValue;
+
+  const LossChart({
+    super.key,
+    required this.series,
+    this.height = 96,
+    this.showThresholds = true,
+    this.floorRate = 0.06,
+    this.formatValue = formatLossRate,
+  });
+
+  /// Y-axis top: at least [floorRate], else the largest sample.
   double get _maxRate {
-    var maxRate = 0.06;
+    var maxRate = floorRate;
     for (final leg in series) {
       for (final sample in leg.samples) {
         if (sample != null && sample > maxRate) maxRate = sample;
@@ -316,11 +336,17 @@ class LossChart extends StatelessWidget {
             children: [
               Positioned.fill(
                 child: CustomPaint(
-                  painter: _LossPainter(series, maxRate: maxRate),
+                  painter: _LossPainter(
+                    series,
+                    maxRate: maxRate,
+                    showThresholds: showThresholds,
+                  ),
                 ),
               ),
-              _thresholdLabel(lossDupOnRate, maxRate, Colors.red),
-              _thresholdLabel(lossDupOffRate, maxRate, Colors.grey),
+              if (showThresholds) ...[
+                _thresholdLabel(lossDupOnRate, maxRate, Colors.red),
+                _thresholdLabel(lossDupOffRate, maxRate, Colors.grey),
+              ],
             ],
           ),
         ),
@@ -347,7 +373,7 @@ class LossChart extends StatelessWidget {
                   ),
                 ),
                 Text(
-                  formatLossRate(series[i].current),
+                  formatValue(series[i].current),
                   style: const TextStyle(
                     fontSize: 13,
                     fontWeight: FontWeight.bold,
@@ -378,8 +404,13 @@ class LossChart extends StatelessWidget {
 class _LossPainter extends CustomPainter {
   final List<LossSeries> series;
   final double maxRate;
+  final bool showThresholds;
 
-  _LossPainter(this.series, {required this.maxRate});
+  _LossPainter(
+    this.series, {
+    required this.maxRate,
+    this.showThresholds = true,
+  });
 
   double _y(double rate, Size size) =>
       size.height - (rate / maxRate) * size.height;
@@ -398,8 +429,10 @@ class _LossPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
-    _dashedLine(canvas, size, lossDupOnRate, Colors.red);
-    _dashedLine(canvas, size, lossDupOffRate, Colors.grey);
+    if (showThresholds) {
+      _dashedLine(canvas, size, lossDupOnRate, Colors.red);
+      _dashedLine(canvas, size, lossDupOffRate, Colors.grey);
+    }
     for (var i = 0; i < series.length; i++) {
       final samples = series[i].samples;
       if (samples.isEmpty) continue;

@@ -6,6 +6,7 @@ pub mod dns_observed;
 pub mod flow;
 pub mod grade;
 pub mod heartbeat;
+pub mod inner_tcp;
 pub mod loss_window;
 pub mod traffic_mode;
 pub mod overhead;
