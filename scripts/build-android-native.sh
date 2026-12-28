@@ -35,6 +35,33 @@ export CARGO_TARGET_DIR
 mkdir -p "$CARGO_TARGET_DIR"
 echo "Cargo target dir: $CARGO_TARGET_DIR"
 
+# --- sccache (4.139) ---
+# The shared target dir reuses registry dependencies, but workspace
+# crates are keyed by worktree path in cargo fingerprints, so a fresh
+# worktree still recompiles bonded-core/client/ffi for all three ABIs
+# (~10 min). sccache caches rustc outputs by content; with
+# SCCACHE_BASEDIRS set to the worktree root, identical sources in a
+# different worktree hit the cache and only the final link runs.
+# Used when available (BONDED_SCCACHE, PATH, or the local
+# ../.tooling/sccache convention); silently skipped otherwise, and in
+# CI. Opt out with BONDED_NO_SCCACHE=1.
+if [ -z "${CI:-}" ] && [ -z "${BONDED_NO_SCCACHE:-}" ] && [ -z "${RUSTC_WRAPPER:-}" ]; then
+  SCCACHE_BIN="${BONDED_SCCACHE:-}"
+  if [ -z "$SCCACHE_BIN" ] && command -v sccache >/dev/null 2>&1; then
+    SCCACHE_BIN="$(command -v sccache)"
+  fi
+  if [ -z "$SCCACHE_BIN" ] && [ -x "$(dirname "$WORKSPACE_ROOT")/.tooling/sccache" ]; then
+    SCCACHE_BIN="$(dirname "$WORKSPACE_ROOT")/.tooling/sccache"
+  fi
+  if [ -n "$SCCACHE_BIN" ] && [ -x "$SCCACHE_BIN" ]; then
+    export RUSTC_WRAPPER="$SCCACHE_BIN"
+    export SCCACHE_DIR="${SCCACHE_DIR:-$(dirname "$WORKSPACE_ROOT")/.sccache-bonded}"
+    export SCCACHE_CACHE_SIZE="${SCCACHE_CACHE_SIZE:-10G}"
+    export SCCACHE_BASEDIRS="$WORKSPACE_ROOT"
+    echo "sccache: $SCCACHE_BIN (dir $SCCACHE_DIR)"
+  fi
+fi
+
 # --- Android NDK toolchain, derived from the environment (never hardcoded) ---
 # The NDK comes from ANDROID_NDK_HOME, or ANDROID_HOME/ndk/<version>. The
 # per-target linker/CC/CXX/AR exports below replace the machine-specific
