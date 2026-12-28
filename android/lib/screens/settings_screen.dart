@@ -173,7 +173,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
             subtitle: const Text(
               'When a Wi-Fi network shows a simple sign-in page, '
               'Bonded accepts it for you so the connection can be '
-              'used. This accepts the network\'s terms on your '
+              'used. If the page shows a countdown first, Bonded '
+              'waits for it (up to about 90 seconds). This accepts '
+              'the network\'s terms on your '
               'behalf. Pages asking for a password, room number, '
               'or payment are never submitted — those still need '
               'you. Off unless you turn it on.',

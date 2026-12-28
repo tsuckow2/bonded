@@ -2565,7 +2565,27 @@ class BondedVpnService : VpnService() {
                                     "Accepting Wi-Fi sign-in\u2026",
                                     timeoutAfterMs = CAPTIVE_ACTING_TIMEOUT_MS,
                             )
-                            CaptivePortalFetcher(net).run()
+                            CaptivePortalFetcher(
+                                            net,
+                                            isValidated = { manager.isValidated(net) },
+                                            isNetworkAlive = {
+                                                manager.bindingFor(net) != null
+                                            },
+                                            logInfo = { message -> diagLogInfo(message) },
+                                            onWaiting = {
+                                                // Countdown portal: same
+                                                // transient notification,
+                                                // updated once; the
+                                                // outcome/cancel rules
+                                                // below are unchanged.
+                                                postCaptiveNotification(
+                                                        "Waiting for Wi-Fi sign-in\u2026",
+                                                        timeoutAfterMs =
+                                                                CAPTIVE_ACTING_TIMEOUT_MS,
+                                                )
+                                            },
+                                    )
+                                    .run()
                         },
                         logInfo = { message -> diagLogInfo(message) },
                         notifyAccepted = { /* outcome notification posted below */ },
@@ -2876,7 +2896,10 @@ class BondedVpnService : VpnService() {
         private const val NOTIFICATION_ID = 1001
         private const val CAPTIVE_NOTIFICATION_ID = 1002
         private const val CAPTIVE_RETRY_DELAY_MS = 5 * 60_000L
-        private const val CAPTIVE_ACTING_TIMEOUT_MS = 90_000L
+        // Covers the 90 s countdown wait + 30 s validation poll +
+        // fetch slack; setTimeoutAfter is only the crash backstop,
+        // the outcome path cancels programmatically.
+        private const val CAPTIVE_ACTING_TIMEOUT_MS = 180_000L
         private const val CAPTIVE_VALIDATED_LINGER_MS = 5_000L
         private const val CAPTIVE_BAIL_LINGER_MS = 20_000L
         private const val INBOUND_IDLE_SLEEP_MS = 1L

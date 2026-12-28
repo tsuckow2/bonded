@@ -1,10 +1,16 @@
 package com.bonded.bonded_app
 
 import android.net.Network
+import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.io.InputStream
 import java.net.HttpURLConnection
+import java.net.InetSocketAddress
+import java.net.Socket
 import java.net.URL
 import java.net.URLEncoder
+import java.util.zip.GZIPInputStream
 import javax.net.ssl.SSLException
 
 /**
@@ -29,6 +35,32 @@ import javax.net.ssl.SSLException
  * - HTTPS portal pages/submits are fine with a valid certificate
  *   (platform default verifier); any TLS error bails.
  * - attempt budget: 3 per network, at least 5 minutes apart.
+ *
+ * Countdown portals (plan 4.133): many portals show a timer before
+ * the accept button appears or enables. We never emulate the
+ * timer or run JS; we wait real time and re-fetch (same cookie
+ * jar, full re-classification on every poll, ~90 s cap, 5 s poll).
+ * Waiting happens only when the page is otherwise portal-plausible:
+ * no accept action yet and no disqualifying content
+ * (no-accept-action / js-shell / meta-refresh), or the one accept
+ * action is present but disabled/hidden. Any disqualifying page —
+ * including one that gains a password field mid-wait — bails
+ * immediately, exactly as before. A disabled accept is submitted
+ * anyway (HTTP ignores `disabled`; a server-side minimum wait may
+ * reject early submits) and re-submitted on each poll until it
+ * enables or the cap expires. Exhausting the wait with no accept
+ * action bails `countdown-timeout`, distinct from
+ * `no-accept-action`.
+ *
+ * Cleartext (plan 4.133 root-cause fix): the app network security
+ * config permits cleartext only for a few named domains, so
+ * HttpURLConnection throws on the plain-HTTP probe and on
+ * arbitrary portal hosts — auto-accept could never fetch a real
+ * portal page. Plain-HTTP requests therefore go over a hand-rolled
+ * HTTP/1.1 client on a raw socket bound to the captive Network
+ * (scoped to this fetcher only; the app-wide cleartext policy is
+ * unchanged), while HTTPS keeps HttpURLConnection with the
+ * platform verifier and TLS-error bail.
  *
  * The classifier, eligibility gate, budget, and handler state
  * machine are pure (no Android APIs) and unit-tested with fixtures;
@@ -59,24 +91,79 @@ internal sealed class CaptiveAction {
     abstract val url: String
     abstract val label: String
 
+    /** Present in the DOM but disabled/hidden, typically pending a
+     * countdown timer. Still submittable over HTTP. */
+    abstract val disabled: Boolean
+
     data class FormSubmit(
             override val url: String,
             override val label: String,
             val method: String, // "GET" or "POST"
             val fields: List<Pair<String, String>>,
+            override val disabled: Boolean = false,
     ) : CaptiveAction()
 
     data class Link(
             override val url: String,
             override val label: String,
+            override val disabled: Boolean = false,
     ) : CaptiveAction()
 }
 
 internal sealed class CaptiveClassification {
     data class Accept(val action: CaptiveAction) : CaptiveClassification()
 
+    /** No accept action yet, but the page asks the browser to
+     * refresh to [refreshUrl] (null = same URL) after
+     * [refreshDelayMs] — the classic countdown/interstitial shape.
+     * Only produced when nothing disqualifying is on the page. */
+    data class Wait(
+            val reason: String,
+            val refreshUrl: String?,
+            val refreshDelayMs: Long,
+    ) : CaptiveClassification()
+
     /** [reason] is a stable machine-readable bail class for logs. */
     data class Bail(val reason: String) : CaptiveClassification()
+}
+
+/** True when the element is disabled or hidden pending a timer:
+ * `disabled`/`hidden` boolean attributes, aria-disabled, or an
+ * inline display:none / visibility:hidden style. [rawAttrs] is
+ * the unparsed attribute string (boolean attributes have no
+ * value for [parseAttrs] to capture). */
+internal fun isDisabledOrHidden(rawAttrs: String, attrs: Map<String, String>): Boolean {
+    if (Regex("(?i)(?:^|\\s)(?:disabled|hidden)(?:\\s|=|$)").containsMatchIn(rawAttrs)) {
+        return true
+    }
+    if (attrs["aria-disabled"]?.lowercase() == "true") return true
+    val style = attrs["style"]?.lowercase()?.replace(" ", "").orEmpty()
+    return style.contains("display:none") || style.contains("visibility:hidden")
+}
+
+/** Parse a meta-refresh directive: (delayMs, targetUrl?) or null.
+ * Target is resolved against [pageUrl]; an unresolvable or
+ * non-http(s) target yields a null target (re-fetch same URL). */
+internal fun parseMetaRefresh(html: String, pageUrl: String): Pair<Long, String?>? {
+    for (meta in TAG_REGEX.findAll(html)) {
+        if (!meta.groupValues[1].equals("meta", ignoreCase = true)) continue
+        val attrs = parseAttrs(meta.groupValues[2])
+        if (attrs["http-equiv"]?.equals("refresh", ignoreCase = true) != true) continue
+        val content = attrs["content"]?.trim().orEmpty()
+        val match =
+                Regex("^(\\d+(?:\\.\\d+)?)\\s*(?:;\\s*url\\s*=\\s*(.+))?$", RegexOption.IGNORE_CASE)
+                        .find(content)
+                        ?: continue
+        val delayMs = ((match.groupValues[1].toDoubleOrNull() ?: 0.0) * 1000).toLong()
+        val target =
+                match.groupValues[2]
+                        .trim()
+                        .trim('"', '\'')
+                        .takeIf { it.isNotEmpty() }
+                        ?.let { resolveHttpUrl(pageUrl, it) }
+        return delayMs to target
+    }
+    return null
 }
 
 /** Accept/agree/continue/connect lexicon, small multilingual set.
@@ -300,7 +387,7 @@ internal fun classifyCaptivePage(html: String, pageUrl: String): CaptiveClassifi
         }
         val body = form.groupValues[2]
         val hiddenFields = mutableListOf<Pair<String, String>>()
-        val submitLabels = mutableListOf<Pair<String, Pair<String, String>?>>()
+        val submitLabels = mutableListOf<Triple<String, Pair<String, String>?, Boolean>>()
         for (tag in TAG_REGEX.findAll(body)) {
             val name = tag.groupValues[1].lowercase()
             val attrs = parseAttrs(tag.groupValues[2])
@@ -314,9 +401,12 @@ internal fun classifyCaptivePage(html: String, pageUrl: String): CaptiveClassifi
                                 }
                         "submit" ->
                                 submitLabels.add(
-                                        (attrs["value"] ?: "") to
+                                        Triple(
+                                                attrs["value"] ?: "",
                                                 attrs["name"]?.takeIf { it.isNotEmpty() }
-                                                        ?.let { it to (attrs["value"] ?: "") }
+                                                        ?.let { it to (attrs["value"] ?: "") },
+                                                isDisabledOrHidden(tag.groupValues[2], attrs),
+                                        )
                                 )
                     }
                 }
@@ -336,9 +426,12 @@ internal fun classifyCaptivePage(html: String, pageUrl: String): CaptiveClassifi
                     // value attribute is what gets submitted.
                     val label = inner.ifBlank { attrs["value"] ?: "" }
                     submitLabels.add(
-                            label to
+                            Triple(
+                                    label,
                                     attrs["name"]?.takeIf { it.isNotEmpty() }
-                                            ?.let { it to (attrs["value"] ?: "") }
+                                            ?.let { it to (attrs["value"] ?: "") },
+                                    isDisabledOrHidden(tag.groupValues[2], attrs),
+                            )
                     )
                 }
             }
@@ -348,13 +441,14 @@ internal fun classifyCaptivePage(html: String, pageUrl: String): CaptiveClassifi
             // e.g. Accept + Decline: choosing is the user's call.
             return CaptiveClassification.Bail("ambiguous")
         }
-        acceptSubmits.singleOrNull()?.let { (label, submitField) ->
+        acceptSubmits.singleOrNull()?.let { (label, submitField, disabled) ->
             candidates.add(
                     CaptiveAction.FormSubmit(
                             url = actionUrl,
                             label = label.trim(),
                             method = method,
                             fields = hiddenFields + listOfNotNull(submitField),
+                            disabled = disabled,
                     )
             )
         }
@@ -371,7 +465,13 @@ internal fun classifyCaptivePage(html: String, pageUrl: String): CaptiveClassifi
         if (Regex("oauth|/sso|payment|checkout|billing").containsMatchIn(urlLower)) {
             return CaptiveClassification.Bail("payment-or-sso-action")
         }
-        candidates.add(CaptiveAction.Link(url = url, label = label.trim()))
+        candidates.add(
+                    CaptiveAction.Link(
+                            url = url,
+                            label = label.trim(),
+                            disabled = isDisabledOrHidden(link.groupValues[1], attrs),
+                    )
+            )
     }
 
     val distinct = candidates.distinctBy { it.url + "|" + it.javaClass.simpleName }
@@ -379,6 +479,13 @@ internal fun classifyCaptivePage(html: String, pageUrl: String): CaptiveClassifi
         distinct.size == 1 -> CaptiveClassification.Accept(distinct.single())
         distinct.size > 1 -> CaptiveClassification.Bail("ambiguous")
         else -> {
+            // No accept action and nothing disqualifying (every
+            // bail above already fired): a meta-refresh means the
+            // portal itself will present the next step after a
+            // delay — wait for it instead of bailing.
+            parseMetaRefresh(html, pageUrl)?.let { (delayMs, target) ->
+                return CaptiveClassification.Wait("meta-refresh", target, delayMs)
+            }
             val scriptCount = Regex("(?i)<script\\b").findAll(html).count()
             if (scriptCount > 0 && text.length < 200) {
                 CaptiveClassification.Bail("js-shell")
@@ -458,7 +565,34 @@ internal sealed class CaptiveAttemptOutcome {
             val reason: String,
             val host: String?,
             val page: CaptivePageSnapshot? = null,
+            /** Sanitized exception detail for network/TLS bails
+             * (see [sanitizeCaptiveErrorDetail]); never a URL with
+             * a query, never page content. */
+            val detail: String? = null,
     ) : CaptiveAttemptOutcome()
+
+    /** The network validated while we were waiting out a
+     * countdown (user signed in, or an early disabled-submit
+     * landed). Judged exactly like a validated submit. */
+    data class AlreadyValidated(
+            val host: String?,
+            val page: CaptivePageSnapshot? = null,
+    ) : CaptiveAttemptOutcome()
+}
+
+/** Make an exception message safe and useful for the INFO log:
+ * URLs dropped whole (they can carry query tokens), long
+ * token-like runs redacted, whitespace collapsed, capped. The
+ * point is diagnosability from diagnostics alone — e.g. the
+ * cleartext-policy IOException that silently broke 4.128. */
+internal fun sanitizeCaptiveErrorDetail(error: Throwable): String? {
+    val raw = error.message?.takeIf { it.isNotBlank() } ?: return null
+    val cleaned =
+            raw.replace(Regex("(?i)\\b[a-z][a-z0-9+.-]*://\\S+"), "<url>")
+                    .replace(Regex("[A-Za-z0-9_\\-]{24,}"), "<redacted>")
+                    .replace(Regex("\\s+"), " ")
+                    .trim()
+    return cleaned.take(160).takeIf { it.isNotEmpty() }
 }
 
 internal enum class CaptiveHandlerResult {
@@ -544,10 +678,20 @@ internal class CaptivePortalHandler<N>(
             }
         }
         return when (val outcome = fetchAndSubmit(network)) {
+            is CaptiveAttemptOutcome.AlreadyValidated -> {
+                budget.reset(key)
+                logInfo(
+                        "captive-portal: validated for $key host=${outcome.host ?: "?"} " +
+                                "during countdown wait"
+                )
+                notifyAccepted(outcome.host ?: "?")
+                CaptiveHandlerResult.VALIDATED
+            }
             is CaptiveAttemptOutcome.Bailed -> {
                 logInfo(
                         "captive-portal: bailed for $key host=${outcome.host ?: "?"} " +
-                                "reason=${outcome.reason}"
+                                "reason=${outcome.reason}" +
+                                (outcome.detail?.let { " detail=\"$it\"" } ?: "")
                 )
                 // Structural fingerprint rides the bail log
                 // regardless of the capture toggle.
@@ -606,29 +750,577 @@ internal class CaptivePortalHandler<N>(
     }
 }
 
+/** One fetched page as the countdown runner sees it. */
+internal data class CaptiveFetchedPage(val status: Int, val url: String, val body: String)
+
 /**
- * Android fetcher: probe → portal page → classify → submit, every
- * request bound to the captive [Network] via
- * [Network.openConnection] so traffic egresses that Wi-Fi/ethernet
- * outside the tunnel (protect() alone could egress via cellular).
- * Redirects capped at 5, per-attempt cookie jar, ~10 s overall
- * budget, no JS, platform-default TLS verification (any TLS error
- * bails). Never logs page content.
+ * Countdown wait/poll orchestration (plan 4.133), pure: transport,
+ * clock, and sleeper are injected, so tests run on a fake clock.
+ *
+ * Wait predicate — wait only when the page is otherwise
+ * portal-plausible:
+ * - the one accept action is present but disabled/hidden, or
+ * - no accept action yet and no disqualifying content
+ *   (`no-accept-action` / `js-shell` bails, or a meta-refresh
+ *   [CaptiveClassification.Wait]).
+ * Every other bail returns immediately, on the first fetch and on
+ * every poll: a page that gains a password field mid-wait bails.
+ *
+ * Budget: [waitCapMs] total (90 s — countdowns are commonly
+ * 5–30 s, occasionally 60 s), polling every [pollMs] (5 s: soon
+ * after the button enables, at trivial load — one small GET per
+ * poll on the captive network). Meta-refresh waits follow the
+ * page's own delay, capped by the remaining budget. Sleeping is
+ * sliced at 1 s so validation-by-other-means or network loss
+ * aborts promptly. The outer budget (3 attempts/network, ≥5 min
+ * apart) is unchanged and lives in the handler/budget.
+ *
+ * A disabled accept is submitted immediately and re-submitted on
+ * each poll (HTTP ignores `disabled`; only a server-side minimum
+ * wait can reject it, and re-submitting is how that wait is
+ * satisfied). If it is still disabled at the cap, the final
+ * submit stands and validation is judged by the handler as usual.
+ * Exhausting the cap with no accept action at all bails
+ * `countdown-timeout` with the last fetched page for
+ * fingerprint/capture.
  */
-internal class CaptivePortalFetcher(private val network: Network) {
-    private data class Cookie(val name: String, val value: String, val domain: String, val path: String)
+internal class CaptiveCountdownRunner(
+        private val fetch: (String) -> CaptiveFetchedPage,
+        private val submit: (CaptiveAction) -> Unit,
+        private val snapshot: (CaptiveFetchedPage) -> CaptivePageSnapshot,
+        private val isValidated: () -> Boolean = { false },
+        private val isNetworkAlive: () -> Boolean = { true },
+        private val clockMs: () -> Long,
+        private val sleepMs: (Long) -> Unit,
+        private val logInfo: (String) -> Unit = {},
+        /** Fired once when a countdown wait begins (notification
+         * text update); auto-cancel rules stay with the caller. */
+        private val onWaiting: () -> Unit = {},
+        private val waitCapMs: Long = WAIT_CAP_MS,
+        private val pollMs: Long = POLL_MS,
+) {
+    private enum class WaitResult {
+        ELAPSED,
+        VALIDATED,
+        NETWORK_LOST,
+    }
+
+    fun run(probeUrl: String): CaptiveAttemptOutcome {
+        val startMs = clockMs()
+        val deadlineMs = startMs + waitCapMs
+        var nextUrl = probeUrl
+        var lastPage: CaptivePageSnapshot? = null
+        var lastHost: String? = null
+        var waiting = false
+
+        fun beginWait(host: String?, reason: String) {
+            if (!waiting) {
+                waiting = true
+                logInfo(
+                        "captive-portal: countdown wait start host=${host ?: "?"} " +
+                                "reason=$reason capMs=$waitCapMs pollMs=$pollMs"
+                )
+                try {
+                    onWaiting()
+                } catch (_: Exception) {
+                    // Notification update must never break the wait.
+                }
+            }
+        }
+
+        fun waitSlice(durationMs: Long): WaitResult {
+            var remaining = durationMs
+            while (remaining > 0) {
+                val slice = minOf(1_000L, remaining)
+                sleepMs(slice)
+                remaining -= slice
+                if (isValidated()) return WaitResult.VALIDATED
+                if (!isNetworkAlive()) return WaitResult.NETWORK_LOST
+            }
+            return WaitResult.ELAPSED
+        }
+
+        fun bailFromError(error: Exception): CaptiveAttemptOutcome.Bailed {
+            val reason =
+                    when (error) {
+                        is SSLException -> "tls-error"
+                        is IOException -> "network-error:${error.javaClass.simpleName}"
+                        else -> "error:${error.javaClass.simpleName}"
+                    }
+            return CaptiveAttemptOutcome.Bailed(
+                    reason,
+                    lastHost,
+                    lastPage,
+                    sanitizeCaptiveErrorDetail(error),
+            )
+        }
+
+        while (true) {
+            lastHost = hostOf(nextUrl) ?: lastHost
+            val page =
+                    try {
+                        fetch(nextUrl)
+                    } catch (e: Exception) {
+                        return bailFromError(e)
+                    }
+            lastHost = hostOf(page.url) ?: lastHost
+            val pageSnapshot = snapshot(page)
+            lastPage = pageSnapshot
+            val elapsedMs = clockMs() - startMs
+            when {
+                page.status == 204 -> {
+                    return if (isValidated()) {
+                        CaptiveAttemptOutcome.AlreadyValidated(lastHost, pageSnapshot)
+                    } else {
+                        CaptiveAttemptOutcome.Bailed("probe-passed", lastHost, pageSnapshot)
+                    }
+                }
+                page.body.isBlank() ->
+                    return CaptiveAttemptOutcome.Bailed(
+                            "empty-portal-page",
+                            lastHost,
+                            pageSnapshot,
+                    )
+            }
+            when (val classification = classifyCaptivePage(page.body, page.url)) {
+                is CaptiveClassification.Accept -> {
+                    val action = classification.action
+                    try {
+                        submit(action)
+                    } catch (e: Exception) {
+                        return bailFromError(e)
+                    }
+                    if (!action.disabled || clockMs() >= deadlineMs) {
+                        if (waiting) {
+                            logInfo(
+                                    "captive-portal: countdown poll host=${lastHost ?: "?"} " +
+                                            "elapsedMs=$elapsedMs outcome=" +
+                                            if (action.disabled) {
+                                                "disabled-accept-final-submit"
+                                            } else {
+                                                "accept"
+                                            }
+                            )
+                        }
+                        return CaptiveAttemptOutcome.Submitted(
+                                hostOf(action.url) ?: lastHost ?: "?",
+                                action.label,
+                                pageSnapshot,
+                        )
+                    }
+                    // Disabled pending a timer: the submit above may
+                    // already satisfy a server that only enforces
+                    // its own minimum wait; otherwise wait and
+                    // re-fetch/re-submit on the poll schedule.
+                    beginWait(lastHost, "disabled-accept")
+                    logInfo(
+                            "captive-portal: countdown poll host=${lastHost ?: "?"} " +
+                                    "elapsedMs=$elapsedMs outcome=disabled-accept"
+                    )
+                    when (waitSlice(minOf(pollMs, deadlineMs - clockMs()))) {
+                        WaitResult.VALIDATED ->
+                            return CaptiveAttemptOutcome.AlreadyValidated(
+                                    lastHost,
+                                    pageSnapshot,
+                            )
+                        WaitResult.NETWORK_LOST ->
+                            return CaptiveAttemptOutcome.Bailed(
+                                    "network-lost",
+                                    lastHost,
+                                    pageSnapshot,
+                            )
+                        WaitResult.ELAPSED -> nextUrl = page.url
+                    }
+                }
+                is CaptiveClassification.Wait -> {
+                    if (clockMs() >= deadlineMs) {
+                        return CaptiveAttemptOutcome.Bailed(
+                                "countdown-timeout",
+                                lastHost,
+                                pageSnapshot,
+                                "last=${classification.reason}",
+                        )
+                    }
+                    beginWait(lastHost, classification.reason)
+                    logInfo(
+                            "captive-portal: countdown poll host=${lastHost ?: "?"} " +
+                                    "elapsedMs=$elapsedMs outcome=${classification.reason} " +
+                                    "refreshDelayMs=${classification.refreshDelayMs}"
+                    )
+                    // Follow the page's own delay, capped by the
+                    // remaining budget; floor at 1 s so a 0-delay
+                    // refresh loop cannot spin fetches.
+                    val waitMs =
+                            minOf(
+                                    maxOf(classification.refreshDelayMs, 1_000L),
+                                    deadlineMs - clockMs(),
+                            )
+                    when (waitSlice(waitMs)) {
+                        WaitResult.VALIDATED ->
+                            return CaptiveAttemptOutcome.AlreadyValidated(
+                                    lastHost,
+                                    pageSnapshot,
+                            )
+                        WaitResult.NETWORK_LOST ->
+                            return CaptiveAttemptOutcome.Bailed(
+                                    "network-lost",
+                                    lastHost,
+                                    pageSnapshot,
+                            )
+                        WaitResult.ELAPSED ->
+                            nextUrl = classification.refreshUrl ?: page.url
+                    }
+                }
+                is CaptiveClassification.Bail -> {
+                    val waitable =
+                            classification.reason == "no-accept-action" ||
+                                    classification.reason == "js-shell"
+                    if (!waitable) {
+                        return CaptiveAttemptOutcome.Bailed(
+                                classification.reason,
+                                lastHost,
+                                pageSnapshot,
+                        )
+                    }
+                    if (clockMs() >= deadlineMs) {
+                        return CaptiveAttemptOutcome.Bailed(
+                                "countdown-timeout",
+                                lastHost,
+                                pageSnapshot,
+                                "last=${classification.reason}",
+                        )
+                    }
+                    beginWait(lastHost, classification.reason)
+                    logInfo(
+                            "captive-portal: countdown poll host=${lastHost ?: "?"} " +
+                                    "elapsedMs=$elapsedMs outcome=${classification.reason}"
+                    )
+                    when (waitSlice(minOf(pollMs, deadlineMs - clockMs()))) {
+                        WaitResult.VALIDATED ->
+                            return CaptiveAttemptOutcome.AlreadyValidated(
+                                    lastHost,
+                                    pageSnapshot,
+                            )
+                        WaitResult.NETWORK_LOST ->
+                            return CaptiveAttemptOutcome.Bailed(
+                                    "network-lost",
+                                    lastHost,
+                                    pageSnapshot,
+                            )
+                        WaitResult.ELAPSED -> nextUrl = page.url
+                    }
+                }
+            }
+        }
+    }
+
+    companion object {
+        const val WAIT_CAP_MS = 90_000L
+        const val POLL_MS = 5_000L
+    }
+}
+
+internal fun hostOf(url: String): String? =
+        try {
+            URL(url).host.takeIf { it.isNotEmpty() }
+        } catch (_: Exception) {
+            null
+        }
+
+/** Per-attempt cookie jar, preserved across countdown polls and
+ * redirects. Domain/path scoped; values never logged or captured
+ * (names only, for the slice-2 snapshot). */
+internal class CaptiveCookieJar {
+    private data class Cookie(
+            val name: String,
+            val value: String,
+            val domain: String,
+            val path: String,
+    )
 
     private val cookies = mutableListOf<Cookie>()
-    private val deadlineMs = System.currentTimeMillis() + ATTEMPT_BUDGET_MS
 
-    /** Every URL requested, in order (probe + redirects; submit
-     * requests append after the portal snapshot is taken). Only
-     * ever emitted query/fragment-stripped, in a capture block. */
+    fun store(url: URL, setCookieHeaders: List<String>) {
+        for (header in setCookieHeaders) {
+            val parts = header.split(';').map { it.trim() }
+            val nameValue = parts.firstOrNull()?.split('=', limit = 2) ?: continue
+            if (nameValue.size != 2 || nameValue[0].isEmpty()) continue
+            var domain = url.host.lowercase()
+            var path = "/"
+            for (attr in parts.drop(1)) {
+                val kv = attr.split('=', limit = 2)
+                if (kv.size != 2) continue
+                when (kv[0].lowercase()) {
+                    "domain" -> domain = kv[1].trim().removePrefix(".").lowercase()
+                    "path" -> path = kv[1].trim().ifEmpty { "/" }
+                }
+            }
+            cookies.removeAll { it.name == nameValue[0] && it.domain == domain && it.path == path }
+            cookies.add(Cookie(nameValue[0], nameValue[1], domain, path))
+        }
+    }
+
+    fun headerFor(url: URL): String? {
+        val host = url.host.lowercase()
+        val path = url.path.ifEmpty { "/" }
+        val matching =
+                cookies.filter { cookie ->
+                    (host == cookie.domain || host.endsWith(".${cookie.domain}")) &&
+                            path.startsWith(cookie.path)
+                }
+        if (matching.isEmpty()) return null
+        return matching.joinToString("; ") { "${it.name}=${it.value}" }
+    }
+
+    fun names(): List<String> = cookies.map { it.name }.distinct()
+}
+
+/** Plain-HTTP captive requests use the raw-socket client (the app
+ * network security config blocks cleartext HttpURLConnection to
+ * arbitrary portal hosts); HTTPS keeps HttpURLConnection. */
+internal fun captiveUsesRawSocket(url: String): Boolean =
+        url.startsWith("http://", ignoreCase = true)
+
+internal data class CaptiveRawResponse(
+        val status: Int,
+        val headers: List<Pair<String, String>>,
+        val body: ByteArray,
+) {
+    fun header(name: String): String? =
+            headers.firstOrNull { it.first.equals(name, ignoreCase = true) }?.second
+
+    fun headersNamed(name: String): List<String> =
+            headers.filter { it.first.equals(name, ignoreCase = true) }.map { it.second }
+}
+
+/**
+ * Minimal HTTP/1.1 over an already-connected [socket] (the caller
+ * binds it to the captive Network). Sends `Accept-Encoding:
+ * identity` and `Connection: close`; parses status line, headers,
+ * and a chunked / content-length / read-to-EOF body, capped at
+ * [maxBodyBytes]. Gzip is decoded if a server sends it anyway.
+ * Pure JVM — unit-tested against a loopback server fixture.
+ */
+internal fun captiveHttpOverSocket(
+        socket: Socket,
+        method: String,
+        url: URL,
+        body: String?,
+        headers: List<Pair<String, String>>,
+        maxBodyBytes: Int,
+        deadlineMs: Long = Long.MAX_VALUE,
+): CaptiveRawResponse {
+    val target = url.file.ifEmpty { "/" }
+    val bareHost = if (url.host.contains(':')) "[${url.host}]" else url.host
+    val hostHeader =
+            if (url.port != -1 && url.port != 80) {
+                "$bareHost:${url.port}"
+            } else {
+                bareHost
+            }
+    val request = StringBuilder()
+    request.append("$method $target HTTP/1.1\r\n")
+    request.append("Host: $hostHeader\r\n")
+    for ((name, value) in headers) {
+        request.append("$name: $value\r\n")
+    }
+    request.append("Accept-Encoding: identity\r\n")
+    request.append("Connection: close\r\n")
+    val bodyBytes = body?.toByteArray(Charsets.UTF_8)
+    if (bodyBytes != null) {
+        request.append("Content-Type: application/x-www-form-urlencoded\r\n")
+        request.append("Content-Length: ${bodyBytes.size}\r\n")
+    }
+    request.append("\r\n")
+    val out = socket.getOutputStream()
+    out.write(request.toString().toByteArray(Charsets.US_ASCII))
+    if (bodyBytes != null) out.write(bodyBytes)
+    out.flush()
+    // Deadline-checking wrapper: soTimeout alone resets on every
+    // read, so a slow-drip body could outlive the fetch budget.
+    val rawInput = socket.getInputStream()
+    val deadlineInput =
+            object : InputStream() {
+                override fun read(): Int {
+                    checkDeadline()
+                    return rawInput.read()
+                }
+
+                override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                    checkDeadline()
+                    return rawInput.read(buffer, offset, length)
+                }
+
+                private fun checkDeadline() {
+                    if (System.currentTimeMillis() > deadlineMs) {
+                        throw IOException("fetch budget exceeded")
+                    }
+                }
+            }
+    return parseCaptiveHttpResponse(BufferedInputStream(deadlineInput), maxBodyBytes)
+}
+
+internal fun parseCaptiveHttpResponse(
+        input: InputStream,
+        maxBodyBytes: Int,
+): CaptiveRawResponse {
+    // Skip interim 1xx responses (100 Continue etc.).
+    var status: Int
+    var headers: List<Pair<String, String>>
+    while (true) {
+        val statusLine = readHttpLine(input) ?: throw IOException("empty HTTP response")
+        val match =
+                Regex("^HTTP/\\d+(?:\\.\\d+)?\\s+(\\d{3})\\b").find(statusLine)
+                        ?: throw IOException("malformed HTTP status line")
+        status = match.groupValues[1].toInt()
+        headers = mutableListOf()
+        var headerBytes = 0
+        while (true) {
+            val line = readHttpLine(input) ?: break
+            if (line.isEmpty()) break
+            headerBytes += line.length
+            if (headerBytes > MAX_HEADER_BYTES) throw IOException("HTTP headers too large")
+            val colon = line.indexOf(':')
+            if (colon > 0) {
+                headers.add(line.substring(0, colon).trim() to line.substring(colon + 1).trim())
+            }
+        }
+        if (status !in 100..199 || status == 101) break
+    }
+    val response = CaptiveRawResponse(status, headers, ByteArray(0))
+    if (status == 204 || status == 304 || status in 100..199) return response
+    val transferEncoding = response.header("Transfer-Encoding")?.lowercase().orEmpty()
+    val contentLength = response.header("Content-Length")?.toLongOrNull()
+    val rawBody =
+            when {
+                transferEncoding.contains("chunked") -> readChunkedBody(input, maxBodyBytes)
+                contentLength != null ->
+                    readExactlyUpTo(input, minOf(contentLength, maxBodyBytes.toLong()).toInt())
+                else -> readToEofUpTo(input, maxBodyBytes)
+            }
+    val body =
+            if (response.header("Content-Encoding")?.lowercase()?.contains("gzip") == true &&
+                            rawBody.isNotEmpty()
+            ) {
+                try {
+                    GZIPInputStream(rawBody.inputStream()).use { gzip ->
+                        readToEofUpTo(gzip, maxBodyBytes)
+                    }
+                } catch (_: IOException) {
+                    rawBody
+                }
+            } else {
+                rawBody
+            }
+    return CaptiveRawResponse(status, headers, body)
+}
+
+private const val MAX_HEADER_BYTES = 64 * 1024
+
+private fun readHttpLine(input: InputStream): String? {
+    val buffer = ByteArrayOutputStream()
+    while (true) {
+        val byte = input.read()
+        if (byte < 0) {
+            return if (buffer.size() == 0) null else buffer.toString("ISO-8859-1")
+        }
+        if (byte == '\n'.code) break
+        if (byte != '\r'.code) buffer.write(byte)
+        if (buffer.size() > MAX_HEADER_BYTES) throw IOException("HTTP line too long")
+    }
+    return buffer.toString("ISO-8859-1")
+}
+
+private fun readExactlyUpTo(input: InputStream, count: Int): ByteArray {
+    val buffer = ByteArray(count)
+    var total = 0
+    while (total < count) {
+        val read = input.read(buffer, total, count - total)
+        if (read < 0) break
+        total += read
+    }
+    return buffer.copyOf(total)
+}
+
+private fun readToEofUpTo(input: InputStream, maxBytes: Int): ByteArray {
+    val out = ByteArrayOutputStream()
+    val chunk = ByteArray(8192)
+    while (out.size() < maxBytes) {
+        val read = input.read(chunk, 0, minOf(chunk.size, maxBytes - out.size()))
+        if (read < 0) break
+        out.write(chunk, 0, read)
+    }
+    return out.toByteArray()
+}
+
+private fun readChunkedBody(input: InputStream, maxBytes: Int): ByteArray {
+    val out = ByteArrayOutputStream()
+    while (true) {
+        val sizeLine = readHttpLine(input) ?: break
+        val size =
+                sizeLine.substringBefore(';').trim().toIntOrNull(16)
+                        ?: throw IOException("malformed chunk size")
+        if (size == 0) {
+            // Trailers until the blank line.
+            while (true) {
+                val trailer = readHttpLine(input)
+                if (trailer.isNullOrEmpty()) break
+            }
+            break
+        }
+        val wanted = minOf(size, maxBytes - out.size()).coerceAtLeast(0)
+        val chunk = readExactlyUpTo(input, wanted)
+        out.write(chunk)
+        if (out.size() >= maxBytes) break // connection closes anyway
+        // Skip any unread remainder of this chunk plus its CRLF.
+        var skip = (size - wanted).toLong() + 2
+        while (skip > 0) {
+            val skipped = input.skip(skip)
+            if (skipped <= 0) {
+                if (input.read() < 0) break
+                skip -= 1
+            } else {
+                skip -= skipped
+            }
+        }
+    }
+    return out.toByteArray()
+}
+
+/**
+ * Android fetcher: probe → portal page → classify → submit, every
+ * request bound to the captive [Network] so traffic egresses that
+ * Wi-Fi/ethernet outside the tunnel (protect() alone could egress
+ * via cellular). Plain HTTP goes over a raw socket bound with
+ * [Network.bindSocket] and DNS via [Network.getAllByName] — the
+ * app network security config blocks cleartext HttpURLConnection
+ * to arbitrary portal hosts, which is how 4.128 silently never
+ * fetched a real portal (plan 4.133). HTTPS keeps
+ * [Network.openConnection] with platform-default TLS verification
+ * (any TLS error bails). Redirects capped at 5, per-attempt
+ * cookie jar preserved across countdown polls, ~10 s budget per
+ * fetch (the countdown wait itself is capped separately by
+ * [CaptiveCountdownRunner]), no JS. Never logs page content.
+ */
+internal class CaptivePortalFetcher(
+        private val network: Network,
+        private val isValidated: () -> Boolean = { false },
+        private val isNetworkAlive: () -> Boolean = { true },
+        private val logInfo: (String) -> Unit = {},
+        private val onWaiting: () -> Unit = {},
+) {
+    private val cookies = CaptiveCookieJar()
+
+    /** Deadline for the fetch currently in flight (one probe/poll/
+     * submit redirect chain), refreshed per fetch so countdown
+     * polls each get their own budget. */
+    private var fetchDeadlineMs = 0L
+
+    /** Every URL requested, in order (probe + redirects + polls;
+     * submit requests append after the portal snapshot is taken).
+     * Only ever emitted query/fragment-stripped, in a capture
+     * block. */
     private val redirectChain = mutableListOf<String>()
-
-    /** Portal page as fetched, for fingerprint/capture on bail —
-     * including a submit that then throws. In memory only. */
-    private var portalPage: CaptivePageSnapshot? = null
 
     private fun snapshot(body: String, url: String): CaptivePageSnapshot =
             CaptivePageSnapshot(
@@ -636,7 +1328,7 @@ internal class CaptivePortalFetcher(private val network: Network) {
                     pageUrl = url,
                     redirectChain = redirectChain.toList(),
                     // Names only — cookie values are never captured.
-                    cookieNames = cookies.map { it.name }.distinct(),
+                    cookieNames = cookies.names(),
             )
 
     private data class Response(
@@ -647,52 +1339,22 @@ internal class CaptivePortalFetcher(private val network: Network) {
     )
 
     fun run(): CaptiveAttemptOutcome {
-        return try {
-            val probe = requestFollowingRedirects("GET", PROBE_URL, null)
-            val page = snapshot(probe.body, probe.url)
-            portalPage = page
-            when {
-                probe.status == 204 ->
-                    CaptiveAttemptOutcome.Bailed("probe-passed", hostOf(probe.url), page)
-                probe.body.isBlank() ->
-                    CaptiveAttemptOutcome.Bailed(
-                            "empty-portal-page",
-                            hostOf(probe.url),
-                            page,
-                    )
-                else ->
-                    when (val classification = classifyCaptivePage(probe.body, probe.url)) {
-                        is CaptiveClassification.Bail ->
-                            CaptiveAttemptOutcome.Bailed(
-                                    classification.reason,
-                                    hostOf(probe.url),
-                                    page,
-                            )
-                        is CaptiveClassification.Accept -> {
-                            submit(classification.action)
-                            CaptiveAttemptOutcome.Submitted(
-                                    hostOf(classification.action.url),
-                                    classification.action.label,
-                                    page,
-                            )
-                        }
-                    }
-            }
-        } catch (e: SSLException) {
-            CaptiveAttemptOutcome.Bailed("tls-error", null, portalPage)
-        } catch (e: IOException) {
-            CaptiveAttemptOutcome.Bailed(
-                    "network-error:${e.javaClass.simpleName}",
-                    null,
-                    portalPage,
-            )
-        } catch (e: Exception) {
-            CaptiveAttemptOutcome.Bailed(
-                    "error:${e.javaClass.simpleName}",
-                    null,
-                    portalPage,
-            )
-        }
+        val runner =
+                CaptiveCountdownRunner(
+                        fetch = { url ->
+                            val response = requestFollowingRedirects("GET", url, null)
+                            CaptiveFetchedPage(response.status, response.url, response.body)
+                        },
+                        submit = { action -> submit(action) },
+                        snapshot = { page -> snapshot(page.body, page.url) },
+                        isValidated = isValidated,
+                        isNetworkAlive = isNetworkAlive,
+                        clockMs = { System.currentTimeMillis() },
+                        sleepMs = { Thread.sleep(it) },
+                        logInfo = logInfo,
+                        onWaiting = onWaiting,
+                )
+        return runner.run(PROBE_URL)
     }
 
     private fun submit(action: CaptiveAction) {
@@ -720,6 +1382,7 @@ internal class CaptivePortalFetcher(private val network: Network) {
             url: String,
             body: String?,
     ): Response {
+        fetchDeadlineMs = System.currentTimeMillis() + FETCH_BUDGET_MS
         var currentMethod = method
         var currentUrl = url
         var currentBody = body
@@ -750,17 +1413,97 @@ internal class CaptivePortalFetcher(private val network: Network) {
     }
 
     private fun request(method: String, url: String, body: String?): Response {
-        val remaining = deadlineMs - System.currentTimeMillis()
-        if (remaining <= 0) throw IOException("attempt budget exceeded")
-        val connection = network.openConnection(URL(url)) as HttpURLConnection
+        val remaining = fetchDeadlineMs - System.currentTimeMillis()
+        if (remaining <= 0) throw IOException("fetch budget exceeded")
+        val timeoutMs = minOf(3_000L, remaining).toInt()
+        val parsed = URL(url)
+        val headers = mutableListOf(
+                "User-Agent" to USER_AGENT,
+                "Accept" to "text/html, */*;q=0.1",
+        )
+        cookies.headerFor(parsed)?.let { headers.add("Cookie" to it) }
+        return if (captiveUsesRawSocket(url)) {
+            requestRawHttp(method, parsed, body, headers, timeoutMs)
+        } else {
+            requestHttps(method, parsed, body, headers, timeoutMs)
+        }
+    }
+
+    /** Plain HTTP over a socket bound to the captive network,
+     * bypassing the cleartext policy that blocks
+     * HttpURLConnection to arbitrary portal hosts. DNS resolves
+     * on that network too (portal names often only resolve
+     * there). */
+    private fun requestRawHttp(
+            method: String,
+            url: URL,
+            body: String?,
+            headers: List<Pair<String, String>>,
+            timeoutMs: Int,
+    ): Response {
+        val port = if (url.port != -1) url.port else 80
+        val addresses = network.getAllByName(url.host)
+        if (addresses.isEmpty()) throw IOException("no addresses for portal host")
+        var lastError: IOException? = null
+        var connected: Socket? = null
+        for (address in addresses) {
+            val socket = Socket()
+            try {
+                network.bindSocket(socket)
+                socket.connect(InetSocketAddress(address, port), timeoutMs)
+                socket.soTimeout = timeoutMs
+                connected = socket
+                break
+            } catch (e: IOException) {
+                lastError = e
+                try {
+                    socket.close()
+                } catch (_: IOException) {}
+            }
+        }
+        val socket = connected ?: throw lastError
+                ?: IOException("could not connect to portal host")
+        try {
+            val raw =
+                    captiveHttpOverSocket(
+                            socket,
+                            method,
+                            url,
+                            body,
+                            headers,
+                            MAX_BODY_BYTES,
+                            fetchDeadlineMs,
+                    )
+            cookies.store(url, raw.headersNamed("Set-Cookie"))
+            return Response(
+                    raw.status,
+                    url.toString(),
+                    String(raw.body, charset(charsetOf(raw.header("Content-Type")))),
+                    raw.header("Location"),
+            )
+        } finally {
+            try {
+                socket.close()
+            } catch (_: IOException) {}
+        }
+    }
+
+    private fun requestHttps(
+            method: String,
+            url: URL,
+            body: String?,
+            headers: List<Pair<String, String>>,
+            timeoutMs: Int,
+    ): Response {
+        val connection = network.openConnection(url) as HttpURLConnection
         try {
             connection.instanceFollowRedirects = false
-            connection.connectTimeout = minOf(3_000L, remaining).toInt()
-            connection.readTimeout = minOf(3_000L, remaining).toInt()
+            connection.connectTimeout = timeoutMs
+            connection.readTimeout = timeoutMs
             connection.requestMethod = method
-            connection.setRequestProperty("User-Agent", USER_AGENT)
-            connection.setRequestProperty("Accept", "text/html, */*;q=0.1")
-            cookieHeader(URL(url))?.let { connection.setRequestProperty("Cookie", it) }
+            for ((name, value) in headers) {
+                connection.setRequestProperty(name, value)
+            }
             if (body != null) {
                 val bytes = body.toByteArray(Charsets.UTF_8)
                 connection.doOutput = true
@@ -772,19 +1515,13 @@ internal class CaptivePortalFetcher(private val network: Network) {
                 connection.outputStream.use { it.write(bytes) }
             }
             val status = connection.responseCode
-            storeCookies(
-                    URL(url),
+            cookies.store(
+                    url,
                     connection.headerFields.entries
                             .firstOrNull { it.key?.equals("Set-Cookie", ignoreCase = true) == true }
                             ?.value
                             .orEmpty(),
             )
-            val charset =
-                    connection.contentType
-                            ?.substringAfter("charset=", "")
-                            ?.trim()
-                            ?.takeIf { it.isNotEmpty() }
-                            ?: "UTF-8"
             val stream =
                     try {
                         connection.inputStream
@@ -800,60 +1537,29 @@ internal class CaptivePortalFetcher(private val network: Network) {
                             if (read < 0) break
                             total += read
                         }
-                        String(buffer, 0, total, charset(charset))
+                        String(buffer, 0, total, charset(charsetOf(connection.contentType)))
                     }
                             ?: ""
-            return Response(status, url, text, connection.getHeaderField("Location"))
+            return Response(status, url.toString(), text, connection.getHeaderField("Location"))
         } finally {
             connection.disconnect()
         }
     }
 
-    private fun storeCookies(url: URL, setCookieHeaders: List<String>) {
-        for (header in setCookieHeaders) {
-            val parts = header.split(';').map { it.trim() }
-            val nameValue = parts.firstOrNull()?.split('=', limit = 2) ?: continue
-            if (nameValue.size != 2 || nameValue[0].isEmpty()) continue
-            var domain = url.host.lowercase()
-            var path = "/"
-            for (attr in parts.drop(1)) {
-                val kv = attr.split('=', limit = 2)
-                if (kv.size != 2) continue
-                when (kv[0].lowercase()) {
-                    "domain" -> domain = kv[1].trim().removePrefix(".").lowercase()
-                    "path" -> path = kv[1].trim().ifEmpty { "/" }
-                }
-            }
-            cookies.removeAll { it.name == nameValue[0] && it.domain == domain && it.path == path }
-            cookies.add(Cookie(nameValue[0], nameValue[1], domain, path))
-        }
-    }
-
-    private fun cookieHeader(url: URL): String? {
-        val host = url.host.lowercase()
-        val path = url.path.ifEmpty { "/" }
-        val matching =
-                cookies.filter { cookie ->
-                    (host == cookie.domain || host.endsWith(".${cookie.domain}")) &&
-                            path.startsWith(cookie.path)
-                }
-        if (matching.isEmpty()) return null
-        return matching.joinToString("; ") { "${it.name}=${it.value}" }
-    }
-
-    private fun hostOf(url: String): String =
-            try {
-                URL(url).host
-            } catch (_: Exception) {
-                "?"
-            }
+    private fun charsetOf(contentType: String?): String =
+            contentType
+                    ?.substringAfter("charset=", "")
+                    ?.substringBefore(';')
+                    ?.trim()
+                    ?.takeIf { it.isNotEmpty() }
+                    ?: "UTF-8"
 
     companion object {
         /** Android's standard plain-HTTP connectivity probe; a
          * captive portal intercepts it with a redirect or a page. */
         const val PROBE_URL = "http://connectivitycheck.gstatic.com/generate_204"
         const val MAX_REDIRECTS = 5
-        const val ATTEMPT_BUDGET_MS = 10_000L
+        const val FETCH_BUDGET_MS = 10_000L
         const val MAX_BODY_BYTES = 512 * 1024
         const val USER_AGENT = "Mozilla/5.0 (Linux; Android) Bonded captive-portal check"
         private val REDIRECT_STATUSES = setOf(301, 302, 303, 307, 308)
