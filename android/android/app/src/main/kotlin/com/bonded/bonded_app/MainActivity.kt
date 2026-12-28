@@ -803,6 +803,9 @@ class MainActivity : FlutterActivity() {
                             }
                             (args?.get("allowLocalTraffic") as? Boolean)?.let {
                                 AppSettingsStore.setAllowLocalTraffic(this@MainActivity, it)
+                                // Apply live via TUN re-establish
+                                // when a session is running (4.135).
+                                BondedVpnService.refreshLocalTrafficRoutes()
                             }
                             (args?.get("batterySaver") as? Boolean)?.let {
                                 AppSettingsStore.setBatterySaver(this@MainActivity, it)
