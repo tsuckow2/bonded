@@ -960,9 +960,23 @@ pub const ADAPTIVE_MAX_FLOWS: usize = 4096;
 /// mode is not adaptive never get an entry — a rule pinning a flow
 /// to another mode is never touched by the policy, because the
 /// table is never consulted for it.
+/// Aggregate decision-change counts since the last drain
+/// (4.138): per-flow decision lines are DEBUG now, so the
+/// session summary carries these counts — the 2026-12-27
+/// episode was diagnosed from "373 DuplicateWhileDegraded
+/// decisions", which must survive as a number, not 373 lines.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AdaptiveDecisionCounts {
+    pub move_to: u64,
+    pub promote_to_spread: u64,
+    pub duplicate_through: u64,
+    pub duplicate_while_degraded: u64,
+}
+
 #[derive(Default)]
 pub struct AdaptiveFlowTable {
     flows: HashMap<u64, AdaptiveFlowEntry>,
+    decision_counts: AdaptiveDecisionCounts,
 }
 
 impl AdaptiveFlowTable {
@@ -977,6 +991,12 @@ impl AdaptiveFlowTable {
 
     pub fn is_empty(&self) -> bool {
         self.flows.is_empty()
+    }
+
+    /// Drain aggregate decision counts for the session summary
+    /// (4.138); resets them.
+    pub fn drain_decision_counts(&mut self) -> AdaptiveDecisionCounts {
+        std::mem::take(&mut self.decision_counts)
     }
 
     /// Pin one packet: the single entry point both pin points use.
@@ -1062,8 +1082,24 @@ impl AdaptiveFlowTable {
         // the direction-independent table key, so one flow's lines
         // correlate across its lifetime.
         let decision = entry.flow.decide(&obs, signals, now_ms);
+        match &decision {
+            AdaptiveDecision::MoveTo(_) => self.decision_counts.move_to += 1,
+            AdaptiveDecision::PromoteToSpread(_) => {
+                self.decision_counts.promote_to_spread += 1
+            }
+            AdaptiveDecision::DuplicateThrough { .. } => {
+                self.decision_counts.duplicate_through += 1
+            }
+            AdaptiveDecision::DuplicateWhileDegraded { .. } => {
+                self.decision_counts.duplicate_while_degraded += 1
+            }
+            AdaptiveDecision::Stay | AdaptiveDecision::Pinned => {}
+        }
         if decision != AdaptiveDecision::Stay {
-            tracing::info!(
+            // DEBUG (4.138): per-flow lines flooded diagnostics
+            // (131 in one upload); aggregate counts ride the
+            // session summary instead.
+            tracing::debug!(
                 flow = format!("{key:#018x}"),
                 decision = ?decision,
                 bytes_total = entry.bytes_total,

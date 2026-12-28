@@ -90,7 +90,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use bonded_core::adaptive::{AdaptiveFlowTable, AdaptivePin};
+use bonded_core::adaptive::{AdaptiveDecisionCounts, AdaptiveFlowTable, AdaptivePin};
 use bonded_core::config::{ClientConfig, SocketNetworkBindFn, SocketProtectFn};
 use bonded_core::dns_observed::ObservedAddition;
 use bonded_core::heartbeat::{
@@ -112,6 +112,7 @@ use tokio_util::sync::CancellationToken;
 use crate::path_supervisor::{
     spawn_path_supervisor, PathIndexMap, PathSupervisorState, PathsUpdate, RedialOutcome,
 };
+use crate::log_aggregate::LogAggregator;
 use crate::peer_listener::PeerShareRelayStats;
 use crate::peer_runtime;
 use bonded_core::peer_share::PeerShareDialBackNotification;
@@ -125,6 +126,17 @@ fn unix_now_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// Attempt-ritual observer lines demoted to DEBUG (4.138): the
+/// dial is starting / a loser was superseded. Outcomes
+/// (established, failed, bound) stay INFO — a hang still leaves
+/// the failure line when the dial times out, and the re-dial
+/// schedule lines carry the cadence.
+fn is_attempt_ritual(message: &str) -> bool {
+    message.starts_with("transport attempt path_index=")
+        || message.starts_with("transport attempt superseded")
+        || (message.starts_with("path ") && message.contains(" re-dial attempt "))
 }
 
 /// Heartbeat interval while active (10 s). Was a local const in
@@ -202,6 +214,9 @@ pub struct SessionSummaryWindow {
     /// line's `inner_tcp=[...]` field. Aggregate only — no
     /// per-flow data ever reaches the summary.
     inner_tcp: InnerTcpRates,
+    /// Adaptive decision counts for the window (4.138), drained
+    /// from the flow table by the worker at summary time.
+    adaptive: AdaptiveDecisionCounts,
 }
 
 /// One leg's session-summary state: user packet/byte counters
@@ -309,6 +324,12 @@ impl SessionSummaryWindow {
         self.inner_tcp = rates;
     }
 
+    /// Record adaptive decision counts drained from the flow
+    /// table for the next summary line (4.138).
+    pub fn note_adaptive(&mut self, counts: AdaptiveDecisionCounts) {
+        self.adaptive = counts;
+    }
+
     /// Render the summary line and reset the window. Per-leg
     /// fields are `out=<pkts>/<bytes>,in=<pkts>/<bytes>,lost10s=
     /// <x.x%|none>` (4.131): `none` while the leg's 10 s window
@@ -352,7 +373,7 @@ impl SessionSummaryWindow {
             pct(self.inner_tcp.inbound_dup_ack),
         );
         let line = format!(
-            "session summary: transports={} active={} pongs={} rtt_min_ms={} rtt_avg_ms={} rtt_max_ms={} outbound_pkts={} outbound_bytes={} inbound_pkts={} inbound_bytes={} legs=[{}] inner_tcp=[{}]",
+            "session summary: transports={} active={} pongs={} rtt_min_ms={} rtt_avg_ms={} rtt_max_ms={} outbound_pkts={} outbound_bytes={} inbound_pkts={} inbound_bytes={} legs=[{}] inner_tcp=[{}] adaptive=[move={},spread={},dup_through={},dup_degraded={}]",
             transports,
             active_index,
             self.pongs,
@@ -365,6 +386,10 @@ impl SessionSummaryWindow {
             self.inbound_bytes,
             legs,
             inner_tcp,
+            self.adaptive.move_to,
+            self.adaptive.promote_to_spread,
+            self.adaptive.duplicate_through,
+            self.adaptive.duplicate_while_degraded,
         );
         *self = Self::default();
         line
@@ -1177,6 +1202,12 @@ impl<H: PlatformHooks> SessionRuntime<H> {
     /// (see `AdaptiveFlowTable::on_transport_removed`). The
     /// worker calls this at every transport-vec removal,
     /// alongside its `active_index` adjustment.
+    /// Drain adaptive decision counts for the session summary
+    /// (4.138).
+    pub fn drain_adaptive_counts(&mut self) -> AdaptiveDecisionCounts {
+        self.adaptive_flows.drain_decision_counts()
+    }
+
     pub fn note_transport_removed(&mut self, removed: usize) {
         let dropped = self.adaptive_flows.on_transport_removed(removed);
         if dropped > 0 {
@@ -2147,13 +2178,29 @@ impl<H: PlatformHooks> SessionRuntime<H> {
             Some(transports) => Ok(transports),
             None => {
                 let sink_for_observer = Arc::clone(&sink);
+                let worker_log_aggregator =
+                    std::sync::Arc::new(std::sync::Mutex::new(LogAggregator::new()));
                 let attempt = tokio::time::timeout(
                     establish_timeout,
                     establish_transport_paths_with_observer(
                         &config,
                         requested_paths,
                         move |message| {
-                            tracing::info!("Worker: {message}");
+                            // 4.138: same aggregation/demotion as
+                            // the supervisor log; interception
+                            // parsing below runs on every message
+                            // regardless of suppression.
+                            if is_attempt_ritual(&message) {
+                                tracing::debug!("Worker: {message}");
+                            } else {
+                                for line in worker_log_aggregator
+                                    .lock()
+                                    .expect("log aggregator lock poisoned")
+                                    .push(message.clone())
+                                {
+                                    tracing::info!("Worker: {line}");
+                                }
+                            }
                             // The client emits a machine-readable
                             // marker when a path's attempt fails
                             // server-identity verification; record
@@ -2390,10 +2437,26 @@ impl<H: PlatformHooks> SessionRuntime<H> {
         // PathsChanged arm.
         let (redial_outcome_tx, mut redial_outcome_rx) =
             tokio::sync::mpsc::unbounded_channel::<RedialOutcome>();
-        let supervisor_log: Arc<dyn Fn(String) + Send + Sync> =
-            Arc::new(|message: String| {
-                tracing::info!("PathSupervisor: {message}");
-            });
+        // 4.138: aggregate repeated failure lines (first full,
+        // repeats counted) and demote attempt/superseded ritual
+        // to DEBUG (out of the diagnostics ring). Established /
+        // bound / failure-first-occurrence stay INFO.
+        let supervisor_log: Arc<dyn Fn(String) + Send + Sync> = {
+            let aggregator = std::sync::Mutex::new(LogAggregator::new());
+            Arc::new(move |message: String| {
+                if is_attempt_ritual(&message) {
+                    tracing::debug!("PathSupervisor: {message}");
+                    return;
+                }
+                let lines = aggregator
+                    .lock()
+                    .expect("log aggregator lock poisoned")
+                    .push(message);
+                for line in lines {
+                    tracing::info!("PathSupervisor: {line}");
+                }
+            })
+        };
         let mut runtime = SessionRuntime::new(
             Arc::clone(&hooks),
             config.clone(),
@@ -2511,7 +2574,7 @@ impl<H: PlatformHooks> SessionRuntime<H> {
                                 last_transport_change,
                             );
                             peer_pacing_idle.store(pacing_idle, Ordering::Relaxed);
-                            tracing::info!(
+                            tracing::debug!(
                                 "Worker: display interactive={interactive}"
                             );
                         }
@@ -2529,7 +2592,7 @@ impl<H: PlatformHooks> SessionRuntime<H> {
                             runtime.set_device_idle_mode(idle);
                             device_idle_mode_flag
                                 .store(idle, Ordering::Relaxed);
-                            tracing::info!("Worker: device idle mode={idle}");
+                            tracing::debug!("Worker: device idle mode={idle}");
                         }
                         Some(PathControl::TrafficRules { rules_json }) => {
                             // Live traffic-rules update (4.51,
@@ -3662,7 +3725,7 @@ impl<H: PlatformHooks> SessionRuntime<H> {
                             tokio::time::MissedTickBehavior::Delay,
                         );
                         heartbeat.tick().await;
-                        tracing::info!(
+                        tracing::debug!(
                             "Worker: heartbeat cadence changed idle={} period_secs={}",
                             outcome.heartbeat_idle,
                             outcome.heartbeat_period.as_secs()
@@ -4049,6 +4112,7 @@ impl<H: PlatformHooks> SessionRuntime<H> {
                     // 4.126 periodic session summary (INFO).
                     if now.duration_since(last_summary) >= SESSION_SUMMARY_INTERVAL {
                         last_summary = now;
+                        summary_window.note_adaptive(runtime.drain_adaptive_counts());
                         tracing::info!(
                             "{}",
                             summary_window.drain_line(
@@ -6980,7 +7044,7 @@ mod tests {
         let line = window.drain_line(2, 1, 1_000);
         assert_eq!(
             line,
-            "session summary: transports=2 active=1 pongs=3 rtt_min_ms=50 rtt_avg_ms=100 rtt_max_ms=150 outbound_pkts=2 outbound_bytes=1500 inbound_pkts=1 inbound_bytes=2000 legs=[0:out=1/1000,in=0/0,lost10s=none;1:out=1/500,in=1/2000,lost10s=none] inner_tcp=[out_retrans=none,in_retrans=none,out_dup_ack=none,in_dup_ack=none]"
+            "session summary: transports=2 active=1 pongs=3 rtt_min_ms=50 rtt_avg_ms=100 rtt_max_ms=150 outbound_pkts=2 outbound_bytes=1500 inbound_pkts=1 inbound_bytes=2000 legs=[0:out=1/1000,in=0/0,lost10s=none;1:out=1/500,in=1/2000,lost10s=none] inner_tcp=[out_retrans=none,in_retrans=none,out_dup_ack=none,in_dup_ack=none] adaptive=[move=0,spread=0,dup_through=0,dup_degraded=0]"
         );
         // Per-leg counters shift on transport removal (4.127):
         // leg 1's counters keep naming the same leg at index 0.

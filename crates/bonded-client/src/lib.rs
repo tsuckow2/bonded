@@ -56,6 +56,7 @@ use tun::Configuration;
 
 pub mod cert_proof;
 pub mod diagnostics;
+pub mod log_aggregate;
 pub mod mint_invite;
 pub mod pairing;
 pub mod peer_discovery;
@@ -783,7 +784,10 @@ where
                     rank,
                     attempt.map_err(|err| {
                         (
-                            format!("{err:#}"),
+                            // 4.138: one compact line per failure —
+                            // shortened fingerprints, duplicated
+                            // identity segment collapsed.
+                            log_aggregate::compact_error_for_log(&format!("{err:#}")),
                             cert_proof::is_identity_mismatch_error(&err),
                         )
                     }),
@@ -1394,7 +1398,7 @@ async fn establish_quic_session(config: &ClientConfig) -> anyhow::Result<QuicTra
         )
         .await
         .map_err(|e| anyhow::anyhow!("QUIC cert-proof bootstrap failed for {host}:{port}: {e}"))?;
-        info!(fingerprint = %fingerprint, "QUIC cert-proof verified");
+        debug!(fingerprint = %fingerprint, "QUIC cert-proof verified");
         (*cert_proof::make_pinned_tls_config(&fingerprint)).clone()
     } else {
         anyhow::bail!(
@@ -1491,7 +1495,7 @@ async fn establish_quic_session_with_bind(
         )
         .await
         .map_err(|e| anyhow::anyhow!("QUIC cert-proof bootstrap failed for {host}:{port}: {e}"))?;
-        info!(fingerprint = %fingerprint, bind_ip = %bind_ip, "QUIC cert-proof verified for bind-aware session");
+        debug!(fingerprint = %fingerprint, bind_ip = %bind_ip, "QUIC cert-proof verified for bind-aware session");
         (*cert_proof::make_pinned_tls_config(&fingerprint)).clone()
     } else {
         anyhow::bail!(
@@ -1880,7 +1884,7 @@ async fn request_bootstrap_json_h3(
         anyhow::bail!("HTTP/3 bootstrap requires tls_cert_fingerprint or server_public_key");
     };
 
-    info!(host = %host, port, method, path, "HTTP/3 bootstrap request");
+    debug!(host = %host, port, method, path, "HTTP/3 bootstrap request");
 
     let (_endpoint, connection) = match connect_quic_client(
         host,
@@ -1962,7 +1966,7 @@ async fn request_bootstrap_json_h3(
     let result = send_h3_json_request(&mut send_request, host, method, path, body).await;
     driver_task.abort();
     match &result {
-        Ok(_) => info!(host = %host, port, method, path, "HTTP/3 bootstrap request succeeded"),
+        Ok(_) => debug!(host = %host, port, method, path, "HTTP/3 bootstrap request succeeded"),
         Err(err) => warn!(host = %host, port, method, path, error = %err, "HTTP/3 bootstrap request failed"),
     }
     result
@@ -2098,7 +2102,7 @@ fn prepare_bound_socket_for_connect(
     // Bench instrumentation (quic-probe-diag): log, at INFO so it
     // reaches logcat, whether each dial's prepare step actually has
     // the callbacks — the WAN-session dials never logged a bind call.
-    info!(
+    debug!(
         "prepare {} socket fd={} bind_address={} network_bind={} protect={}",
         transport_name,
         fd,
@@ -2269,7 +2273,7 @@ pub(crate) async fn connect_quic_client_with_bind(
     // Bench instrumentation (quic-probe-diag): record the exact dial
     // target and bind choice, so a session dial can be compared with
     // the standalone probe's dial (same host, same bind).
-    info!(
+    debug!(
         "QUIC dial host={} resolved={} bind_ip={:?}",
         host, server_addr, bind_ip
     );
@@ -2584,7 +2588,7 @@ async fn resolve_wss_tls_connector(
     // No stored fingerprint. If we have the server public key (from pairing),
     // run the cert-proof bootstrap to fetch and verify a fingerprint.
     if !config.client.server_public_key.is_empty() {
-        info!(
+        debug!(
             host,
             port, "no TLS cert fingerprint stored; running cert-proof bootstrap"
         );
@@ -2598,7 +2602,7 @@ async fn resolve_wss_tls_connector(
         .await
         {
             Ok(fingerprint) => {
-                info!(
+                debug!(
                     fingerprint = %fingerprint,
                     "cert-proof verified; pinning TLS cert fingerprint for this session"
                 );
@@ -3365,7 +3369,7 @@ async fn run_linux_packet_loop(
                         tokio::time::MissedTickBehavior::Delay,
                     );
                     heartbeat.tick().await;
-                    info!(idle = heartbeat_idle, period_secs = period.as_secs(), "heartbeat cadence changed");
+                    debug!(idle = heartbeat_idle, period_secs = period.as_secs(), "heartbeat cadence changed");
                 }
                 // Reseed per-index pong times whenever the transport set
                 // changed size since the last tick (indices shifted).
