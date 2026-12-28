@@ -378,6 +378,32 @@ pub struct SmoltcpForwarder {
     dial_pending: Arc<Mutex<HashMap<TcpFlowKey, DialPending>>>,
     /// Upstream dial budget for the dial-first handshake.
     dial_timeout: Duration,
+    /// Per-flow client TCP state (4.134 survival): next client seq,
+    /// last client ACK number + window, so a retire poke can inject
+    /// duplicate ACKs that elicit smoltcp fast retransmit of any
+    /// segment lost with the dead leg. Written by dispatch.
+    flow_client_state: SharedFlowClientState,
+}
+
+/// Client-direction TCP state for one inner flow, as last observed.
+#[derive(Clone, Copy, Default)]
+struct FlowClientState {
+    client_next: Option<u32>,
+    last_ack: Option<u32>,
+    last_window: Option<u16>,
+}
+
+type SharedFlowClientState = Arc<Mutex<HashMap<TcpFlowKey, FlowClientState>>>;
+
+fn flow_key_of_tuple(key: &TcpFlowKey) -> u64 {
+    let mut pkt = [0u8; 24];
+    pkt[0] = 0x45;
+    pkt[9] = 6;
+    pkt[12..16].copy_from_slice(&key.client_src_ip.octets());
+    pkt[16..20].copy_from_slice(&key.dst_ip.octets());
+    pkt[20..22].copy_from_slice(&key.client_src_port.to_be_bytes());
+    pkt[22..24].copy_from_slice(&key.dst_port.to_be_bytes());
+    bonded_core::flow::flow_key(&pkt).expect("synthetic tuple packet parses")
 }
 
 /// One client SYN held while its upstream dial runs.
@@ -414,6 +440,15 @@ impl SessionContext {
         // router reads it for the server redundancy policy, so both
         // sides must share one store, not two.
         let loss = router.loss_store();
+        // Survival poke (4.134): when a transport retires, flows
+        // pinned to it may have unacked segments lost with the dead
+        // leg and smoltcp's retransmit timer backed off. Poke them
+        // with duplicate ACKs to elicit fast retransmit over the
+        // survivor — the connection lives; nothing is reset.
+        let handler_forwarder = forwarder.clone();
+        router.set_flow_poke_handler(Arc::new(move |outcome| {
+            handler_forwarder.poke_flows_on_retire(outcome);
+        }));
         Self {
             forwarder,
             router,
@@ -435,7 +470,19 @@ pub struct SessionOutboundRouter {
     /// `SessionContext::new` clones this same Arc into `ctx.loss`,
     /// so the connection tasks write the store the router reads.
     loss: Arc<crate::transport_loss::TransportLossStore>,
+    /// Survival-poke sink (4.134), installed by SessionContext::new.
+    flow_poke_handler: Arc<Mutex<Option<FlowPokeHandler>>>,
 }
+
+/// What a retire took with it (4.134): retired transport ids, flow
+/// keys pinned to them, survivor count.
+pub struct RetireOutcome {
+    pub retired: Vec<u64>,
+    pub flow_keys: Vec<u64>,
+    pub survivors: usize,
+}
+
+type FlowPokeHandler = Arc<dyn Fn(RetireOutcome) + Send + Sync>;
 
 struct RouterInner {
     transports: HashMap<u64, mpsc::UnboundedSender<SessionFrame>>,
@@ -530,6 +577,7 @@ impl SessionOutboundRouter {
             })),
             tx: tx.clone(),
             loss: Arc::new(crate::transport_loss::TransportLossStore::new()),
+            flow_poke_handler: Arc::new(Mutex::new(None)),
         };
         let task_router = router.clone();
         tokio::spawn(async move {
@@ -543,6 +591,27 @@ impl SessionOutboundRouter {
     /// the router's redundancy policy in `deliver`.
     pub fn loss_store(&self) -> Arc<crate::transport_loss::TransportLossStore> {
         self.loss.clone()
+    }
+
+    pub fn set_flow_poke_handler(&self, handler: FlowPokeHandler) {
+        *self.flow_poke_handler.lock().expect("poke handler lock poisoned") =
+            Some(handler);
+    }
+
+    /// Fire the survival poke. No-op without handler/flows/survivor.
+    /// Call with router lock released.
+    fn fire_flow_poke(&self, outcome: RetireOutcome) {
+        if outcome.flow_keys.is_empty() || outcome.survivors == 0 {
+            return;
+        }
+        let handler = self
+            .flow_poke_handler
+            .lock()
+            .expect("poke handler lock poisoned")
+            .clone();
+        if let Some(handler) = handler {
+            handler(outcome);
+        }
     }
 
     /// Hand a response frame back to the router for delivery to another
@@ -573,16 +642,37 @@ impl SessionOutboundRouter {
     /// supervisor re-dial) change nothing. Returns true when the
     /// epoch was adopted.
     pub fn adopt_epoch(&self, keep_id: u64, epoch: u64) -> bool {
-        let mut inner = self.inner.write().expect("router lock poisoned");
-        if epoch <= inner.epoch {
-            return false;
-        }
-        inner.epoch = epoch;
-        inner.transports.retain(|id, _| *id == keep_id);
-        inner.flow_last_transport.retain(|_, r| r.transport == keep_id);
-        if inner.last_active != Some(keep_id) {
-            inner.last_active = None;
-        }
+        let outcome = {
+            let mut inner = self.inner.write().expect("router lock poisoned");
+            if epoch <= inner.epoch {
+                return false;
+            }
+            inner.epoch = epoch;
+            let retired: Vec<u64> = inner
+                .transports
+                .keys()
+                .copied()
+                .filter(|id| *id != keep_id)
+                .collect();
+            let flow_keys: Vec<u64> = inner
+                .flow_last_transport
+                .iter()
+                .filter(|(_, r)| r.transport != keep_id)
+                .map(|(key, _)| *key)
+                .collect();
+            inner.transports.retain(|id, _| *id == keep_id);
+            inner.peers.retain(|id, _| *id == keep_id);
+            inner.flow_last_transport.retain(|_, r| r.transport == keep_id);
+            if inner.last_active != Some(keep_id) {
+                inner.last_active = None;
+            }
+            RetireOutcome {
+                retired,
+                flow_keys,
+                survivors: inner.transports.len(),
+            }
+        };
+        self.fire_flow_poke(outcome);
         true
     }
 
@@ -594,16 +684,27 @@ impl SessionOutboundRouter {
     }
 
     pub fn remove_transport(&self, id: u64) {
-        let mut inner = self.inner.write().expect("router lock poisoned");
-        inner.transports.remove(&id);
-        inner.peers.remove(&id);
-        // A flow whose last-used transport is gone must not keep
-        // pointing at it: the next `deliver` would skip the dead id
-        // anyway, but pruning keeps the map honest.
-        inner.flow_last_transport.retain(|_, r| r.transport != id);
-        if inner.last_active == Some(id) {
-            inner.last_active = None;
-        }
+        let outcome = {
+            let mut inner = self.inner.write().expect("router lock poisoned");
+            inner.transports.remove(&id);
+            inner.peers.remove(&id);
+            let flow_keys: Vec<u64> = inner
+                .flow_last_transport
+                .iter()
+                .filter(|(_, r)| r.transport == id)
+                .map(|(key, _)| *key)
+                .collect();
+            inner.flow_last_transport.retain(|_, r| r.transport != id);
+            if inner.last_active == Some(id) {
+                inner.last_active = None;
+            }
+            RetireOutcome {
+                retired: vec![id],
+                flow_keys,
+                survivors: inner.transports.len(),
+            }
+        };
+        self.fire_flow_poke(outcome);
     }
 
     /// Record the peer socket address a transport arrived from, so a
@@ -621,23 +722,38 @@ impl SessionOutboundRouter {
     /// they can neither receive routed frames nor ingest anything,
     /// so they are harmless — the same posture as an epoch retire.
     pub fn retire_by_peer(&self, peer: std::net::SocketAddr) -> Vec<u64> {
-        let mut inner = self.inner.write().expect("router lock poisoned");
-        let retired: Vec<u64> = inner
-            .peers
-            .iter()
-            .filter(|(_, p)| **p == peer)
-            .map(|(id, _)| *id)
-            .collect();
-        for id in &retired {
-            inner.transports.remove(id);
-            inner.peers.remove(id);
-            if inner.last_active == Some(*id) {
-                inner.last_active = None;
+        let (retired, outcome) = {
+            let mut inner = self.inner.write().expect("router lock poisoned");
+            let retired: Vec<u64> = inner
+                .peers
+                .iter()
+                .filter(|(_, p)| **p == peer)
+                .map(|(id, _)| *id)
+                .collect();
+            for id in &retired {
+                inner.transports.remove(id);
+                inner.peers.remove(id);
+                if inner.last_active == Some(*id) {
+                    inner.last_active = None;
+                }
             }
-        }
-        inner
-            .flow_last_transport
-            .retain(|_, r| !retired.contains(&r.transport));
+            let flow_keys: Vec<u64> = inner
+                .flow_last_transport
+                .iter()
+                .filter(|(_, r)| retired.contains(&r.transport))
+                .map(|(key, _)| *key)
+                .collect();
+            inner
+                .flow_last_transport
+                .retain(|_, r| !retired.contains(&r.transport));
+            let outcome = RetireOutcome {
+                retired: retired.clone(),
+                flow_keys,
+                survivors: inner.transports.len(),
+            };
+            (retired, outcome)
+        };
+        self.fire_flow_poke(outcome);
         retired
     }
 
@@ -853,11 +969,27 @@ impl SessionOutboundRouter {
                         transport_id = id,
                         "ROUTER deliver: sender closed, retrying on next transport"
                     );
-                    let mut inner = self.inner.write().expect("router lock poisoned");
-                    inner.transports.remove(&id);
-                    if inner.last_active == Some(id) {
-                        inner.last_active = None;
-                    }
+                    let outcome = {
+                        let mut inner = self.inner.write().expect("router lock poisoned");
+                        inner.transports.remove(&id);
+                        inner.peers.remove(&id);
+                        let flow_keys: Vec<u64> = inner
+                            .flow_last_transport
+                            .iter()
+                            .filter(|(_, r)| r.transport == id)
+                            .map(|(key, _)| *key)
+                            .collect();
+                        inner.flow_last_transport.retain(|_, r| r.transport != id);
+                        if inner.last_active == Some(id) {
+                            inner.last_active = None;
+                        }
+                        RetireOutcome {
+                            retired: vec![id],
+                            flow_keys,
+                            survivors: inner.transports.len(),
+                        }
+                    };
+                    self.fire_flow_poke(outcome);
                     pending = Some(returned);
                 }
             }
@@ -903,12 +1035,27 @@ impl SessionOutboundRouter {
                         transport_id = id,
                         "ROUTER deliver: redundant fan-out sender closed, pruning"
                     );
-                    let mut inner = self.inner.write().expect("router lock poisoned");
-                    inner.transports.remove(&id);
-                    inner.flow_last_transport.retain(|_, r| r.transport != id);
-                    if inner.last_active == Some(id) {
-                        inner.last_active = None;
-                    }
+                    let outcome = {
+                        let mut inner = self.inner.write().expect("router lock poisoned");
+                        inner.transports.remove(&id);
+                        inner.peers.remove(&id);
+                        let flow_keys: Vec<u64> = inner
+                            .flow_last_transport
+                            .iter()
+                            .filter(|(_, r)| r.transport == id)
+                            .map(|(key, _)| *key)
+                            .collect();
+                        inner.flow_last_transport.retain(|_, r| r.transport != id);
+                        if inner.last_active == Some(id) {
+                            inner.last_active = None;
+                        }
+                        RetireOutcome {
+                            retired: vec![id],
+                            flow_keys,
+                            survivors: inner.transports.len(),
+                        }
+                    };
+                    self.fire_flow_poke(outcome);
                     if is_last {
                         pending = Some(returned);
                     }
@@ -1138,12 +1285,15 @@ impl SmoltcpForwarder {
 
         let (cmd_tx, cmd_rx) = std::sync::mpsc::sync_channel::<PollCommand>(8192);
         let tcp_flows: SharedTcpFlowMap = Arc::new(Mutex::new(TcpFlowMap::default()));
+        let flow_client_state: SharedFlowClientState =
+            Arc::new(Mutex::new(HashMap::new()));
 
         let work_thread = work.clone();
         let tcp_stats_thread = tcp_stats.clone();
         let outbound_thread = outbound_tx.clone();
         let seq_thread = outbound_seq.clone();
         let tcp_flows_thread = tcp_flows.clone();
+        let flow_client_state_thread = flow_client_state.clone();
         let tokio_handle = tokio::runtime::Handle::current();
         // The echo listener binds on the same runtime; keep a clone
         // because the poll-thread spawn below moves the original.
@@ -1161,6 +1311,7 @@ impl SmoltcpForwarder {
                     tokio_handle,
                     tcp_stats_thread,
                     tcp_flows_thread,
+                    flow_client_state_thread,
                 );
             })
             .expect("smoltcp poll thread should spawn");
@@ -1189,6 +1340,7 @@ impl SmoltcpForwarder {
             ingested_packets: AtomicU64::new(0),
             dial_pending: Arc::new(Mutex::new(HashMap::new())),
             dial_timeout: DIAL_TIMEOUT,
+            flow_client_state,
         }
     }
 
@@ -1303,6 +1455,30 @@ impl SmoltcpForwarder {
             dst_ip,
             dst_port,
         };
+
+        // Survival-poke state (4.134): track client seq/ack/window.
+        if let Some((seq_end, ack, window)) = parse_tcp_client_state(payload) {
+            let mut states = self
+                .flow_client_state
+                .lock()
+                .expect("flow client state lock should not be poisoned");
+            if states.len() >= MAX_FLOW_LAST_TRANSPORT_ENTRIES
+                && !states.contains_key(&key)
+            {
+                if let Some(victim) = states.keys().next().copied() {
+                    states.remove(&victim);
+                }
+            }
+            let entry = states.entry(key).or_default();
+            entry.client_next = Some(match entry.client_next {
+                Some(cur) if (seq_end.wrapping_sub(cur) as i32) <= 0 => cur,
+                _ => seq_end,
+            });
+            if let Some(ack) = ack {
+                entry.last_ack = Some(ack);
+                entry.last_window = Some(window);
+            }
+        }
 
         // A live flow owns this tuple: its mapped port is reused (a
         // retransmitted SYN for a live flow must NOT create a second
@@ -1467,6 +1643,51 @@ impl SmoltcpForwarder {
             *flag = true;
             cvar.notify_one();
         });
+    }
+
+    /// Survival poke (4.134): flows pinned to a retired transport
+    /// may have unacked downlink segments lost with the dead leg
+    /// and smoltcp's retransmit timer backed off (delay doubles per
+    /// expiry, uncapped). Inject duplicate ACKs so smoltcp fast-
+    /// retransmits over the survivor immediately. The connection
+    /// is never reset; a migrated flow's poke is a harmless dup ACK.
+    fn poke_flows_on_retire(&self, outcome: RetireOutcome) {
+        let wanted: HashSet<u64> = outcome.flow_keys.iter().copied().collect();
+        let keys: Vec<TcpFlowKey> = {
+            let flows = self
+                .tcp_flows
+                .lock()
+                .expect("tcp flow map lock should not be poisoned");
+            flows
+                .by_tuple
+                .keys()
+                .copied()
+                .filter(|key| wanted.contains(&flow_key_of_tuple(key)))
+                .collect()
+        };
+        if keys.is_empty() {
+            return;
+        }
+        info!(
+            session_id = self.session_id,
+            flows = keys.len(),
+            "retire poke: eliciting retransmit for flows pinned to retired transport"
+        );
+        if self
+            .cmd_tx
+            .try_send(PollCommand::PokeFlows { keys })
+            .is_err()
+        {
+            warn!(
+                session_id = self.session_id,
+                "retire poke: smoltcp command channel full, poke dropped"
+            );
+            return;
+        }
+        let (lock, cvar) = &*self.work;
+        let mut flag = lock.lock().expect("work lock should not be poisoned");
+        *flag = true;
+        cvar.notify_one();
     }
 
     /// Hand one (already rewritten) inbound packet to the smoltcp poll
@@ -1672,6 +1893,9 @@ enum PollCommand {
         syn_seq: u32,
         syn_payload_len: u32,
     },
+    /// Survival poke (4.134): inject duplicate ACKs for these flows
+    /// to elicit fast retransmit after a leg retire.
+    PokeFlows { keys: Vec<TcpFlowKey> },
 }
 
 // ── Pending / established connection state ─────────────────────────────────────
@@ -1706,7 +1930,13 @@ struct ActiveTcpConn {
     client_src_ip: Ipv4Addr,
     client_src_port: u16,
     /// Bytes from smoltcp → bridge task (to forward to real server).
-    to_bridge: tokio::sync::mpsc::UnboundedSender<Bytes>,
+    /// Taken (dropped) on client FIN so the bridge shuts down its
+    /// destination writer while still reading (4.134 half-close).
+    to_bridge: Option<tokio::sync::mpsc::UnboundedSender<Bytes>>,
+    /// When the bridge/destination side died and we FIN-closed the
+    /// smoltcp socket; reaped after a grace if the client never
+    /// completes the close handshake.
+    bridge_gone_at: Option<Instant>,
     /// Bytes from bridge task (real server) → smoltcp.
     from_bridge: std::sync::mpsc::Receiver<Bytes>,
     /// Current bridge chunk that was only partially accepted by smoltcp.
@@ -1807,6 +2037,7 @@ fn smoltcp_poll_thread(
     tokio_handle: tokio::runtime::Handle,
     tcp_stats: Arc<std::sync::RwLock<TcpStats>>,
     tcp_flows: SharedTcpFlowMap,
+    flow_client_state: SharedFlowClientState,
 ) {
     let tx_ring: Rc<RefCell<VecDeque<Vec<u8>>>> = Rc::new(RefCell::new(VecDeque::new()));
     let mut device = RingDevice {
@@ -1962,6 +2193,38 @@ fn smoltcp_poll_thread(
                         syn_seq,
                         syn_payload_len,
                     );
+                }
+                Ok(PollCommand::PokeFlows { keys }) => {
+                    // Inject 3 duplicate ACKs per flow (smoltcp
+                    // fast-retransmit threshold) using the client's
+                    // last observed seq/ack/window. No-op for flows
+                    // with nothing unacked.
+                    let states = flow_client_state
+                        .lock()
+                        .expect("flow client state lock should not be poisoned");
+                    let flows = tcp_flows
+                        .lock()
+                        .expect("tcp flow map lock should not be poisoned");
+                    for key in &keys {
+                        let (Some(state), Some(mapped)) = (
+                            states.get(key).copied(),
+                            flows.by_tuple.get(key).copied(),
+                        ) else {
+                            continue;
+                        };
+                        let (Some(seq), Some(ack), Some(window)) = (
+                            state.client_next,
+                            state.last_ack,
+                            state.last_window,
+                        ) else {
+                            continue;
+                        };
+                        for _ in 0..3 {
+                            device.rx.push_back(build_poke_ack(
+                                key, mapped, seq, ack, window,
+                            ));
+                        }
+                    }
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -2160,7 +2423,8 @@ fn smoltcp_poll_thread(
                     dst_port: p.dst_port,
                     client_src_ip: p.client_src_ip,
                     client_src_port: p.client_src_port,
-                    to_bridge: to_bridge_tx,
+                    to_bridge: Some(to_bridge_tx),
+                    bridge_gone_at: None,
                     from_bridge: from_bridge_rx,
                     pending_from_bridge: None,
                 },
@@ -2173,13 +2437,21 @@ fn smoltcp_poll_thread(
             let socket = sockets.get_mut::<stcp::Socket>(handle);
             let conn = active.get_mut(&handle).unwrap();
 
+            // Client FIN (CloseWait): half-close toward destination
+            // by dropping the bridge sender; bridge keeps reading
+            // destination→client until its EOF (4.134).
+            if socket.state() == stcp::State::CloseWait && !socket.can_recv() {
+                conn.to_bridge = None;
+            }
             // Data smoltcp received from client → send to bridge task for
             // forwarding to the real server.
             if socket.can_recv() {
                 let _ = socket.recv(|data| {
                     if !data.is_empty() {
                         let bytes = Bytes::copy_from_slice(data);
-                        let _ = conn.to_bridge.send(bytes);
+                        if let Some(to_bridge) = &conn.to_bridge {
+                        let _ = to_bridge.send(bytes);
+                    }
                         if let Ok(mut stats) = tcp_stats.write() {
                             if let Some(r) = stats.flows.get_mut(&handle) {
                                 r.client_to_remote = r.client_to_remote.saturating_add(1);
@@ -2213,13 +2485,17 @@ fn smoltcp_poll_thread(
                         }
                         Err(std::sync::mpsc::TryRecvError::Empty) => break,
                         Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                            // The bridge task is gone (the real-server
-                            // connection died with it): this flow can never
-                            // receive again. Abort the smoltcp socket so
-                            // the closed-connection cleanup reaps the flow
-                            // and frees its mapped port instead of leaving
-                            // a zombie connection behind.
-                            socket.abort();
+                            // Destination side closed/died (4.134):
+                            // FIN-close the smoltcp socket so the
+                            // client app sees EOF and can reconnect
+                            // itself. Previously abort() sent nothing
+                            // and the original channel sender kept
+                            // this arm unreachable on destination
+                            // EOF, wedging the flow silently.
+                            if conn.bridge_gone_at.is_none() {
+                                conn.bridge_gone_at = Some(Instant::now());
+                                socket.close();
+                            }
                             break;
                         }
                     }
@@ -2264,12 +2540,20 @@ fn smoltcp_poll_thread(
             .copied()
             .filter(|h| {
                 let s = sockets.get::<stcp::Socket>(*h);
-                !s.is_active() && s.state() != stcp::State::Listen
+                (!s.is_active() && s.state() != stcp::State::Listen)
+                    || active
+                        .get(h)
+                        .and_then(|c| c.bridge_gone_at)
+                        .map(|at| at.elapsed() > Duration::from_secs(30))
+                        .unwrap_or(false)
             })
             .collect();
         for h in closed {
             if let Some(conn) = active.remove(&h) {
                 free_tcp_flow(&tcp_flows, &conn.key());
+                if let Ok(mut states) = flow_client_state.lock() {
+                    states.remove(&conn.key());
+                }
                 // Normally already taken at promotion; drop defensively.
                 pending_streams.remove(&conn.key());
             }
@@ -2346,72 +2630,92 @@ async fn tcp_bridge_task(
     debug!(session_id, %dst, "TCP bridge: connected (pre-dialed)");
 
     let (mut reader, mut writer) = stream.into_split();
-    let to_smoltcp_read = to_smoltcp.clone();
-    let work_read = work.clone();
-    let tcp_stats_read = tcp_stats.clone();
-    let tcp_bridge_dump_read = tcp_bridge_dump.clone();
-
-    // Spawn a separate task to pump data from the real server → smoltcp.
-    let read_task = tokio::spawn(async move {
-        let mut buf = vec![0u8; 65535];
-        loop {
-            match reader.read(&mut buf).await {
-                Ok(0) => break,
-                Ok(n) => {
-                    let bytes = Bytes::copy_from_slice(&buf[..n]);
-                    if let Some(dump) = &tcp_bridge_dump_read {
-                        dump.record(
-                            session_id,
-                            conn_id,
-                            TcpBridgeDumpDirection::RemoteToSmoltcp,
-                            bytes.as_ref(),
-                        );
-                    }
-                    if let Ok(mut stats) = tcp_stats_read.write() {
-                        if let Some(record) =
-                            stats.flows.values_mut().find(|r| r.conn_id == conn_id)
-                        {
-                            record.bridge_read_chunks = record.bridge_read_chunks.saturating_add(1);
-                            record.bridge_read_bytes =
-                                record.bridge_read_bytes.saturating_add(n as u64);
-                            record.last_activity_at = SystemTime::now();
+    // Full-duplex with half-close propagation (4.134):
+    // - destination EOF/error: drop the sole to_smoltcp sender so
+    //   the poll thread FIN-closes toward the client (previously
+    //   the bridge main task held a clone, the disconnect was
+    //   never observed, and the flow wedged silently);
+    // - client FIN (from_smoltcp closed): shutdown the destination
+    //   writer, keep reading destination→client until its EOF.
+    let mut to_smoltcp = Some(to_smoltcp);
+    let mut client_open = true;
+    let mut buf = vec![0u8; 65535];
+    loop {
+        tokio::select! {
+            read = reader.read(&mut buf) => {
+                match read {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let bytes = Bytes::copy_from_slice(&buf[..n]);
+                        if let Some(dump) = &tcp_bridge_dump {
+                            dump.record(
+                                session_id,
+                                conn_id,
+                                TcpBridgeDumpDirection::RemoteToSmoltcp,
+                                bytes.as_ref(),
+                            );
+                        }
+                        if let Ok(mut stats) = tcp_stats.write() {
+                            if let Some(record) =
+                                stats.flows.values_mut().find(|r| r.conn_id == conn_id)
+                            {
+                                record.bridge_read_chunks =
+                                    record.bridge_read_chunks.saturating_add(1);
+                                record.bridge_read_bytes =
+                                    record.bridge_read_bytes.saturating_add(n as u64);
+                                record.last_activity_at = SystemTime::now();
+                            }
+                        }
+                        let Some(sender) = &to_smoltcp else { break };
+                        if sender.send(bytes).is_err() {
+                            break;
+                        }
+                        let (lock, cvar) = &*work;
+                        if let Ok(mut flag) = lock.lock() {
+                            *flag = true;
+                            cvar.notify_one();
                         }
                     }
-                    if to_smoltcp_read.send(bytes).is_err() {
+                    Err(err) => {
+                        debug!(session_id, conn_id, error = %err, "TCP bridge: read error");
                         break;
                     }
-                    // Wake smoltcp poll thread so it picks up the new data.
-                    let (lock, cvar) = &*work_read;
-                    if let Ok(mut flag) = lock.lock() {
-                        *flag = true;
-                        cvar.notify_one();
-                    }
                 }
-                Err(err) => {
-                    debug!(session_id, conn_id, error = %err, "TCP bridge: read error");
-                    break;
+            }
+            bytes = from_smoltcp.recv(), if client_open => {
+                match bytes {
+                    Some(bytes) => {
+                        if let Some(dump) = &tcp_bridge_dump {
+                            dump.record(
+                                session_id,
+                                conn_id,
+                                TcpBridgeDumpDirection::SmoltcpToRemote,
+                                bytes.as_ref(),
+                            );
+                        }
+                        if let Err(err) = writer.write_all(&bytes).await {
+                            debug!(session_id, conn_id, error = %err, "TCP bridge: write error");
+                            break;
+                        }
+                    }
+                    None => {
+                        // Client half-closed: FIN toward destination,
+                        // keep reading its remaining output.
+                        client_open = false;
+                        let _ = writer.shutdown().await;
+                    }
                 }
             }
         }
-    });
-
-    // Pump data from smoltcp → real server.
-    while let Some(bytes) = from_smoltcp.recv().await {
-        if let Some(dump) = &tcp_bridge_dump {
-            dump.record(
-                session_id,
-                conn_id,
-                TcpBridgeDumpDirection::SmoltcpToRemote,
-                bytes.as_ref(),
-            );
-        }
-        if let Err(err) = writer.write_all(&bytes).await {
-            debug!(session_id, conn_id, error = %err, "TCP bridge: write error");
-            break;
-        }
     }
-
-    read_task.abort();
+    // Dropping to_smoltcp here is the destination-EOF signal the
+    // poll thread turns into a FIN toward the client.
+    drop(to_smoltcp.take());
+    let (lock, cvar) = &*work;
+    if let Ok(mut flag) = lock.lock() {
+        *flag = true;
+        cvar.notify_one();
+    }
     debug!(session_id, conn_id, %dst, "TCP bridge: closed");
 }
 
@@ -3140,6 +3444,66 @@ fn build_ipv4_tcp_rst(
 /// Extract a SYN's sequence number and payload length (for the RST ACK
 /// number: ack = seq + 1 + payload bytes). Returns None for packets that
 /// are not IPv4/TCP or are too short.
+/// (seq_end, ack_if_ack_flag, window) for a client TCP segment.
+fn parse_tcp_client_state(packet: &[u8]) -> Option<(u32, Option<u32>, u16)> {
+    if packet.len() < 40 || packet[0] >> 4 != 4 || packet[9] != 6 {
+        return None;
+    }
+    let ihl_bytes = ((packet[0] & 0x0f) as usize) * 4;
+    if ihl_bytes < 20 || packet.len() < ihl_bytes + 20 {
+        return None;
+    }
+    let total_len = u16::from_be_bytes([packet[2], packet[3]]) as usize;
+    let end = total_len.min(packet.len());
+    let tcp = &packet[ihl_bytes..];
+    let tcp_hlen = ((tcp[12] >> 4) as usize) * 4;
+    if tcp_hlen < 20 || end < ihl_bytes + tcp_hlen {
+        return None;
+    }
+    let seq = u32::from_be_bytes([tcp[4], tcp[5], tcp[6], tcp[7]]);
+    let payload_len = (end - ihl_bytes - tcp_hlen) as u32;
+    let flags = tcp[13];
+    let syn_fin = u32::from(flags & 0x02 != 0) + u32::from(flags & 0x01 != 0);
+    let seq_end = seq.wrapping_add(payload_len).wrapping_add(syn_fin);
+    let ack = if flags & TCP_FLAG_ACK != 0 {
+        Some(u32::from_be_bytes([tcp[8], tcp[9], tcp[10], tcp[11]]))
+    } else {
+        None
+    };
+    let window = u16::from_be_bytes([tcp[14], tcp[15]]);
+    Some((seq_end, ack, window))
+}
+
+/// Craft a bare ACK segment client→smoltcp for the retire poke:
+/// src is the client, dst is SMOLTCP_IP:mapped_port (the form
+/// dispatch would have rewritten a real client ACK into).
+fn build_poke_ack(
+    key: &TcpFlowKey,
+    mapped_port: u16,
+    seq: u32,
+    ack: u32,
+    window: u16,
+) -> Vec<u8> {
+    let mut pkt = vec![0u8; 40];
+    pkt[0] = 0x45;
+    pkt[2..4].copy_from_slice(&40u16.to_be_bytes());
+    pkt[6..8].copy_from_slice(&0x4000u16.to_be_bytes());
+    pkt[8] = 64;
+    pkt[9] = 6;
+    pkt[12..16].copy_from_slice(&key.client_src_ip.octets());
+    pkt[16..20].copy_from_slice(&SMOLTCP_IP_ARRAY);
+    pkt[20..22].copy_from_slice(&key.client_src_port.to_be_bytes());
+    pkt[22..24].copy_from_slice(&mapped_port.to_be_bytes());
+    pkt[24..28].copy_from_slice(&seq.to_be_bytes());
+    pkt[28..32].copy_from_slice(&ack.to_be_bytes());
+    pkt[32] = 0x50;
+    pkt[33] = TCP_FLAG_ACK;
+    pkt[34..36].copy_from_slice(&window.to_be_bytes());
+    let ip_cksum = ipv4_checksum(&pkt[..20]);
+    pkt[10..12].copy_from_slice(&ip_cksum.to_be_bytes());
+    pkt
+}
+
 fn parse_tcp_syn_seq(packet: &[u8]) -> Option<(u32, u32)> {
     if packet.len() < 40 {
         return None;
@@ -5901,6 +6265,231 @@ mod tests {
                 sockets: SocketSet::new(vec![]),
             }
         }
+    }
+
+
+    // ── Survival (4.134): leg death must not kill inner TCP ─────
+
+    struct SurvivalHarness {
+        ctx: SessionContext,
+        client: ChurnClient,
+        handle: SocketHandle,
+        rx1: mpsc::UnboundedReceiver<SessionFrame>,
+        rx2: mpsc::UnboundedReceiver<SessionFrame>,
+        frame_seq: u64,
+        dst_port: u16,
+        drop_downlink: bool,
+    }
+
+    impl SurvivalHarness {
+        async fn new(server: impl FnOnce(std::net::TcpStream) + Send + 'static) -> Self {
+            let listener =
+                std::net::TcpListener::bind((Ipv4Addr::new(127, 0, 0, 1), 0))
+                    .expect("bind server");
+            let dst_port = listener.local_addr().expect("addr").port();
+            std::thread::spawn(move || {
+                if let Ok((stream, _)) = listener.accept() {
+                    server(stream);
+                }
+            });
+            let (router, router_tx) = SessionOutboundRouter::new();
+            let forwarder = Arc::new(SmoltcpForwarder::new(
+                46,
+                router_tx,
+                Arc::new(AtomicU64::new(0)),
+                std::net::SocketAddr::from(([192, 0, 2, 53], 53)),
+            ));
+            let ctx = SessionContext::new(forwarder, router);
+            let (tx1, rx1) = mpsc::unbounded_channel::<SessionFrame>();
+            let (tx2, rx2) = mpsc::unbounded_channel::<SessionFrame>();
+            ctx.router.add_transport(1, tx1);
+            ctx.router.add_transport(2, tx2);
+            ctx.router.note_peer(1, "192.168.1.1:40001".parse().unwrap());
+            ctx.router.note_peer(2, "172.56.203.1:40002".parse().unwrap());
+            ctx.router
+                .note_frame_flags(bonded_core::session::FLAG_MULTIPATH_RECV);
+            let mut client = ChurnClient::new();
+            let rx_buf = stcp::SocketBuffer::new(vec![0u8; 8192]);
+            let tx_buf = stcp::SocketBuffer::new(vec![0u8; 8192]);
+            let mut socket = stcp::Socket::new(rx_buf, tx_buf);
+            let cx = client.iface.context();
+            socket
+                .connect(cx, (Ipv4Address::new(127, 0, 0, 1), dst_port), 41000)
+                .expect("client connect");
+            let handle = client.sockets.add(socket);
+            let mut h = Self {
+                ctx,
+                client,
+                handle,
+                rx1,
+                rx2,
+                frame_seq: 0,
+                dst_port,
+                drop_downlink: false,
+            };
+            h.pump_until(|h| {
+                h.client.sockets.get::<stcp::Socket>(h.handle).state()
+                    == stcp::State::Established
+            })
+            .await;
+            h
+        }
+
+        fn pump_once(&mut self) {
+            while let Ok(frame) = self.rx1.try_recv() {
+                if !self.drop_downlink {
+                    self.client.device.rx.push_back(frame.payload.to_vec());
+                }
+            }
+            while let Ok(frame) = self.rx2.try_recv() {
+                if !self.drop_downlink {
+                    self.client.device.rx.push_back(frame.payload.to_vec());
+                }
+            }
+            self.client.iface.poll(
+                smoltcp_now(),
+                &mut self.client.device,
+                &mut self.client.sockets,
+            );
+            while let Some(pkt) = self.client.device.tx.borrow_mut().pop_front() {
+                self.frame_seq += 1;
+                let frame = SessionFrame {
+                    header: SessionHeader {
+                        connection_id: 46,
+                        sequence: self.frame_seq,
+                        flags: bonded_core::session::FLAG_MULTIPATH_RECV,
+                    },
+                    payload: pkt.into(),
+                };
+                self.ctx.router.note_frame(1, &frame);
+                self.ctx.forwarder.ingest_packet(frame);
+            }
+        }
+
+        async fn pump_until(&mut self, mut done: impl FnMut(&mut Self) -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                self.pump_once();
+                if done(self) {
+                    return;
+                }
+                assert!(Instant::now() < deadline, "pump_until timed out");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+
+        async fn recv_exact(&mut self, n: usize) -> Vec<u8> {
+            let mut received = Vec::new();
+            self.pump_until(|h| {
+                let socket = h.client.sockets.get_mut::<stcp::Socket>(h.handle);
+                if socket.can_recv() {
+                    let _ = socket.recv(|data| {
+                        received.extend_from_slice(data);
+                        (data.len(), ())
+                    });
+                }
+                received.len() >= n
+            })
+            .await;
+            received
+        }
+    }
+
+    fn echo_server(mut stream: std::net::TcpStream) {
+        use std::io::{Read, Write};
+        let mut buf = [0u8; 64];
+        loop {
+            match stream.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if stream.write_all(&buf[..n]).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn survival_destination_close_sends_fin_to_client() {
+        // Destination closes idle connection: client must see FIN
+        // (CloseWait), not hang forever.
+        let (close_tx, close_rx) = std::sync::mpsc::channel::<()>();
+        let mut h = SurvivalHarness::new(move |mut stream| {
+            use std::io::{Read, Write};
+            let mut buf = [0u8; 64];
+            if let Ok(n) = stream.read(&mut buf) {
+                let _ = stream.write_all(&buf[..n]);
+            }
+            let _ = close_rx.recv();
+            // drop stream: destination FIN
+        })
+        .await;
+        h.client
+            .sockets
+            .get_mut::<stcp::Socket>(h.handle)
+            .send_slice(b"ping")
+            .expect("send");
+        assert_eq!(&h.recv_exact(4).await[..4], b"ping");
+        close_tx.send(()).unwrap();
+        h.pump_until(|h| {
+            matches!(
+                h.client.sockets.get::<stcp::Socket>(h.handle).state(),
+                stcp::State::CloseWait | stcp::State::Closed
+            )
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn survival_client_half_close_still_receives() {
+        // Client FIN: destination sees EOF, its reply still arrives.
+        let mut h = SurvivalHarness::new(|mut stream| {
+            use std::io::{Read, Write};
+            let mut buf = Vec::new();
+            let _ = stream.read_to_end(&mut buf);
+            let _ = stream.write_all(b"reply-after-eof");
+        })
+        .await;
+        let socket = h.client.sockets.get_mut::<stcp::Socket>(h.handle);
+        socket.send_slice(b"request").expect("send");
+        socket.close();
+        let received = h.recv_exact(15).await;
+        assert_eq!(&received[..15], b"reply-after-eof");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn survival_retire_poke_retransmits_lost_segment() {
+        // Downlink segment lost with dying leg; retire poke must
+        // elicit fast retransmit over survivor, connection lives.
+        let mut h = SurvivalHarness::new(echo_server).await;
+        h.client
+            .sockets
+            .get_mut::<stcp::Socket>(h.handle)
+            .send_slice(b"ping")
+            .expect("send");
+        assert_eq!(&h.recv_exact(4).await[..4], b"ping");
+        // Next echo reply is lost (dead leg), then leg retires.
+        h.drop_downlink = true;
+        h.client
+            .sockets
+            .get_mut::<stcp::Socket>(h.handle)
+            .send_slice(b"pong")
+            .expect("send");
+        // Let request reach server and reply get dropped.
+        for _ in 0..20 {
+            h.pump_once();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        h.drop_downlink = false;
+        h.ctx.router.retire_by_peer("192.168.1.1:40001".parse().unwrap());
+        let received = h.recv_exact(4).await;
+        assert_eq!(&received[..4], b"pong");
+        assert_eq!(
+            h.client.sockets.get::<stcp::Socket>(h.handle).state(),
+            stcp::State::Established,
+            "connection must survive leg retire"
+        );
     }
 
     #[derive(Clone, Copy, PartialEq)]
