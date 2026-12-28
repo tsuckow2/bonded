@@ -49,6 +49,47 @@ static TUN_WRITER: OnceLock<Mutex<Option<File>>> = OnceLock::new();
 
 static LAST_NATIVE_ERROR: Mutex<Option<String>> = Mutex::new(None);
 
+/// The live session's diagnostics control (4.137), registered by
+/// the sink when it spawns the uploader. Weak: the worker and
+/// uploader own the strong refs, and the worker deactivates the
+/// control on exit, so a manual press after session stop fails
+/// fast instead of uploading under a dead session.
+static DIAGNOSTICS_CONTROL: Mutex<
+    Option<std::sync::Weak<bonded_client::diagnostics::DiagnosticsControl>>,
+> = Mutex::new(None);
+
+/// Manual diagnostics upload outcome codes (4.137), shared by the
+/// JNI and desktop C surfaces.
+pub(crate) const DIAG_UPLOAD_UPLOADED: i32 = 0;
+pub(crate) const DIAG_UPLOAD_NOTHING: i32 = 1;
+pub(crate) const DIAG_UPLOAD_UNAVAILABLE: i32 = 2;
+pub(crate) const DIAG_UPLOAD_FAILED: i32 = 3;
+pub(crate) const DIAG_UPLOAD_TIMEOUT: i32 = 4;
+
+/// Request a manual diagnostics upload and block for its outcome
+/// (bounded). Callers must not be on a UI thread — the Android
+/// side spawns a thread for this. Force-sent past the hash gate
+/// by the uploader; see `DiagnosticsControl`.
+pub(crate) fn upload_diagnostics_now_blocking() -> i32 {
+    use bonded_client::diagnostics::ManualUploadOutcome;
+    let control = DIAGNOSTICS_CONTROL
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|weak| weak.upgrade());
+    let Some(control) = control else {
+        return DIAG_UPLOAD_UNAVAILABLE;
+    };
+    let rx = control.request_manual_upload();
+    match rx.recv_timeout(std::time::Duration::from_secs(30)) {
+        Ok(ManualUploadOutcome::Uploaded) => DIAG_UPLOAD_UPLOADED,
+        Ok(ManualUploadOutcome::NothingToUpload) => DIAG_UPLOAD_NOTHING,
+        Ok(ManualUploadOutcome::Unavailable) => DIAG_UPLOAD_UNAVAILABLE,
+        Ok(ManualUploadOutcome::Failed(_)) => DIAG_UPLOAD_FAILED,
+        Err(_) => DIAG_UPLOAD_TIMEOUT,
+    }
+}
+
 /// Per-session grade ownership (4.117 slice 2).
 ///
 /// Grades live on the session handle ([`AndroidSessionHandle::grades`]),
@@ -623,6 +664,18 @@ impl tracing::Subscriber for LogcatSubscriber {
             fields: String::new(),
         };
         event.record(&mut visitor);
+        // 4.138: quinn_udp repeats the identical sendmsg/GSO
+        // warning per socket (13x in one upload); once per
+        // process carries the information.
+        if meta.target().starts_with("quinn_udp")
+            && visitor.message.contains("sendmsg")
+        {
+            static SEEN: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if SEEN.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                return;
+            }
+        }
         alog(
             prio,
             &format!("{}: {}{}", meta.target(), visitor.message, visitor.fields),
@@ -668,6 +721,12 @@ fn init_log_ring(storage_dir: &str) {
 
 #[cfg(target_os = "android")]
 fn log_ring_append(priority: i32, msg: &str) {
+    // 4.138: DEBUG and below stay in logcat only — the ring is
+    // the diagnostics evidence store and DEBUG ritual lines
+    // evicted failures from it.
+    if priority < 4 {
+        return;
+    }
     let Some(ring) = LOG_RING.get() else {
         return;
     };
@@ -733,12 +792,18 @@ fn log_ring_read() -> Option<String> {
 #[cfg(target_os = "android")]
 macro_rules! alog_info  { ($($arg:tt)*) => { alog(4, &format!($($arg)*)); } }
 #[cfg(target_os = "android")]
+#[allow(unused_macros)]
+macro_rules! alog_debug { ($($arg:tt)*) => { alog(3, &format!($($arg)*)); } }
+#[cfg(target_os = "android")]
 macro_rules! alog_warn  { ($($arg:tt)*) => { alog(5, &format!($($arg)*)); } }
 #[cfg(target_os = "android")]
 macro_rules! alog_error { ($($arg:tt)*) => { alog(6, &format!($($arg)*)); } }
 #[cfg(not(target_os = "android"))]
 #[allow(unused_macros)]
 macro_rules! alog_info  { ($($arg:tt)*) => { eprintln!("[bonded-ffi] {}", format!($($arg)*)); } }
+#[cfg(not(target_os = "android"))]
+#[allow(unused_macros)]
+macro_rules! alog_debug { ($($arg:tt)*) => { eprintln!("[bonded-ffi] DEBUG: {}", format!($($arg)*)); } }
 #[cfg(not(target_os = "android"))]
 #[allow(unused_macros)]
 macro_rules! alog_warn  { ($($arg:tt)*) => { eprintln!("[bonded-ffi] WARN: {}", format!($($arg)*)); } }
@@ -785,7 +850,13 @@ fn protect_fd(fd: i32) -> bool {
             .and_then(|v| v.z().ok())
             .unwrap_or(false)
     };
-    alog_info!("protect_fd(fd={fd}) -> {result}");
+    // 4.138: success is ritual (DEBUG, out of ring); failure
+    // stays INFO.
+    if result {
+        alog_debug!("protect_fd(fd={fd}) -> {result}");
+    } else {
+        alog_info!("protect_fd(fd={fd}) -> {result}");
+    }
     result
 }
 
@@ -826,7 +897,11 @@ fn bind_socket_to_network(fd: i32, bind_address: &str) -> bool {
         .ok()
         .and_then(|v| v.z().ok())
         .unwrap_or(false);
-    alog_info!("bind_socket_to_network(fd={fd}, bind_address={bind_address_text}) -> {result}");
+    if result {
+        alog_debug!("bind_socket_to_network(fd={fd}, bind_address={bind_address_text}) -> {result}");
+    } else {
+        alog_info!("bind_socket_to_network(fd={fd}, bind_address={bind_address_text}) -> {result}");
+    }
     result
 }
 
@@ -1227,6 +1302,7 @@ impl SessionLoopSink for AndroidSessionSink {
         &self,
         config: &ClientConfig,
         dozing: Arc<AtomicBool>,
+        control: Arc<bonded_client::diagnostics::DiagnosticsControl>,
     ) {
         // Periodic diagnostics upload (Android only): silent on
         // success by design; only failures surface as warnings
@@ -1243,11 +1319,14 @@ impl SessionLoopSink for AndroidSessionSink {
                     alog_warn!("{message}");
                 }),
                 Some(dozing),
+                Arc::clone(&control),
             );
+            *DIAGNOSTICS_CONTROL.lock().unwrap() =
+                Some(Arc::downgrade(&control));
         }
         #[cfg(not(target_os = "android"))]
         {
-            let _ = (config, dozing);
+            let _ = (config, dozing, control);
         }
     }
 
@@ -2457,6 +2536,11 @@ fn get_session_snapshot_json() -> Option<String> {
         })
 }
 
+/// Consecutive channel-closed queue failures (4.138 log
+/// aggregation); reset on the next successful queue.
+static CHANNEL_CLOSED_COUNT: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 fn queue_outbound_packet(packet: Vec<u8>) -> bool {
     if let Some(handle) = android_session_slot()
         .lock()
@@ -2464,13 +2548,25 @@ fn queue_outbound_packet(packet: Vec<u8>) -> bool {
         .as_ref()
     {
         if handle.session.queue_outbound(packet) {
+            CHANNEL_CLOSED_COUNT.store(0, std::sync::atomic::Ordering::Relaxed);
             return true;
         }
         let message = "Failed to queue outbound packet: channel closed";
         update_snapshot(&handle.snapshot, |session_snapshot| {
             // Log before (and instead of) overwriting — helps surface the root cause.
             if let Some(existing) = &session_snapshot.last_error {
-                alog_warn!("Channel closed; existing last_error={}", existing);
+                // 4.138: this fires per queued packet while the
+                // session is dead (71x in one upload). Log the
+                // first, then only at powers of ten.
+                let count = CHANNEL_CLOSED_COUNT
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    + 1;
+                if count == 1 || matches!(count, 10 | 100 | 1_000 | 10_000 | 100_000) {
+                    alog_warn!(
+                        "Channel closed; existing last_error={} (×{count})",
+                        existing
+                    );
+                }
             } else {
                 alog_error!("{}", message);
                 session_snapshot.state = "error".to_owned();
@@ -2940,6 +3036,19 @@ pub extern "system" fn Java_com_bonded_bonded_1app_BondedVpnService_nativeSetDev
     idle: jni::sys::jboolean,
 ) -> jni::sys::jboolean {
     send_path_control(PathControl::DeviceIdleMode { idle: idle != 0 }) as jni::sys::jboolean
+}
+
+/// Manual diagnostics upload (4.137): blocks until the uploader
+/// reports an outcome (30 s bound) — the Kotlin caller runs this
+/// on a spawned thread, never the platform thread. Returns a
+/// DIAG_UPLOAD_* code.
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bonded_bonded_1app_BondedVpnService_nativeUploadDiagnosticsNow(
+    _env: jni::JNIEnv,
+    _obj: jni::objects::JObject,
+) -> jni::sys::jint {
+    upload_diagnostics_now_blocking()
 }
 
 #[cfg(target_os = "android")]

@@ -298,8 +298,12 @@ impl ServerCertVerifier for PinnedCertVerifier {
             Ok(ServerCertVerified::assertion())
         } else {
             Err(TlsError::General(format!(
-                "{IDENTITY_MISMATCH_MARKER}: TLS certificate fingerprint mismatch: got {actual}, expected {}",
-                self.expected
+                // 4.138: shortened fingerprints in the error text
+                // (display only; the comparison above used the
+                // full values). Marker preserved for classification.
+                "{IDENTITY_MISMATCH_MARKER}: TLS certificate fingerprint mismatch: got {}, expected {}",
+                crate::log_aggregate::shorten_fingerprints(&actual),
+                crate::log_aggregate::shorten_fingerprints(&self.expected)
             )))
         }
     }

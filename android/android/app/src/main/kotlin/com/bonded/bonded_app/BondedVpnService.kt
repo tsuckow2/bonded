@@ -1892,6 +1892,12 @@ class BondedVpnService : VpnService() {
     private external fun nativeRefreshServerAddress(resolvedServerAddress: String): Boolean
 
     private external fun nativeSetDisplayInteractive(interactive: Boolean): Boolean
+
+    /** Manual diagnostics upload (4.137): BLOCKS until the
+     * uploader reports (30 s bound). Call off the platform
+     * thread. Returns a DIAG_UPLOAD_* code: 0 uploaded,
+     * 1 nothing to upload, 2 unavailable, 3 failed, 4 timeout. */
+    private external fun nativeUploadDiagnosticsNow(): Int
     private external fun nativeSetDeviceIdleMode(idle: Boolean): Boolean
 
     private external fun nativeUpdatePaths(
@@ -2552,6 +2558,10 @@ class BondedVpnService : VpnService() {
                                         binding.bindAddress in manager.activeBindAddresses(),
                         suspended = binding.suspended,
                 )
+        // Fetcher for this attempt, kept so the capture path can
+        // fetch external scripts over the same network/cookies
+        // after the capture gates pass (plan 4.136).
+        var attemptFetcher: CaptivePortalFetcher? = null
         val handler =
                 CaptivePortalHandler(
                         budget = captiveBudget,
@@ -2585,6 +2595,7 @@ class BondedVpnService : VpnService() {
                                                 )
                                             },
                                     )
+                                    .also { attemptFetcher = it }
                                     .run()
                         },
                         logInfo = { message -> diagLogInfo(message) },
@@ -2607,6 +2618,9 @@ class BondedVpnService : VpnService() {
                         },
                         captureSink = { reason, block ->
                             captiveCaptureLog(reason, block)
+                        },
+                        captureScripts = { page ->
+                            attemptFetcher?.fetchCaptureScripts(page) ?: emptyList()
                         },
                 )
         val result = handler.onCaptive(network, key, eligible)
@@ -3015,6 +3029,19 @@ class BondedVpnService : VpnService() {
                 service.nativePausePath(pathIndex, paused)
             } catch (_: Exception) {
                 false
+            }
+        }
+
+        /** Manual diagnostics upload (4.137). BLOCKS up to 30 s —
+         * call on a spawned thread. 2 (unavailable) when no
+         * service instance/session/uploader. */
+        fun uploadDiagnosticsNow(): Int {
+            val service = activeInstance ?: return 2
+            if (!running) return 2
+            return try {
+                service.nativeUploadDiagnosticsNow()
+            } catch (_: Exception) {
+                3
             }
         }
 
