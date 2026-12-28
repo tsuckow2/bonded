@@ -65,7 +65,8 @@ object AppSettingsStore {
         prefs(context).edit().putBoolean(KEY_BATTERY_SAVER, value).apply()
     }
 
-    /** Local traffic mode: LAN subnets bypass the VPN (applies on next connect). */
+    /** Local traffic mode: LAN subnets bypass the VPN; the bypass
+     * follows network changes live via TUN re-establish (4.135). */
     fun allowLocalTraffic(context: Context): Boolean =
             prefs(context).getBoolean(KEY_ALLOW_LOCAL_TRAFFIC, false)
 

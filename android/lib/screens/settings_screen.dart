@@ -112,8 +112,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
             title: const Text('Allow local traffic'),
             subtitle: const Text(
               'Devices on your local network (printers, TVs, file shares) '
-              'bypass the VPN. Applies when you next connect; DNS still '
-              'goes through the tunnel, so local names may not resolve.',
+              'bypass the VPN, and the bypass follows you as networks '
+              'change. DNS still goes through the tunnel, so local '
+              'names may not resolve.',
             ),
             value: _settings.allowLocalTraffic,
             onChanged: _settingsLoaded

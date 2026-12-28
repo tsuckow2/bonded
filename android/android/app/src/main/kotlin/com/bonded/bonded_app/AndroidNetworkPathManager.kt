@@ -51,6 +51,13 @@ class AndroidNetworkPathManager(
         // onPathCountChanged: a captive flip is not a path-set
         // change and must not restart the session.
         private val onCaptivePortal: ((Network, NetworkPathBinding) -> Unit)? = null,
+        // Fired when network topology may have changed the attached
+        // local subnet set (plan 4.135): available / lost / link
+        // properties. Separate from onPathCountChanged because a
+        // subnet can change without the dialable binding changing
+        // (prefix-length change, second address), and the consumer
+        // (TUN route refresh) must not restart the session.
+        private val onTopologyChanged: (() -> Unit)? = null,
 ) {
     private val connectivityManager = context.getSystemService(ConnectivityManager::class.java)
 
@@ -274,6 +281,7 @@ class AndroidNetworkPathManager(
                     override fun onAvailable(network: Network) {
                         callbackInvocations.incrementAndGet()
                         trackNetwork(network)
+                        onTopologyChanged?.invoke()
                     }
 
                     override fun onCapabilitiesChanged(
@@ -295,12 +303,14 @@ class AndroidNetworkPathManager(
                         // withdrawn — must re-resolve the bind address now,
                         // not at the next unrelated capability change.
                         trackNetwork(network)
+                        onTopologyChanged?.invoke()
                     }
 
                     override fun onLost(network: Network) {
                         callbackInvocations.incrementAndGet()
                         trackedNetworks.remove(network)
                         notifyPathCountChanged()
+                        onTopologyChanged?.invoke()
                     }
                 }
 
