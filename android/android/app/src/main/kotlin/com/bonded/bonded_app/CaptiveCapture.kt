@@ -33,12 +33,24 @@ import java.net.URL
  *    16+ chars, hyphen/underscore-joined runs of 16+ chars carrying
  *    a digit or mixed case, JWTs, UUIDs, percent-encoded runs, and
  *    sensitive `key=value` assignments (token/session/password/...);
- *  - script and style bodies stripped (they can embed tokens and
- *    identifiers), tags kept with redacted attributes; event
+ *  - script bodies are captured separately (plan 4.136, below)
+ *    under the same triple gate, redacted and capped; in the page
+ *    copy itself script/style bodies are stripped, tags kept with
+ *    redacted attributes; event
  *    handlers, inline style, srcdoc, srcset, and data-* values
  *    stripped; textarea/option bodies (pre-filled values) stripped;
  *    HTML comments stripped;
  *  - size-capped after redaction with a truncation marker.
+ *
+ * Scripts (plan 4.136): a JS-injected accept button is invisible
+ * in the page copy, so inline script bodies and same-host
+ * external scripts ride the capture as their own section, same
+ * triple gate, redacted with [redactCaptiveScript]. Cross-host
+ * scripts are listed but not fetched (CDN library bundles are
+ * huge and low-value; portal logic is inline or same-host).
+ * Style bodies and event-handler attributes stay stripped
+ * (handlers are usually trivial glue; the logic they call is in
+ * the captured scripts).
  *
  * Transport: the diagnostics upload envelope is a single `log_text`
  * field tail-capped at 512 KiB — there is no attachment mechanism —
@@ -52,6 +64,24 @@ import java.net.URL
  * (see above): 32 KiB is ~6% of the 512 KiB upload tail cap. */
 internal const val CAPTIVE_CAPTURE_MAX_BYTES = 32 * 1024
 
+/** Total budget for the scripts section of one capture, after
+ * redaction. Portal countdown/button logic is usually a few KiB
+ * inline; 64 KiB leaves room for a same-host bundle head while
+ * keeping page+scripts (~96 KiB worst case) under a fifth of the
+ * 512 KiB upload tail cap. */
+internal const val CAPTIVE_CAPTURE_JS_MAX_BYTES = 64 * 1024
+
+/** Per-script cap after redaction, so one bundle cannot starve
+ * the inline logic that usually matters. */
+internal const val CAPTIVE_CAPTURE_JS_PER_SCRIPT_MAX_BYTES = 32 * 1024
+
+/** Scripts rendered in one capture (inline + external, document
+ * order); the rest are counted in a skipped line. */
+internal const val CAPTIVE_CAPTURE_JS_MAX_SCRIPTS = 10
+
+/** External scripts fetched for one capture (same-host only). */
+internal const val CAPTIVE_CAPTURE_JS_MAX_EXTERNAL_FETCHES = 6
+
 internal const val CAPTIVE_CAPTURE_TRUNCATION_MARKER =
         "\n[truncated: redacted capture capped at $CAPTIVE_CAPTURE_MAX_BYTES bytes]\n"
 
@@ -63,6 +93,21 @@ internal data class CaptivePageSnapshot(
         val pageUrl: String,
         val redirectChain: List<String> = emptyList(),
         val cookieNames: List<String> = emptyList(),
+        /** External scripts fetched for capture (plan 4.136),
+         * filled only after the capture gates pass. Inline
+         * scripts are extracted from [html] at block build. */
+        val scripts: List<CaptiveScriptSnapshot> = emptyList(),
+)
+
+/** One external script as fetched for capture, before redaction.
+ * [body] null means not captured; [note] says why (cross-host
+ * skip, fetch failure) in sanitized form. */
+internal data class CaptiveScriptSnapshot(
+        val sourceUrl: String,
+        val body: String? = null,
+        val note: String? = null,
+        /** Fetch hit its raw body cap; [body] is a prefix. */
+        val truncatedAtFetch: Boolean = false,
 )
 
 /** The two user-controlled capture gates, read fresh at capture
@@ -391,6 +436,85 @@ internal fun redactCaptivePage(
     return capCaptureBytes(out, maxBytes)
 }
 
+
+/** One script element on the final page: inline body, or an
+ * external [sourceUrl] resolved against the page URL. */
+internal data class CaptiveScriptRef(
+        val sourceUrl: String?,
+        val inlineBody: String?,
+)
+
+private val JS_SCRIPT_TYPES =
+        setOf(
+                "", "text/javascript", "application/javascript",
+                "text/ecmascript", "application/ecmascript", "module",
+        )
+
+/**
+ * Script elements of [html] in document order. Only JavaScript
+ * types (absent type, text/application javascript/ecmascript,
+ * module); JSON-LD, import maps, and templates are skipped —
+ * they are data, not logic, and can carry identifiers. External
+ * srcs resolve against [pageUrl]; javascript:/data: srcs drop.
+ * An unclosed final script yields its body to end of page.
+ */
+internal fun extractCaptiveScripts(html: String, pageUrl: String): List<CaptiveScriptRef> {
+    val refs = mutableListOf<CaptiveScriptRef>()
+    val tagRegex = Regex("""(?is)<script\b([^>]*)>(.*?)(?:</script\s*>|$)""")
+    for (match in tagRegex.findAll(html)) {
+        val attrs = parseAttrs(match.groupValues[1])
+        val type = attrs["type"]?.trim()?.lowercase().orEmpty()
+                .substringBefore(';').trim()
+        if (type !in JS_SCRIPT_TYPES) continue
+        val src = attrs["src"]?.trim().orEmpty()
+        if (src.isNotEmpty()) {
+            val resolved = resolveHttpUrl(pageUrl, src) ?: continue
+            refs.add(CaptiveScriptRef(sourceUrl = resolved, inlineBody = null))
+        } else {
+            refs.add(CaptiveScriptRef(sourceUrl = null, inlineBody = match.groupValues[2]))
+        }
+    }
+    return refs
+}
+
+/**
+ * Redact one script body for capture. [redactSecrets] plus the
+ * JS-shaped holes it misses: assignments to identifiers merely
+ * containing a sensitive word (`csrfToken = "..."`,
+ * `sessionId: '...'` — the generic assignment rule needs a word
+ * boundary the camelCase name doesn't have), and
+ * protocol-relative URLs carrying query tokens. Capture
+ * delimiters and script-section markers are neutralized so a
+ * page cannot forge framing. Over-redaction is the safe side:
+ * long string literals and identifiers die to the token-run
+ * rules, the logic shape survives.
+ */
+internal fun redactCaptiveScript(js: String): String {
+    var out = js
+    out =
+            Regex(
+                            """(?i)\b([A-Za-z_$][\w$]*(?:token|secret|password|passwd|csrf|xsrf|session|auth|credential|api[_-]?key|private[_-]?key)[\w$]*)(\s*[:=]\s*)("[^"]*"|'[^']*'|`[^`]*`|[^\s,;}\]]+)"""
+                    )
+                    .replace(out, "$1$2$REDACTED")
+    // Protocol-relative URLs in strings: strip query/fragment.
+    out =
+            Regex("""//[A-Za-z0-9.-]+(?::\d+)?/[^\s"'<>`]*""").replace(out) { match ->
+                stripUrlQueryAndFragment(match.value)
+            }
+    out = redactSecrets(out)
+    out =
+            out.replace(
+                    Regex("""(?i)captive-portal capture (begin|end)"""),
+                    "captive-portal capture [marker removed]",
+            )
+    out =
+            out.replace(
+                    Regex("""(?im)^--- script \d+.*$"""),
+                    "--- script [marker removed]",
+            )
+    return out
+}
+
 private fun sanitizeFingerprintText(raw: String, maxChars: Int = 32): String =
         redactSecrets(decodeEntities(raw))
                 .replace(Regex("""[\[\],|\r\n]+"""), " ")
@@ -474,7 +598,14 @@ internal fun captiveStructuralFingerprint(
                     .map { sanitizeFingerprintText(visibleText(it.groupValues[1])) }
                     .filter { it.isNotEmpty() }
                     .toList()
-    val scriptCount = Regex("""(?i)<script\b""").findAll(html).count()
+    val scriptRefs = extractCaptiveScripts(html, page?.pageUrl ?: "")
+    val scriptCount = scriptRefs.size
+    val extHosts =
+            scriptRefs.mapNotNull { it.sourceUrl?.let(::hostOf) }
+                    .map { redactSecrets(it) }
+                    .distinct()
+    val scriptBytes =
+            scriptRefs.sumOf { it.inlineBody?.toByteArray(Charsets.UTF_8)?.size ?: 0 }
     val jsShell = reason == "js-shell" || (scriptCount > 0 && visibleText(html).length < 200)
     val pageBytes = html.toByteArray(Charsets.UTF_8).size
     val line =
@@ -482,6 +613,8 @@ internal fun captiveStructuralFingerprint(
                     "inputs=${fingerprintList(inputs, 12)} " +
                     "buttons=${fingerprintList(buttons, 6)} " +
                     "links=${fingerprintList(links, 6)} " +
+                    "scripts=$scriptCount extHosts=${fingerprintList(extHosts, 4)} " +
+                    "inlineScriptBytes=$scriptBytes " +
                     "jsShell=$jsShell pageBytes=$pageBytes"
     return if (line.length <= 500) line else line.take(497) + "..."
 }
@@ -530,5 +663,59 @@ internal fun buildCaptiveCaptureBlock(
             header.toString().toByteArray(Charsets.UTF_8).size +
                     footer.toByteArray(Charsets.UTF_8).size
     val redacted = redactCaptivePage(page.html, (maxBytes - overhead).coerceAtLeast(0))
-    return header.toString() + redacted + footer
+    return header.toString() + redacted + buildCaptiveScriptsSection(page) + footer
+}
+
+/**
+ * The scripts section of a capture block (plan 4.136): inline
+ * bodies extracted from the final page and external bodies
+ * fetched after the gates passed ([CaptivePageSnapshot.scripts]),
+ * in document order, each redacted and per-script capped, the
+ * section total capped at [CAPTIVE_CAPTURE_JS_MAX_BYTES] with
+ * explicit truncation/skipped markers. Empty when the page has
+ * no scripts. Cross-host and fetch-failed externals render as
+ * one-line notes (source URL query-stripped), never bodies.
+ */
+internal fun buildCaptiveScriptsSection(page: CaptivePageSnapshot): String {
+    val refs = extractCaptiveScripts(page.html, page.pageUrl)
+    if (refs.isEmpty()) return ""
+    val fetchedByUrl = page.scripts.associateBy { it.sourceUrl }
+    val out = StringBuilder()
+    out.append("\n--- redacted scripts (inline + same-host external; cross-host not fetched) ---\n")
+    var budget = CAPTIVE_CAPTURE_JS_MAX_BYTES
+    var rendered = 0
+    for ((index, ref) in refs.withIndex()) {
+        if (rendered >= CAPTIVE_CAPTURE_JS_MAX_SCRIPTS || budget <= 0) {
+            out.append(
+                    "--- script ${index + 1}..${refs.size} skipped: capture script cap ---\n"
+            )
+            break
+        }
+        rendered += 1
+        val external = ref.sourceUrl?.let { fetchedByUrl[it] }
+        val body = ref.inlineBody ?: external?.body
+        val label =
+                if (ref.sourceUrl == null) {
+                    "inline"
+                } else {
+                    "src=${stripUrlQueryAndFragment(ref.sourceUrl)}"
+                }
+        if (body == null) {
+            val note = external?.note ?: "not fetched"
+            out.append("--- script ${index + 1} $label skipped: $note ---\n")
+            continue
+        }
+        val rawBytes = body.toByteArray(Charsets.UTF_8).size
+        val fetchNote = if (external?.truncatedAtFetch == true) " fetchTruncated=true" else ""
+        out.append("--- script ${index + 1} $label bytes=$rawBytes$fetchNote ---\n")
+        val capped =
+                capCaptureBytes(
+                        redactCaptiveScript(body),
+                        minOf(CAPTIVE_CAPTURE_JS_PER_SCRIPT_MAX_BYTES, budget),
+                )
+        out.append(capped)
+        if (!capped.endsWith("\n")) out.append("\n")
+        budget -= capped.toByteArray(Charsets.UTF_8).size
+    }
+    return out.toString()
 }

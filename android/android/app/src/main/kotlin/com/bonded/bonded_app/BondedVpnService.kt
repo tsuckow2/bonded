@@ -2298,6 +2298,10 @@ class BondedVpnService : VpnService() {
                                         binding.bindAddress in manager.activeBindAddresses(),
                         suspended = binding.suspended,
                 )
+        // Fetcher for this attempt, kept so the capture path can
+        // fetch external scripts over the same network/cookies
+        // after the capture gates pass (plan 4.136).
+        var attemptFetcher: CaptivePortalFetcher? = null
         val handler =
                 CaptivePortalHandler(
                         budget = captiveBudget,
@@ -2331,6 +2335,7 @@ class BondedVpnService : VpnService() {
                                                 )
                                             },
                                     )
+                                    .also { attemptFetcher = it }
                                     .run()
                         },
                         logInfo = { message -> diagLogInfo(message) },
@@ -2353,6 +2358,9 @@ class BondedVpnService : VpnService() {
                         },
                         captureSink = { reason, block ->
                             captiveCaptureLog(reason, block)
+                        },
+                        captureScripts = { page ->
+                            attemptFetcher?.fetchCaptureScripts(page) ?: emptyList()
                         },
                 )
         val result = handler.onCaptive(network, key, eligible)

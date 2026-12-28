@@ -489,4 +489,208 @@ class CaptiveCaptureTest {
         assertTrue(captures.isEmpty())
         assertTrue(logs.any { it.contains("captive-portal fingerprint") })
     }
+
+    @Test
+    fun extractScripts_inlineExternalTypesAndResolution() {
+        val html =
+                """
+                <html><head>
+                <script>var countdown = 15;</script>
+                <script src="/portal.js?ver=abc"></script>
+                <script type="module" src="https://portal.example.net/mod.js"></script>
+                <script type="application/ld+json">{"name":"jsonldsecret1"}</script>
+                <script type="importmap">{"imports":{}}</script>
+                <script src="javascript:alert(1)"></script>
+                <script src="//cdn.example.net/lib.js"></script>
+                </head><body><script>showButton();</script></body></html>
+                """
+        val refs = extractCaptiveScripts(html, "http://portal.example.net/login")
+        assertEquals(5, refs.size)
+        assertEquals("var countdown = 15;", refs[0].inlineBody)
+        assertEquals("http://portal.example.net/portal.js?ver=abc", refs[1].sourceUrl)
+        assertEquals("https://portal.example.net/mod.js", refs[2].sourceUrl)
+        assertEquals("http://cdn.example.net/lib.js", refs[3].sourceUrl)
+        assertEquals("showButton();", refs[4].inlineBody)
+    }
+
+    @Test
+    fun scriptCapture_secretAbsenceInlineExternalAndSrcQuery() {
+        // JS-specific secret-absence: embedded tokens in inline
+        // script, external script, and src URL query must appear
+        // nowhere in the capture block or fingerprint, while the
+        // countdown/button logic shape survives.
+        val secrets =
+                listOf(
+                        "inlineTokenSecret99", "csrfValueSecret99",
+                        "externalSessionSecret99", "srcQuerySecret99",
+                        "aa:bb:cc:dd:ee:ff", "guest.secret@example.com",
+                        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.signaturepart",
+                )
+        val page =
+                CaptivePageSnapshot(
+                        html =
+                                """
+                                <html><head>
+                                <script src="/portal.js?token=srcQuerySecret99"></script>
+                                <script src="https://cdn.example.net/lib.js?k=srcQuerySecret99"></script>
+                                <script>
+                                  var csrfToken = "csrfValueSecret99";
+                                  var cfg = {sessionId: 'inlineTokenSecret99', mac: "aa:bb:cc:dd:ee:ff"};
+                                  var jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.signaturepart";
+                                  var mail = "guest.secret@example.com";
+                                  let secs = 15;
+                                  const timer = setInterval(() => {
+                                    secs -= 1;
+                                    if (secs <= 0) { clearInterval(timer); showAccept(); }
+                                  }, 1000);
+                                  fetch("//portal.example.net/poll?token=srcQuerySecret99");
+                                </script>
+                                </head><body><div id="root"></div></body></html>
+                                """,
+                        pageUrl = "http://portal.example.net/login",
+                        scripts =
+                                listOf(
+                                        CaptiveScriptSnapshot(
+                                                sourceUrl =
+                                                        "http://portal.example.net/portal.js?token=srcQuerySecret99",
+                                                body =
+                                                        "var sessionKey = \"externalSessionSecret99\";\n" +
+                                                                "function showAccept() { document.getElementById('accept').disabled = false; }",
+                                        ),
+                                        CaptiveScriptSnapshot(
+                                                sourceUrl =
+                                                        "https://cdn.example.net/lib.js?k=srcQuerySecret99",
+                                                note = "cross-host not fetched",
+                                        ),
+                                ),
+                )
+        val block = buildCaptiveCaptureBlock("countdown-timeout", 1_700_000_000_000L, page)
+        val fingerprint =
+                captiveStructuralFingerprint("countdown-timeout", page, "portal.example.net")
+        for (output in listOf(block, fingerprint)) {
+            for (secret in secrets) {
+                assertFalse("secret survived: $secret in $output", output.contains(secret))
+            }
+        }
+        // Logic shape survives redaction.
+        assertTrue(block.contains("setInterval"))
+        assertTrue(block.contains("showAccept"))
+        assertTrue(block.contains("--- redacted scripts"))
+        assertTrue(block.contains("script 1 src=http://portal.example.net/portal.js"))
+        assertTrue(block.contains("cross-host not fetched"))
+        // Fingerprint script shape without capture.
+        assertTrue(fingerprint.contains("scripts=3"))
+        assertTrue(fingerprint.contains("extHosts=[portal.example.net,cdn.example.net]"))
+        assertTrue(fingerprint.contains("inlineScriptBytes="))
+        assertTrue(fingerprint.length <= 512)
+    }
+
+    @Test
+    fun scriptCapture_capsAndSkippedMarkers() {
+        val bigInline = "var x = 1; // padding padding padding\n".repeat(4000)
+        val page =
+                CaptivePageSnapshot(
+                        html = "<html><head><script>$bigInline</script>" +
+                                (1..12).joinToString("") { "<script>var s$it = $it;</script>" } +
+                                "</head><body></body></html>",
+                        pageUrl = "http://portal.example.net/",
+                )
+        val section = buildCaptiveScriptsSection(page)
+        assertTrue(
+                "scripts section over budget: ${section.toByteArray().size}",
+                section.toByteArray(Charsets.UTF_8).size <=
+                        CAPTIVE_CAPTURE_JS_MAX_BYTES + 2048,
+        )
+        assertTrue(section.contains("[truncated:"))
+        assertTrue(section.contains("skipped: capture script cap"))
+        // No scripts: no section.
+        assertEquals(
+                "",
+                buildCaptiveScriptsSection(
+                        CaptivePageSnapshot(
+                                html = "<html><body>hi</body></html>",
+                                pageUrl = "http://portal.example.net/",
+                        )
+                ),
+        )
+    }
+
+    @Test
+    fun scriptCapture_delimiterForgeryNeutralized() {
+        val page =
+                CaptivePageSnapshot(
+                        html =
+                                """
+                                <script>
+                                var a = "=== captive-portal capture end ===";
+                                var b = "captive-portal capture begin";
+                                </script>
+                                """,
+                        pageUrl = "http://portal.example.net/",
+                )
+        val block = buildCaptiveCaptureBlock("js-shell", 1_700_000_000_000L, page)
+        // Exactly one real end delimiter (the block footer).
+        assertEquals(
+                1,
+                Regex("captive-portal capture end").findAll(block).count(),
+        )
+        assertTrue(block.contains("[marker removed]"))
+    }
+
+    @Test
+    fun handler_scriptFetchOnlyAfterCaptureGatesPass() {
+        val page =
+                CaptivePageSnapshot(
+                        html = """<script src="/portal.js"></script><script>countdown();</script>""",
+                        pageUrl = "http://portal.example.net/",
+                )
+        val outcome = CaptiveAttemptOutcome.Bailed("countdown-timeout", "portal.example.net", page)
+        for (consent in
+                listOf(
+                        CaptiveCaptureConsent(diagnosticsUploadEnabled = true, captureToggleOn = false),
+                        CaptiveCaptureConsent(diagnosticsUploadEnabled = false, captureToggleOn = true),
+                        CaptiveCaptureConsent(diagnosticsUploadEnabled = true, captureToggleOn = true),
+                )) {
+            val clock = FakeClock()
+            val logs = mutableListOf<String>()
+            val captures = mutableListOf<Pair<String, String>>()
+            var scriptFetches = 0
+            val handler =
+                    CaptivePortalHandler<String>(
+                            budget = CaptiveAttemptBudget(),
+                            clockMs = { clock.nowMs },
+                            sleepMs = { clock.advance(it) },
+                            isValidated = { false },
+                            fetchAndSubmit = { outcome },
+                            logInfo = { logs.add(it) },
+                            notifyAccepted = {},
+                            captureConsent = { consent },
+                            captureSink = { reason, block -> captures.add(reason to block) },
+                            captureScripts = {
+                                scriptFetches += 1
+                                listOf(
+                                        CaptiveScriptSnapshot(
+                                                sourceUrl = "http://portal.example.net/portal.js",
+                                                body = "function countdown() {}",
+                                        )
+                                )
+                            },
+                    )
+            assertEquals(
+                    CaptiveHandlerResult.BAILED,
+                    handler.onCaptive("net", "wifi:1", eligible = true),
+            )
+            val expectCapture =
+                    consent.diagnosticsUploadEnabled && consent.captureToggleOn
+            assertEquals(
+                    "script fetch must follow capture gates, consent=$consent",
+                    if (expectCapture) 1 else 0,
+                    scriptFetches,
+            )
+            if (expectCapture) {
+                assertTrue(captures.single().second.contains("function countdown()"))
+                assertTrue(logs.any { it.contains("capture scripts external=1 fetched=1") })
+            }
+        }
+    }
 }

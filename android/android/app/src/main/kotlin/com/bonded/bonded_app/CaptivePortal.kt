@@ -296,7 +296,7 @@ internal fun visibleText(html: String): String =
                 .trim()
 
 /** Resolve [href] against [baseUrl]; null unless http/https. */
-private fun resolveHttpUrl(baseUrl: String, href: String): String? {
+internal fun resolveHttpUrl(baseUrl: String, href: String): String? {
     val trimmed = href.trim()
     if (trimmed.isEmpty() || trimmed.startsWith("#")) return null
     val lower = trimmed.lowercase()
@@ -626,6 +626,12 @@ internal class CaptivePortalHandler<N>(
          * Glue writes it to the diagnostics ring only; logcat gets
          * a one-line summary. */
         private val captureSink: (String, String) -> Unit = { _, _ -> },
+        /** Fetches external scripts for a capture (plan 4.136).
+         * Called only after all capture gates pass, with the
+         * final page; returns snapshots to attach. Default:
+         * inline scripts only. */
+        private val captureScripts: (CaptivePageSnapshot) -> List<CaptiveScriptSnapshot> =
+                { emptyList() },
         private val validatedWaitMs: Long = 30_000L,
         private val validatedPollMs: Long = 1_000L,
 ) {
@@ -672,7 +678,27 @@ internal class CaptivePortalHandler<N>(
             }
             captureDone = true
             try {
-                captureSink(reason, buildCaptiveCaptureBlock(reason, clockMs(), page))
+                val scripts =
+                        try {
+                            captureScripts(page)
+                        } catch (_: Exception) {
+                            emptyList()
+                        }
+                val captured = scripts.count { it.body != null }
+                if (scripts.isNotEmpty()) {
+                    logInfo(
+                            "captive-portal: capture scripts external=${scripts.size} " +
+                                    "fetched=$captured skippedOrFailed=${scripts.size - captured}"
+                    )
+                }
+                captureSink(
+                        reason,
+                        buildCaptiveCaptureBlock(
+                                reason,
+                                clockMs(),
+                                page.copy(scripts = scripts),
+                        ),
+                )
             } catch (_: Exception) {
                 // Capture must never break the attempt flow.
             }
@@ -1381,15 +1407,17 @@ internal class CaptivePortalFetcher(
             method: String,
             url: String,
             body: String?,
+            budgetMs: Long = FETCH_BUDGET_MS,
+            maxBodyBytes: Int = MAX_BODY_BYTES,
     ): Response {
-        fetchDeadlineMs = System.currentTimeMillis() + FETCH_BUDGET_MS
+        fetchDeadlineMs = System.currentTimeMillis() + budgetMs
         var currentMethod = method
         var currentUrl = url
         var currentBody = body
         var redirects = 0
         while (true) {
             redirectChain.add(currentUrl)
-            val response = request(currentMethod, currentUrl, currentBody)
+            val response = request(currentMethod, currentUrl, currentBody, maxBodyBytes)
             val location = response.location
             if (response.status in REDIRECT_STATUSES && location != null) {
                 redirects += 1
@@ -1412,7 +1440,7 @@ internal class CaptivePortalFetcher(
         }
     }
 
-    private fun request(method: String, url: String, body: String?): Response {
+    private fun request(method: String, url: String, body: String?, maxBodyBytes: Int): Response {
         val remaining = fetchDeadlineMs - System.currentTimeMillis()
         if (remaining <= 0) throw IOException("fetch budget exceeded")
         val timeoutMs = minOf(3_000L, remaining).toInt()
@@ -1423,9 +1451,9 @@ internal class CaptivePortalFetcher(
         )
         cookies.headerFor(parsed)?.let { headers.add("Cookie" to it) }
         return if (captiveUsesRawSocket(url)) {
-            requestRawHttp(method, parsed, body, headers, timeoutMs)
+            requestRawHttp(method, parsed, body, headers, timeoutMs, maxBodyBytes)
         } else {
-            requestHttps(method, parsed, body, headers, timeoutMs)
+            requestHttps(method, parsed, body, headers, timeoutMs, maxBodyBytes)
         }
     }
 
@@ -1440,6 +1468,7 @@ internal class CaptivePortalFetcher(
             body: String?,
             headers: List<Pair<String, String>>,
             timeoutMs: Int,
+            maxBodyBytes: Int,
     ): Response {
         val port = if (url.port != -1) url.port else 80
         val addresses = network.getAllByName(url.host)
@@ -1471,7 +1500,7 @@ internal class CaptivePortalFetcher(
                             url,
                             body,
                             headers,
-                            MAX_BODY_BYTES,
+                            maxBodyBytes,
                             fetchDeadlineMs,
                     )
             cookies.store(url, raw.headersNamed("Set-Cookie"))
@@ -1494,6 +1523,7 @@ internal class CaptivePortalFetcher(
             body: String?,
             headers: List<Pair<String, String>>,
             timeoutMs: Int,
+            maxBodyBytes: Int,
     ): Response {
         val connection = network.openConnection(url) as HttpURLConnection
         try {
@@ -1530,7 +1560,7 @@ internal class CaptivePortalFetcher(
                     }
             val text =
                     stream?.use { input ->
-                        val buffer = ByteArray(MAX_BODY_BYTES)
+                        val buffer = ByteArray(maxBodyBytes)
                         var total = 0
                         while (total < buffer.size) {
                             val read = input.read(buffer, total, buffer.size - total)
@@ -1543,6 +1573,79 @@ internal class CaptivePortalFetcher(
             return Response(status, url.toString(), text, connection.getHeaderField("Location"))
         } finally {
             connection.disconnect()
+        }
+    }
+
+    /**
+     * Fetch external scripts of the final page for capture
+     * (plan 4.136). Called only after the capture gates pass.
+     * Same-host only: cross-host scripts are listed as skipped
+     * (CDN bundles are huge and low-value; portal logic is
+     * inline or same-host). Same network-bound fetcher and
+     * cookie jar as the attempt, so a script behind the
+     * portal's session cookie still loads; HTTPS keeps platform
+     * TLS verification — a TLS error skips that script, never
+     * the capture. Caps: [CAPTIVE_CAPTURE_JS_MAX_EXTERNAL_FETCHES]
+     * fetches, [SCRIPT_FETCH_MAX_BYTES] raw per script,
+     * [SCRIPT_FETCH_TOTAL_BUDGET_MS] overall. Failures return a
+     * note snapshot, never throw.
+     */
+    fun fetchCaptureScripts(page: CaptivePageSnapshot): List<CaptiveScriptSnapshot> {
+        val pageHost = hostOf(page.pageUrl)?.lowercase()
+        val externalUrls =
+                extractCaptiveScripts(page.html, page.pageUrl)
+                        .mapNotNull { it.sourceUrl }
+                        .distinct()
+        val deadlineMs = System.currentTimeMillis() + SCRIPT_FETCH_TOTAL_BUDGET_MS
+        var fetches = 0
+        return externalUrls.map { url ->
+            val host = hostOf(url)?.lowercase()
+            when {
+                host == null || pageHost == null || host != pageHost ->
+                        CaptiveScriptSnapshot(url, note = "cross-host not fetched")
+                fetches >= CAPTIVE_CAPTURE_JS_MAX_EXTERNAL_FETCHES ->
+                        CaptiveScriptSnapshot(url, note = "external fetch cap")
+                else -> {
+                    fetches += 1
+                    val remaining = deadlineMs - System.currentTimeMillis()
+                    if (remaining <= 0) {
+                        CaptiveScriptSnapshot(url, note = "fetch budget exceeded")
+                    } else {
+                        try {
+                            val response =
+                                    requestFollowingRedirects(
+                                            "GET",
+                                            url,
+                                            null,
+                                            budgetMs = minOf(SCRIPT_FETCH_BUDGET_MS, remaining),
+                                            maxBodyBytes = SCRIPT_FETCH_MAX_BYTES,
+                                    )
+                            if (response.status in 200..299) {
+                                CaptiveScriptSnapshot(
+                                        sourceUrl = url,
+                                        body = response.body,
+                                        truncatedAtFetch =
+                                                response.body.toByteArray(Charsets.UTF_8)
+                                                        .size >= SCRIPT_FETCH_MAX_BYTES,
+                                )
+                            } else {
+                                CaptiveScriptSnapshot(
+                                        url,
+                                        note = "fetch failed http-${response.status}",
+                                )
+                            }
+                        } catch (e: Exception) {
+                            val detail = sanitizeCaptiveErrorDetail(e)
+                            CaptiveScriptSnapshot(
+                                    url,
+                                    note =
+                                            "fetch failed ${e.javaClass.simpleName}" +
+                                                    (detail?.let { ": $it" } ?: ""),
+                            )
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1561,6 +1664,13 @@ internal class CaptivePortalFetcher(
         const val MAX_REDIRECTS = 5
         const val FETCH_BUDGET_MS = 10_000L
         const val MAX_BODY_BYTES = 512 * 1024
+        /** Raw cap per captured external script: capture keeps
+         * 32 KiB after redaction, so downloading a megabyte
+         * bundle to truncate it is waste; 128 KiB of raw JS
+         * still shows whether the head is library or logic. */
+        const val SCRIPT_FETCH_MAX_BYTES = 128 * 1024
+        const val SCRIPT_FETCH_BUDGET_MS = 5_000L
+        const val SCRIPT_FETCH_TOTAL_BUDGET_MS = 15_000L
         const val USER_AGENT = "Mozilla/5.0 (Linux; Android) Bonded captive-portal check"
         private val REDIRECT_STATUSES = setOf(301, 302, 303, 307, 308)
     }
