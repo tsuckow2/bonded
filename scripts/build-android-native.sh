@@ -39,9 +39,11 @@ echo "Cargo target dir: $CARGO_TARGET_DIR"
 # The shared target dir reuses registry dependencies, but workspace
 # crates are keyed by worktree path in cargo fingerprints, so a fresh
 # worktree still recompiles bonded-core/client/ffi for all three ABIs
-# (~10 min). sccache caches rustc outputs by content; with
-# SCCACHE_BASEDIRS set to the worktree root, identical sources in a
-# different worktree hit the cache and only the final link runs.
+# (~6 min measured). sccache was evaluated for that gap and measured
+# 0 cross-worktree hits (cargo's crate metadata hash is path-keyed, so
+# cache keys differ per worktree despite SCCACHE_BASEDIRS); it still
+# helps same-tree rebuilds after a target prune, so it is used when
+# present, but do not expect it to speed up a fresh worktree.
 # Used when available (BONDED_SCCACHE, PATH, or the local
 # ../.tooling/sccache convention); silently skipped otherwise, and in
 # CI. Opt out with BONDED_NO_SCCACHE=1.

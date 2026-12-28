@@ -92,10 +92,17 @@ Examples:
   toolchain files, rustc version, NDK env, the script itself), so
   Kotlin/Dart-only changes skip the Rust rebuild. Touching any Rust input
   re-runs all three ABIs. Do not re-add `upToDateWhen { false }`.
+- sccache is used when available (`../.tooling/sccache` locally;
+  `SCCACHE_DIR=../.sccache-bonded`, 10G cap) but measured 0
+  cross-worktree hits — cargo's crate metadata hash is path-keyed.
+  It only helps same-tree rebuilds after a target prune. A fresh
+  worktree still recompiles workspace crates for 3 ABIs (~6 min);
+  reusing one ship worktree across slices avoids that.
 - Pruning: the shared dir grows with distinct dependency/toolchain
   fingerprints; delete `~/workspace/.cargo-target-bonded` wholesale when
   it gets large (next build recompiles cold once). Per-worktree `target/`
-  dirs from before 4.139 are safe to delete once their slice has shipped.
+  dirs from before 4.139 are safe to delete once their slice has shipped
+  (48 dirs / 178 GB total measured 2026-12-27).
 
 ## Preferred Early Libraries
 
