@@ -8,6 +8,33 @@ WORKSPACE_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 JNILIBS_DIR="$WORKSPACE_ROOT/android/android/app/src/main/jniLibs"
 
+# --- Shared cargo target directory (4.139) ---
+# Slice worktrees are siblings (~/workspace/bonded-*), so defaulting the
+# target dir to a sibling of the worktree lets every worktree reuse the
+# registry-dependency artifacts instead of recompiling them cold per
+# slice (35 min fresh vs 6 min warm, v251/v252). Workspace crates are
+# keyed by path in cargo's fingerprints, so different branches' bonded-*
+# artifacts coexist without cross-contamination; cargo's file lock
+# serializes concurrent invocations (Gradle shipping is already serial).
+# Opt out with BONDED_NO_SHARED_TARGET=1, override with
+# BONDED_CARGO_TARGET_DIR, or set CARGO_TARGET_DIR explicitly (wins).
+# CI keeps the in-tree target/ so runner behavior is unchanged.
+if [ -n "${CARGO_TARGET_DIR:-}" ]; then
+  case "$CARGO_TARGET_DIR" in
+    /*) ;;
+    *) CARGO_TARGET_DIR="$WORKSPACE_ROOT/$CARGO_TARGET_DIR" ;;
+  esac
+elif [ -n "${BONDED_CARGO_TARGET_DIR:-}" ]; then
+  CARGO_TARGET_DIR="$BONDED_CARGO_TARGET_DIR"
+elif [ -z "${CI:-}" ] && [ -z "${BONDED_NO_SHARED_TARGET:-}" ]; then
+  CARGO_TARGET_DIR="$(dirname "$WORKSPACE_ROOT")/.cargo-target-bonded"
+else
+  CARGO_TARGET_DIR="$WORKSPACE_ROOT/target"
+fi
+export CARGO_TARGET_DIR
+mkdir -p "$CARGO_TARGET_DIR"
+echo "Cargo target dir: $CARGO_TARGET_DIR"
+
 # --- Android NDK toolchain, derived from the environment (never hardcoded) ---
 # The NDK comes from ANDROID_NDK_HOME, or ANDROID_HOME/ndk/<version>. The
 # per-target linker/CC/CXX/AR exports below replace the machine-specific
@@ -45,7 +72,12 @@ export CXX_x86_64_linux_android="$LLVM_BIN/x86_64-linux-android21-clang++"
 export AR_x86_64_linux_android="$LLVM_BIN/llvm-ar"
 
 echo "Ensuring Android Rust targets are installed..."
-rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+installed_targets="$(rustup target list --installed)"
+for t in aarch64-linux-android armv7-linux-androideabi x86_64-linux-android; do
+  if ! printf '%s\n' "$installed_targets" | grep -qx "$t"; then
+    rustup target add "$t"
+  fi
+done
 
 echo "Building bonded-ffi for aarch64-linux-android (arm64 physical devices)..."
 cargo build --target aarch64-linux-android -p bonded-ffi --release
@@ -61,13 +93,13 @@ mkdir -p "$JNILIBS_DIR/arm64-v8a"
 mkdir -p "$JNILIBS_DIR/armeabi-v7a"
 mkdir -p "$JNILIBS_DIR/x86_64"
 
-cp "$WORKSPACE_ROOT/target/aarch64-linux-android/release/libbonded_ffi.so" \
+cp "$CARGO_TARGET_DIR/aarch64-linux-android/release/libbonded_ffi.so" \
    "$JNILIBS_DIR/arm64-v8a/libbonded_ffi.so"
 
-cp "$WORKSPACE_ROOT/target/armv7-linux-androideabi/release/libbonded_ffi.so" \
+cp "$CARGO_TARGET_DIR/armv7-linux-androideabi/release/libbonded_ffi.so" \
    "$JNILIBS_DIR/armeabi-v7a/libbonded_ffi.so"
 
-cp "$WORKSPACE_ROOT/target/x86_64-linux-android/release/libbonded_ffi.so" \
+cp "$CARGO_TARGET_DIR/x86_64-linux-android/release/libbonded_ffi.so" \
    "$JNILIBS_DIR/x86_64/libbonded_ffi.so"
 
 echo "Done. Native libraries are ready at:"

@@ -77,6 +77,26 @@ Examples:
 - Do not implement advanced scheduler strategies before naive scheduling works.
 - Do not implement QUIC or WSS before NaiveTCP end-to-end tests pass.
 
+## Build Speed (4.139)
+
+- `scripts/build-android-native.sh` defaults `CARGO_TARGET_DIR` to a
+  sibling of the worktree (`../.cargo-target-bonded`) so slice worktrees
+  share registry-dependency artifacts instead of recompiling cold.
+  Explicit `CARGO_TARGET_DIR` wins; `BONDED_CARGO_TARGET_DIR` overrides
+  the default; `BONDED_NO_SHARED_TARGET=1` opts out; CI (`CI` set) keeps
+  the in-tree `target/`. For plain `cargo test`/`cargo check` in a
+  worktree, export `CARGO_TARGET_DIR=~/workspace/.cargo-target-bonded`
+  to share the same cache (cargo's file lock serializes concurrent runs).
+- Gradle's `buildRustAndroidNative` declares real inputs (crates sources
+  and manifests, workspace `Cargo.toml`/`Cargo.lock`, `.cargo/config.toml`,
+  toolchain files, rustc version, NDK env, the script itself), so
+  Kotlin/Dart-only changes skip the Rust rebuild. Touching any Rust input
+  re-runs all three ABIs. Do not re-add `upToDateWhen { false }`.
+- Pruning: the shared dir grows with distinct dependency/toolchain
+  fingerprints; delete `~/workspace/.cargo-target-bonded` wholesale when
+  it gets large (next build recompiles cold once). Per-worktree `target/`
+  dirs from before 4.139 are safe to delete once their slice has shipped.
+
 ## Preferred Early Libraries
 
 These are suggestions, not mandates:

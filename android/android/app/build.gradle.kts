@@ -36,10 +36,41 @@ val buildRustAndroidNative by tasks.registering(Exec::class) {
     description = "Builds Android Rust JNI libraries for bonded-ffi"
     workingDir = workspaceRootDir
     commandLine("bash", rustBuildScript.absolutePath)
+    // 4.139: real inputs so Kotlin/Dart-only slices skip the Rust rebuild
+    // entirely instead of paying three cargo invocations per bundle.
+    // Correctness: any Rust source/manifest/lockfile/script/toolchain
+    // change changes the input hash and re-runs all three ABIs; a branch
+    // switch with different Rust likewise re-runs (hash is content-based,
+    // and Gradle also verifies outputs are unmodified since last run).
+    // Fresh clones have no execution history, so they always build.
     inputs.file(rustBuildScript)
+    inputs.files(
+        fileTree(File(workspaceRootDir, "crates")) {
+            include("**/*.rs", "**/Cargo.toml")
+            exclude("**/target/**")
+        }
+    )
+    inputs.files(
+        File(workspaceRootDir, "Cargo.toml"),
+        File(workspaceRootDir, "Cargo.lock"),
+        File(workspaceRootDir, ".cargo/config.toml")
+    )
+    inputs.files(
+        fileTree(workspaceRootDir) {
+            include("rust-toolchain", "rust-toolchain.toml")
+        }
+    )
+    inputs.property(
+        "rustcVersion",
+        providers.exec {
+            commandLine("rustc", "--version")
+            isIgnoreExitValue = true
+        }.standardOutput.asText.map { it.trim() }
+    )
+    inputs.property("androidNdkHome", providers.environmentVariable("ANDROID_NDK_HOME").orElse(""))
+    inputs.property("androidHome", providers.environmentVariable("ANDROID_HOME").orElse(""))
+    inputs.property("cargoTargetDir", providers.environmentVariable("CARGO_TARGET_DIR").orElse(""))
     outputs.files(rustArm64Output, rustArmV7Output, rustX64Output)
-    // Cargo tracks Rust incremental state; always run this task for release builds to avoid stale JNI artifacts.
-    outputs.upToDateWhen { false }
 
     doFirst {
         check(rustBuildScript.exists()) {
