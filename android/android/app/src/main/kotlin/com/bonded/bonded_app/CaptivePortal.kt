@@ -52,6 +52,15 @@ import javax.net.ssl.SSLException
  * action bails `countdown-timeout`, distinct from
  * `no-accept-action`.
  *
+ * JS redirects (plan 4.140): some portals' whole probe response
+ * is a script navigating to the real portal page
+ * (`window.location="http://<gw>:1000/fgtauth"`). Simple inline
+ * navigation assignments/calls are parsed (never executed) and
+ * followed like a meta-refresh — setTimeout delay waited in real
+ * time, cookie jar preserved, target fully reclassified, follow
+ * cap shared across meta/JS. Anything more complex bails as
+ * before, with capture showing the shape.
+ *
  * Cleartext (plan 4.133 root-cause fix): the app network security
  * config permits cleartext only for a few named domains, so
  * HttpURLConnection throws on the plain-HTTP probe and on
@@ -164,6 +173,220 @@ internal fun parseMetaRefresh(html: String, pageUrl: String): Pair<Long, String?
         return delayMs to target
     }
     return null
+}
+
+/**
+ * Parse a simple JS navigation redirect from inline scripts
+ * (plan 4.140): (delayMs, targetUrl) or null.
+ *
+ * Live shape (FortiGate-style, Tom 2026-12-28): the whole probe
+ * response is `<script>window.location="http://<gw>:1000/fgtauth"
+ * </script>` — no meta-refresh, no accept action, classifier
+ * bailed js-shell and the real portal page was never fetched.
+ *
+ * Supported, deliberately narrow: assignment to `location` /
+ * `location.href` and `location.replace(...)` /
+ * `location.assign(...)`, with optional `window.` / `document.` /
+ * `self.` / `top.` / `parent.` prefix, a string-literal URL
+ * (single/double/backtick quotes, trivial literal concatenation
+ * like `"/auth" + "?x=1"`), resolved against [pageUrl],
+ * http/https only. Variable-built URLs, template interpolation,
+ * and non-http(s) schemes yield null (bail as before; capture
+ * shows the shape). A navigation inside `setTimeout(..., N)`
+ * carries delay N — the runner waits it in real time, capped by
+ * the attempt budget (4.133 rule: support the countdown, never
+ * emulate it); anything else is immediate. External scripts are
+ * not parsed (a script element with `src` has no inline body in
+ * a browser either).
+ */
+internal fun parseJsRedirect(html: String, pageUrl: String): Pair<Long, String>? {
+    data class Nav(val index: Int, val delayMs: Long, val url: String)
+
+    val navs = mutableListOf<Nav>()
+    val scriptRegex = Regex("""(?is)<script\b([^>]*)>(.*?)(?:</script\s*>|$)""")
+    val jsTypes =
+            setOf(
+                    "", "text/javascript", "application/javascript",
+                    "text/ecmascript", "application/ecmascript", "module",
+            )
+    // String literal, optionally concatenated with more literals.
+    val literal = """(?:'[^'\\]*(?:\\.[^'\\]*)*'|"[^"\\]*(?:\\.[^"\\]*)*"|`[^`\\]*(?:\\.[^`\\]*)*`)"""
+    val literalExpr = """($literal(?:\s*\+\s*$literal)*)"""
+    val prefix = """(?:(?:window|document|self|top|parent)\s*\.\s*)?"""
+    val assignRegex =
+            Regex(
+                    """(?<![\w$.])${prefix}location(?:\s*\.\s*href)?\s*=(?!=)\s*$literalExpr"""
+            )
+    val callRegex =
+            Regex(
+                    """(?<![\w$.])${prefix}location\s*\.\s*(?:replace|assign)\s*\(\s*$literalExpr\s*\)"""
+            )
+
+    for (script in scriptRegex.findAll(html)) {
+        val attrs = parseAttrs(script.groupValues[1])
+        if (attrs.containsKey("src")) continue
+        if ((attrs["type"]?.lowercase()?.trim() ?: "") !in jsTypes) continue
+        val body = stripJsComments(script.groupValues[2])
+        val timeouts = setTimeoutSpans(body)
+        for (regex in listOf(assignRegex, callRegex)) {
+            for (match in regex.findAll(body)) {
+                // `location = "/x" + someVar` builds the URL at
+                // runtime; the literal prefix alone is not the
+                // target. Bail on that match, keep looking.
+                val tail = body.substring(match.range.last + 1).trimStart()
+                if (tail.startsWith("+")) continue
+                val raw = jsLiteralValue(match.groupValues[1]) ?: continue
+                val url = resolveHttpUrl(pageUrl, raw) ?: continue
+                // Innermost enclosing setTimeout wins.
+                val delay =
+                        timeouts
+                                .filter { match.range.first in it.first }
+                                .minByOrNull { it.first.last - it.first.first }
+                                ?.second ?: 0L
+                navs.add(Nav(match.range.first, delay, url))
+            }
+        }
+    }
+    if (navs.isEmpty()) return null
+    // Browser order: an immediate navigation beats a delayed one;
+    // among equals the last assignment wins (navigation is async,
+    // later scripts override). Among delayed, earliest timer.
+    val chosen =
+            navs.filter { it.delayMs == 0L }.maxByOrNull { it.index }
+                    ?: navs.minWithOrNull(
+                            compareBy<Nav> { it.delayMs }.thenByDescending { it.index }
+                    )
+                    ?: return null
+    return chosen.delayMs to chosen.url
+}
+
+/** Value of a JS string-literal expression (one literal, or
+ * literals joined by `+`), unescaped; null on template
+ * interpolation or anything unparseable. */
+private fun jsLiteralValue(expr: String): String? {
+    val parts =
+            Regex("""'([^'\\]*(?:\\.[^'\\]*)*)'|"([^"\\]*(?:\\.[^"\\]*)*)"|`([^`\\]*(?:\\.[^`\\]*)*)`""")
+                    .findAll(expr)
+                    .toList()
+    if (parts.isEmpty()) return null
+    val out = StringBuilder()
+    for (part in parts) {
+        val raw =
+                part.groupValues[1].ifEmpty {
+                    part.groupValues[2].ifEmpty { part.groupValues[3] }
+                }
+        if (raw.contains("\${")) return null
+        out.append(unescapeJsString(raw))
+    }
+    return out.toString()
+}
+
+private fun unescapeJsString(raw: String): String =
+        raw.replace(Regex("""\\x([0-9a-fA-F]{2})""")) {
+                    it.groupValues[1].toInt(16).toChar().toString()
+                }
+                .replace(Regex("""\\u([0-9a-fA-F]{4})""")) {
+                    it.groupValues[1].toInt(16).toChar().toString()
+                }
+                .replace("\\/", "/")
+                .replace("\\'", "'")
+                .replace("\\\"", "\"")
+                .replace("\\`", "`")
+                .replace("\\\\", "\\")
+
+/** Remove // and block comments outside string literals, so a
+ * commented-out `location = ...` is not followed. Length is
+ * preserved (comment chars become spaces) so match indices and
+ * setTimeout spans stay aligned. */
+private fun stripJsComments(body: String): String {
+    val out = StringBuilder(body)
+    var i = 0
+    var quote: Char? = null
+    while (i < body.length) {
+        val c = body[i]
+        if (quote != null) {
+            if (c == '\\') i += 2
+            else {
+                if (c == quote) quote = null
+                i += 1
+            }
+            continue
+        }
+        when {
+            c == '\'' || c == '"' || c == '`' -> {
+                quote = c
+                i += 1
+            }
+            c == '/' && i + 1 < body.length && body[i + 1] == '/' -> {
+                while (i < body.length && body[i] != '\n') {
+                    out.setCharAt(i, ' ')
+                    i += 1
+                }
+            }
+            c == '/' && i + 1 < body.length && body[i + 1] == '*' -> {
+                out.setCharAt(i, ' ')
+                out.setCharAt(i + 1, ' ')
+                i += 2
+                while (i < body.length &&
+                        !(body[i] == '*' && i + 1 < body.length && body[i + 1] == '/')) {
+                    if (body[i] != '\n') out.setCharAt(i, ' ')
+                    i += 1
+                }
+                if (i + 1 < body.length) {
+                    out.setCharAt(i, ' ')
+                    out.setCharAt(i + 1, ' ')
+                    i += 2
+                }
+            }
+            else -> i += 1
+        }
+    }
+    return out.toString()
+}
+
+/** Spans of `setTimeout(...)` calls with a parseable numeric
+ * delay argument: (call span, delayMs). The delay is the last
+ * top-level comma argument when it is a plain number; string-form
+ * callbacks (`setTimeout("location=...", 5000)`) work too because
+ * the navigation match sits inside the span either way. */
+private fun setTimeoutSpans(body: String): List<Pair<IntRange, Long>> {
+    val spans = mutableListOf<Pair<IntRange, Long>>()
+    for (match in Regex("""(?<![\w$.])(?:window\s*\.\s*)?setTimeout\s*\(""")
+            .findAll(body)) {
+        val open = match.range.last
+        var depth = 0
+        var quote: Char? = null
+        var lastTopComma = -1
+        var i = open
+        var close = -1
+        while (i < body.length) {
+            val c = body[i]
+            if (quote != null) {
+                if (c == '\\') i += 1
+                else if (c == quote) quote = null
+            } else {
+                when (c) {
+                    '\'', '"', '`' -> quote = c
+                    '(', '[', '{' -> depth += 1
+                    ')', ']', '}' -> {
+                        depth -= 1
+                        if (depth == 0) {
+                            close = i
+                            break
+                        }
+                    }
+                    ',' -> if (depth == 1) lastTopComma = i
+                }
+            }
+            i += 1
+        }
+        if (close < 0 || lastTopComma < 0) continue
+        val delay =
+                body.substring(lastTopComma + 1, close).trim().toLongOrNull() ?: continue
+        if (delay < 0) continue
+        spans.add(match.range.first..close to delay)
+    }
+    return spans
 }
 
 /** Accept/agree/continue/connect lexicon, small multilingual set.
@@ -480,11 +703,20 @@ internal fun classifyCaptivePage(html: String, pageUrl: String): CaptiveClassifi
         distinct.size > 1 -> CaptiveClassification.Bail("ambiguous")
         else -> {
             // No accept action and nothing disqualifying (every
-            // bail above already fired): a meta-refresh means the
-            // portal itself will present the next step after a
-            // delay — wait for it instead of bailing.
-            parseMetaRefresh(html, pageUrl)?.let { (delayMs, target) ->
-                return CaptiveClassification.Wait("meta-refresh", target, delayMs)
+            // bail above already fired): a meta-refresh or a
+            // simple JS navigation (4.140) means the portal
+            // itself will present the next step — follow it
+            // (waiting any stated delay) instead of bailing.
+            // The target page is fully reclassified, so a JS
+            // redirect onto a password form bails there.
+            val meta = parseMetaRefresh(html, pageUrl)
+            val js = parseJsRedirect(html, pageUrl)
+            if (meta != null || js != null) {
+                return if (js != null && (meta == null || js.first <= meta.first)) {
+                    CaptiveClassification.Wait("js-redirect", js.second, js.first)
+                } else {
+                    CaptiveClassification.Wait("meta-refresh", meta!!.second, meta.first)
+                }
             }
             val scriptCount = Regex("(?i)<script\\b").findAll(html).count()
             if (scriptCount > 0 && text.length < 200) {
@@ -838,6 +1070,21 @@ internal class CaptiveCountdownRunner(
         var lastPage: CaptivePageSnapshot? = null
         var lastHost: String? = null
         var waiting = false
+        // Meta-refresh / JS-redirect follows to a different URL,
+        // capped shared (4.140): HTTP redirects already cap at 5
+        // per fetch in the fetcher, but a JS/meta loop across
+        // fetches (A -> B -> A) needs its own bound. Same-URL
+        // meta-refresh polling is the countdown shape and does
+        // not count.
+        var redirectFollows = 0
+        // Unchanged js-shell tracking (4.140): a script shell
+        // with no parseable redirect that serves byte-identical
+        // pages poll after poll will not grow an accept button
+        // server-side the way a no-accept-action countdown page
+        // can; bail early instead of burning the full 90 s.
+        var jsShellBody: String? = null
+        var jsShellUrl: String? = null
+        var jsShellSinceMs = 0L
 
         fun beginWait(host: String?, reason: String) {
             if (!waiting) {
@@ -967,18 +1214,43 @@ internal class CaptiveCountdownRunner(
                                 "last=${classification.reason}",
                         )
                     }
+                    val target = classification.refreshUrl
+                    if (target != null && target != page.url) {
+                        redirectFollows += 1
+                        if (redirectFollows > MAX_REDIRECT_FOLLOWS) {
+                            return CaptiveAttemptOutcome.Bailed(
+                                    "redirect-loop",
+                                    lastHost,
+                                    pageSnapshot,
+                                    "last=${classification.reason}",
+                            )
+                        }
+                    }
                     beginWait(lastHost, classification.reason)
+                    if (classification.reason == "js-redirect") {
+                        // Host only, never the query (tokens ride
+                        // portal URLs).
+                        logInfo(
+                                "captive-portal: js redirect host=" +
+                                        "${hostOf(target ?: page.url) ?: "?"} " +
+                                        "delayMs=${classification.refreshDelayMs}"
+                        )
+                    }
                     logInfo(
                             "captive-portal: countdown poll host=${lastHost ?: "?"} " +
                                     "elapsedMs=$elapsedMs outcome=${classification.reason} " +
                                     "refreshDelayMs=${classification.refreshDelayMs}"
                     )
                     // Follow the page's own delay, capped by the
-                    // remaining budget; floor at 1 s so a 0-delay
-                    // refresh loop cannot spin fetches.
+                    // remaining budget. Meta-refresh floors at
+                    // 1 s so a 0-delay refresh loop cannot spin
+                    // fetches; an immediate JS navigation follows
+                    // immediately (the follow cap bounds loops).
+                    val floorMs =
+                            if (classification.reason == "js-redirect") 0L else 1_000L
                     val waitMs =
                             minOf(
-                                    maxOf(classification.refreshDelayMs, 1_000L),
+                                    maxOf(classification.refreshDelayMs, floorMs),
                                     deadlineMs - clockMs(),
                             )
                     when (waitSlice(waitMs)) {
@@ -1016,6 +1288,22 @@ internal class CaptiveCountdownRunner(
                                 "last=${classification.reason}",
                         )
                     }
+                    if (classification.reason == "js-shell") {
+                        if (page.body == jsShellBody && page.url == jsShellUrl) {
+                            if (clockMs() - jsShellSinceMs >= JS_SHELL_UNCHANGED_MS) {
+                                return CaptiveAttemptOutcome.Bailed(
+                                        "js-shell",
+                                        lastHost,
+                                        pageSnapshot,
+                                        "unchangedMs=${clockMs() - jsShellSinceMs}",
+                                )
+                            }
+                        } else {
+                            jsShellBody = page.body
+                            jsShellUrl = page.url
+                            jsShellSinceMs = clockMs()
+                        }
+                    }
                     beginWait(lastHost, classification.reason)
                     logInfo(
                             "captive-portal: countdown poll host=${lastHost ?: "?"} " +
@@ -1043,6 +1331,15 @@ internal class CaptiveCountdownRunner(
     companion object {
         const val WAIT_CAP_MS = 90_000L
         const val POLL_MS = 5_000L
+
+        /** Meta/JS follows to a different URL per attempt. */
+        const val MAX_REDIRECT_FOLLOWS = 5
+
+        /** Byte-identical js-shell polls tolerated before
+         * bailing early (4.140). 30 s still covers a server-side
+         * timer that swaps the shell for a real page; the
+         * no-accept-action countdown shape keeps the full cap. */
+        const val JS_SHELL_UNCHANGED_MS = 30_000L
     }
 }
 
