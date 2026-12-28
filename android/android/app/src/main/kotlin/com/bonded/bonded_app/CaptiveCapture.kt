@@ -36,9 +36,14 @@ import java.net.URL
  *  - script bodies are captured separately (plan 4.136, below)
  *    under the same triple gate, redacted and capped; in the page
  *    copy itself script/style bodies are stripped, tags kept with
- *    redacted attributes; event
- *    handlers, inline style, srcdoc, srcset, and data-* values
- *    stripped; textarea/option bodies (pre-filled values) stripped;
+ *    redacted attributes; inline style, srcdoc, srcset, and
+ *    data-* values stripped; event handlers stripped EXCEPT
+ *    form onsubmit and submit onclick (plan 4.141 — they are
+ *    portal logic on the same consent surface as scripts, e.g.
+ *    the FortiGate handler that sets the disclaimer answer
+ *    field; captured redacted and capped, all other handlers
+ *    still stripped); textarea/option bodies (pre-filled values)
+ *    stripped;
  *    HTML comments stripped;
  *  - size-capped after redaction with a truncation marker.
  *
@@ -48,9 +53,11 @@ import java.net.URL
  * triple gate, redacted with [redactCaptiveScript]. Cross-host
  * scripts are listed but not fetched (CDN library bundles are
  * huge and low-value; portal logic is inline or same-host).
- * Style bodies and event-handler attributes stay stripped
- * (handlers are usually trivial glue; the logic they call is in
- * the captured scripts).
+ * Style bodies stay stripped. Event handlers stay stripped
+ * except form onsubmit / submit onclick (plan 4.141, above).
+ * Scripts render smallest-first (plan 4.141): a 28 KB packed
+ * library must not starve the 1 KB logic scripts behind it in
+ * document order — the LA Fitness capture lost exactly those.
  *
  * Transport: the diagnostics upload envelope is a single `log_text`
  * field tail-capped at 512 KiB — there is no attachment mechanism —
@@ -78,6 +85,11 @@ internal const val CAPTIVE_CAPTURE_JS_PER_SCRIPT_MAX_BYTES = 32 * 1024
 /** Scripts rendered in one capture (inline + external, document
  * order); the rest are counted in a skipped line. */
 internal const val CAPTIVE_CAPTURE_JS_MAX_SCRIPTS = 10
+
+/** Per-handler cap after redaction (plan 4.141): submit/form
+ * handlers are glue, usually a line; 2 KiB shows the logic
+ * without letting one handler eat the page budget. */
+internal const val CAPTIVE_CAPTURE_HANDLER_MAX_CHARS = 2048
 
 /** External scripts fetched for one capture (same-host only). */
 internal const val CAPTIVE_CAPTURE_JS_MAX_EXTERNAL_FETCHES = 6
@@ -307,8 +319,29 @@ private fun redactAttrValue(
 ): String {
     val value = decodeEntities(rawValue)
     return when {
-        // Event handlers are JS: can embed anything.
-        attr.length > 2 && attr.startsWith("on") -> REDACTED
+        // Event handlers are JS: can embed anything. Exception
+        // (plan 4.141): form onsubmit and submit onclick are
+        // portal logic on the same consent surface as captured
+        // scripts — keep them, redacted like a script body and
+        // capped. Every other handler stays stripped.
+        attr.length > 2 && attr.startsWith("on") ->
+                if ((tag == "form" && attr == "onsubmit") ||
+                                (attr == "onclick" &&
+                                        ((tag == "input" &&
+                                                siblingAttrs["type"]?.lowercase() ==
+                                                        "submit") ||
+                                                (tag == "button" &&
+                                                        (siblingAttrs["type"]?.lowercase()
+                                                                .let {
+                                                                    it.isNullOrEmpty() ||
+                                                                            it == "submit"
+                                                                }))))
+                ) {
+                    redactCaptiveScript(value)
+                            .take(CAPTIVE_CAPTURE_HANDLER_MAX_CHARS)
+                } else {
+                    REDACTED
+                }
         attr == "style" || attr == "srcdoc" || attr == "srcset" ||
                 attr == "imagesrcset" -> REDACTED
         attr.startsWith("data-") -> REDACTED
@@ -564,7 +597,22 @@ internal fun captiveStructuralFingerprint(
                                 (attrs["type"]?.lowercase()?.ifEmpty { "text" } ?: "text")
                                         .take(16)
                         val name = sanitizeFingerprintText(attrs["name"] ?: "")
-                        "$type:${name.ifEmpty { "-" }}"
+                        // Plan 4.141: hidden value LENGTH bucket,
+                        // never the value — empty-vs-token was
+                        // undiagnosable in the LA Fitness capture.
+                        val bucket =
+                                if (type == "hidden") {
+                                    val length = (attrs["value"] ?: "").length
+                                    ":len=" +
+                                            when {
+                                                length == 0 -> "empty"
+                                                length < 16 -> "short"
+                                                else -> "long"
+                                            }
+                                } else {
+                                    ""
+                                }
+                        "$type:${name.ifEmpty { "-" }}$bucket"
                     }
                     .toList()
     val buttons = mutableListOf<String>()
@@ -598,6 +646,25 @@ internal fun captiveStructuralFingerprint(
                     .map { sanitizeFingerprintText(visibleText(it.groupValues[1])) }
                     .filter { it.isNotEmpty() }
                     .toList()
+    // Plan 4.141: form/submit handler presence + page title —
+    // both cheap, both were missing when diagnosing LA Fitness.
+    val handlers =
+            TAG_REGEX.findAll(html)
+                    .flatMap { tag ->
+                        val tagName = tag.groupValues[1].lowercase()
+                        parseAttrs(tag.groupValues[2]).keys
+                                .filter { it.length > 2 && it.startsWith("on") }
+                                .filter {
+                                    tagName == "form" || tagName == "input" ||
+                                            tagName == "button"
+                                }
+                                .map { "$tagName:$it" }
+                    }
+                    .toList()
+    val title =
+            Regex("(?is)<title[^>]*>(.*?)</title>").find(html)?.let {
+                sanitizeFingerprintText(visibleText(it.groupValues[1]), 48)
+            } ?: ""
     val scriptRefs = extractCaptiveScripts(html, page?.pageUrl ?: "")
     val scriptCount = scriptRefs.size
     val extHosts =
@@ -613,6 +680,8 @@ internal fun captiveStructuralFingerprint(
                     "inputs=${fingerprintList(inputs, 12)} " +
                     "buttons=${fingerprintList(buttons, 6)} " +
                     "links=${fingerprintList(links, 6)} " +
+                    "handlers=${fingerprintList(handlers, 6)} " +
+                    "title=[$title] " +
                     "scripts=$scriptCount extHosts=${fingerprintList(extHosts, 4)} " +
                     "inlineScriptBytes=$scriptBytes " +
                     "jsShell=$jsShell pageBytes=$pageBytes"
@@ -670,30 +739,49 @@ internal fun buildCaptiveCaptureBlock(
  * The scripts section of a capture block (plan 4.136): inline
  * bodies extracted from the final page and external bodies
  * fetched after the gates passed ([CaptivePageSnapshot.scripts]),
- * in document order, each redacted and per-script capped, the
- * section total capped at [CAPTIVE_CAPTURE_JS_MAX_BYTES] with
- * explicit truncation/skipped markers. Empty when the page has
- * no scripts. Cross-host and fetch-failed externals render as
+ * each redacted and per-script capped, the section total capped
+ * at [CAPTIVE_CAPTURE_JS_MAX_BYTES] with explicit
+ * truncation/skipped markers. Empty when the page has no
+ * scripts. Cross-host and fetch-failed externals render as
  * one-line notes (source URL query-stripped), never bodies.
+ *
+ * Render order is smallest body first (plan 4.141), labels keep
+ * the document-order script number: portal logic is small,
+ * packed libraries are huge, and document order let a 28 KB
+ * library consume the budget before the logic scripts behind
+ * it. Unknown-size externals (not fetched) render last.
  */
 internal fun buildCaptiveScriptsSection(page: CaptivePageSnapshot): String {
     val refs = extractCaptiveScripts(page.html, page.pageUrl)
     if (refs.isEmpty()) return ""
     val fetchedByUrl = page.scripts.associateBy { it.sourceUrl }
+    fun bodyOf(ref: CaptiveScriptRef): String? =
+            ref.inlineBody ?: ref.sourceUrl?.let { fetchedByUrl[it]?.body }
+    val ordered =
+            refs.withIndex()
+                    .sortedBy { (_, ref) ->
+                        bodyOf(ref)?.toByteArray(Charsets.UTF_8)?.size ?: Int.MAX_VALUE
+                    }
     val out = StringBuilder()
-    out.append("\n--- redacted scripts (inline + same-host external; cross-host not fetched) ---\n")
+    out.append(
+            "\n--- redacted scripts (inline + same-host external; " +
+                    "cross-host not fetched; smallest first) ---\n"
+    )
     var budget = CAPTIVE_CAPTURE_JS_MAX_BYTES
     var rendered = 0
-    for ((index, ref) in refs.withIndex()) {
+    for ((position, indexed) in ordered.withIndex()) {
+        val (index, ref) = indexed
         if (rendered >= CAPTIVE_CAPTURE_JS_MAX_SCRIPTS || budget <= 0) {
+            val skipped =
+                    ordered.drop(position).map { it.index + 1 }.joinToString(",")
             out.append(
-                    "--- script ${index + 1}..${refs.size} skipped: capture script cap ---\n"
+                    "--- scripts [$skipped] skipped: capture script cap ---\n"
             )
             break
         }
         rendered += 1
         val external = ref.sourceUrl?.let { fetchedByUrl[it] }
-        val body = ref.inlineBody ?: external?.body
+        val body = bodyOf(ref)
         val label =
                 if (ref.sourceUrl == null) {
                     "inline"

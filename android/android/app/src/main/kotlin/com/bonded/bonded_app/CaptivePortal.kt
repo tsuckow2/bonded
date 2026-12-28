@@ -61,6 +61,16 @@ import javax.net.ssl.SSLException
  * cap shared across meta/JS. Anything more complex bails as
  * before, with capture showing the shape.
  *
+ * Submit response + onclick assignments (plan 4.141): a submitted
+ * accept that never validates now logs the response status,
+ * final host/path, body size, and response classification, and
+ * the response page (not just the pre-submit page) is what gets
+ * fingerprinted/captured. Simple literal field assignments in
+ * the submit's onclick / form's onsubmit (`this.form.answer
+ * .value=1`, the classic FortiGate disclaimer shape) are parsed
+ * — never executed — and applied to existing hidden fields only;
+ * anything complex is ignored exactly as before.
+ *
  * Cleartext (plan 4.133 root-cause fix): the app network security
  * config permits cleartext only for a few named domains, so
  * HttpURLConnection throws on the plain-HTTP probe and on
@@ -110,6 +120,10 @@ internal sealed class CaptiveAction {
             val method: String, // "GET" or "POST"
             val fields: List<Pair<String, String>>,
             override val disabled: Boolean = false,
+            /** Hidden field names whose values came from a parsed
+             * onclick/onsubmit literal assignment (plan 4.141);
+             * names only, for the INFO log. */
+            val appliedOnclickFields: List<String> = emptyList(),
     ) : CaptiveAction()
 
     data class Link(
@@ -389,6 +403,173 @@ private fun setTimeoutSpans(body: String): List<Pair<IntRange, Long>> {
     return spans
 }
 
+
+/** One hidden field of the candidate form, with its element id
+ * (for `getElementById` onclick assignments). */
+internal data class CaptiveHiddenField(
+        val name: String,
+        val value: String,
+        val id: String? = null,
+)
+
+/**
+ * Apply simple literal field assignments from submit onclick /
+ * form onsubmit handlers to existing hidden fields (plan 4.141).
+ * Parsed, never executed. Supported targets:
+ * `this.form.<field>.value`, `this.form['<field>'].value`,
+ * `this.form.elements.<field>.value` (and bracket form),
+ * `document.forms[0].<field>.value`,
+ * `document.forms['<formname>'].<field>.value` /
+ * `document.forms.<formname>.<field>.value` (name/id must match
+ * this form), and `document.getElementById('<id>').value` (id
+ * must match a hidden field's id). Values must be literals:
+ * a string literal (or literal concatenation), a number, or
+ * true/false. Variable/function-built values, comparisons,
+ * `+=`, commented-out assignments, and targets that are not
+ * existing hidden fields are ignored — the handler then behaves
+ * exactly as it did before this slice. A page carrying a
+ * credential/payment field bails in the classifier before this
+ * ever runs, so an assignment can never fill one. Later
+ * assignments win, matching browser order (onclick, then
+ * onsubmit). Returns the fields to submit plus the names whose
+ * values were set this way.
+ */
+internal fun applyOnclickFieldAssignments(
+        handlers: List<String?>,
+        hiddenFields: List<CaptiveHiddenField>,
+        formName: String? = null,
+        formId: String? = null,
+): Pair<List<Pair<String, String>>, List<String>> {
+    val values = hiddenFields.map { it.name to it.value }.toMutableList()
+    if (hiddenFields.isEmpty()) return values to emptyList()
+    val byName = hiddenFields.map { it.name }.toSet()
+    val byId = hiddenFields.mapNotNull { field -> field.id?.let { it to field.name } }.toMap()
+    val applied = mutableListOf<String>()
+
+    val literal =
+            """(?:'[^'\\]*(?:\\.[^'\\]*)*'|"[^"\\]*(?:\\.[^"\\]*)*"|`[^`\\]*(?:\\.[^`\\]*)*`)"""
+    val valueExpr = """($literal(?:\s*\+\s*$literal)*|-?\d+(?:\.\d+)?|true|false)"""
+    val ident = """([A-Za-z_$][\w$]*)"""
+    val quoted = """(?:'([^']*)'|"([^"]*)")"""
+    // (regex, field group indices, value group index, target is id)
+    data class Shape(
+            val regex: Regex,
+            val fieldGroups: List<Int>,
+            val valueGroup: Int,
+            val targetIsId: Boolean = false,
+            val formGroups: List<Int> = emptyList(),
+    )
+    val shapes =
+            listOf(
+                    // this.form.field.value / this.form.elements.field.value
+                    Shape(
+                            Regex(
+                                    """(?<![\w$.])this\s*\.\s*form\s*\.\s*(?:elements\s*\.\s*)?$ident\s*\.\s*value\s*=(?!=)\s*$valueExpr"""
+                            ),
+                            listOf(1), 2,
+                    ),
+                    // this.form['field'].value / elements['field']
+                    Shape(
+                            Regex(
+                                    """(?<![\w$.])this\s*\.\s*form\s*(?:\.\s*elements)?\s*\[\s*$quoted\s*\]\s*\.\s*value\s*=(?!=)\s*$valueExpr"""
+                            ),
+                            listOf(1, 2), 3,
+                    ),
+                    // document.forms[0].field.value (+ elements.)
+                    Shape(
+                            Regex(
+                                    """(?<![\w$.])document\s*\.\s*forms\s*\[\s*0\s*\]\s*\.\s*(?:elements\s*\.\s*)?$ident\s*\.\s*value\s*=(?!=)\s*$valueExpr"""
+                            ),
+                            listOf(1), 2,
+                    ),
+                    // document.forms[0]['field'].value
+                    Shape(
+                            Regex(
+                                    """(?<![\w$.])document\s*\.\s*forms\s*\[\s*0\s*\]\s*(?:\.\s*elements)?\s*\[\s*$quoted\s*\]\s*\.\s*value\s*=(?!=)\s*$valueExpr"""
+                            ),
+                            listOf(1, 2), 3,
+                    ),
+                    // document.forms['formname'].field.value
+                    Shape(
+                            Regex(
+                                    """(?<![\w$.])document\s*\.\s*forms\s*\[\s*$quoted\s*\]\s*\.\s*(?:elements\s*\.\s*)?$ident\s*\.\s*value\s*=(?!=)\s*$valueExpr"""
+                            ),
+                            listOf(3), 4, formGroups = listOf(1, 2),
+                    ),
+                    // document.forms.formname.field.value
+                    Shape(
+                            Regex(
+                                    """(?<![\w$.])document\s*\.\s*forms\s*\.\s*$ident\s*\.\s*(?:elements\s*\.\s*)?$ident\s*\.\s*value\s*=(?!=)\s*$valueExpr"""
+                            ),
+                            listOf(2), 3, formGroups = listOf(1),
+                    ),
+                    // document.getElementById('id').value
+                    Shape(
+                            Regex(
+                                    """(?<![\w$.])document\s*\.\s*getElementById\s*\(\s*$quoted\s*\)\s*\.\s*value\s*=(?!=)\s*$valueExpr"""
+                            ),
+                            listOf(1, 2), 3, targetIsId = true,
+                    ),
+            )
+
+    for (handler in handlers) {
+        if (handler.isNullOrBlank()) continue
+        val body = stripJsComments(handler)
+        data class Assignment(val index: Int, val field: String, val value: String)
+        val assignments = mutableListOf<Assignment>()
+        for (shape in shapes) {
+            for (match in shape.regex.findAll(body)) {
+                // `= "1" + someVar` / `= 1 + x` builds the value
+                // at runtime; the literal alone is not it.
+                val tail = body.substring(match.range.last + 1).trimStart()
+                if (tail.startsWith("+")) continue
+                if (shape.formGroups.isNotEmpty()) {
+                    val namedForm =
+                            shape.formGroups.firstNotNullOfOrNull {
+                                match.groupValues[it].takeIf { v -> v.isNotEmpty() }
+                            }
+                    if (namedForm != formName && namedForm != formId) continue
+                }
+                val target =
+                        shape.fieldGroups.firstNotNullOfOrNull {
+                            match.groupValues[it].takeIf { v -> v.isNotEmpty() }
+                        } ?: continue
+                val field =
+                        if (shape.targetIsId) byId[target] else target.takeIf { it in byName }
+                if (field == null) continue
+                val rawValue = match.groupValues[shape.valueGroup]
+                val value =
+                        when {
+                            rawValue.startsWith("'") || rawValue.startsWith("\"") ||
+                                    rawValue.startsWith("`") ->
+                                    jsLiteralValue(rawValue) ?: continue
+                            rawValue == "true" || rawValue == "false" -> rawValue
+                            else -> {
+                                // Browser converts the number to its
+                                // shortest string form (1.0 -> "1").
+                                val number = rawValue.toDoubleOrNull() ?: continue
+                                if (number == number.toLong().toDouble()) {
+                                    number.toLong().toString()
+                                } else {
+                                    number.toString()
+                                }
+                            }
+                        }
+                if (value.length > 4096) continue
+                assignments.add(Assignment(match.range.first, field, value))
+            }
+        }
+        for (assignment in assignments.sortedBy { it.index }) {
+            val at = values.indexOfFirst { it.first == assignment.field }
+            if (at >= 0) {
+                values[at] = assignment.field to assignment.value
+                if (assignment.field !in applied) applied.add(assignment.field)
+            }
+        }
+    }
+    return values to applied
+}
+
 /** Accept/agree/continue/connect lexicon, small multilingual set.
  * Matched against the normalized (lowercased, punctuation-stripped)
  * button/link label: exact match, or the phrase appears as whole
@@ -609,8 +790,14 @@ internal fun classifyCaptivePage(html: String, pageUrl: String): CaptiveClassifi
             return CaptiveClassification.Bail("payment-or-sso-action")
         }
         val body = form.groupValues[2]
-        val hiddenFields = mutableListOf<Pair<String, String>>()
-        val submitLabels = mutableListOf<Triple<String, Pair<String, String>?, Boolean>>()
+        val hiddenFields = mutableListOf<CaptiveHiddenField>()
+        data class SubmitCandidate(
+                val label: String,
+                val field: Pair<String, String>?,
+                val disabled: Boolean,
+                val onclick: String?,
+        )
+        val submitLabels = mutableListOf<SubmitCandidate>()
         for (tag in TAG_REGEX.findAll(body)) {
             val name = tag.groupValues[1].lowercase()
             val attrs = parseAttrs(tag.groupValues[2])
@@ -620,15 +807,22 @@ internal fun classifyCaptivePage(html: String, pageUrl: String): CaptiveClassifi
                     when (type) {
                         "hidden" ->
                                 attrs["name"]?.takeIf { it.isNotEmpty() }?.let { field ->
-                                    hiddenFields.add(field to (attrs["value"] ?: ""))
+                                    hiddenFields.add(
+                                            CaptiveHiddenField(
+                                                    field,
+                                                    attrs["value"] ?: "",
+                                                    attrs["id"]?.takeIf { it.isNotEmpty() },
+                                            )
+                                    )
                                 }
                         "submit" ->
                                 submitLabels.add(
-                                        Triple(
+                                        SubmitCandidate(
                                                 attrs["value"] ?: "",
                                                 attrs["name"]?.takeIf { it.isNotEmpty() }
                                                         ?.let { it to (attrs["value"] ?: "") },
                                                 isDisabledOrHidden(tag.groupValues[2], attrs),
+                                                attrs["onclick"],
                                         )
                                 )
                     }
@@ -649,29 +843,42 @@ internal fun classifyCaptivePage(html: String, pageUrl: String): CaptiveClassifi
                     // value attribute is what gets submitted.
                     val label = inner.ifBlank { attrs["value"] ?: "" }
                     submitLabels.add(
-                            Triple(
+                            SubmitCandidate(
                                     label,
                                     attrs["name"]?.takeIf { it.isNotEmpty() }
                                             ?.let { it to (attrs["value"] ?: "") },
                                     isDisabledOrHidden(tag.groupValues[2], attrs),
+                                    attrs["onclick"],
                             )
                     )
                 }
             }
         }
-        val acceptSubmits = submitLabels.filter { isAcceptLabel(it.first) }
+        val acceptSubmits = submitLabels.filter { isAcceptLabel(it.label) }
         if (submitLabels.size > 1 && acceptSubmits.isNotEmpty()) {
             // e.g. Accept + Decline: choosing is the user's call.
             return CaptiveClassification.Bail("ambiguous")
         }
-        acceptSubmits.singleOrNull()?.let { (label, submitField, disabled) ->
+        acceptSubmits.singleOrNull()?.let { submit ->
+            // Plan 4.141: literal onclick/onsubmit assignments to
+            // existing hidden fields (FortiGate answer=1 shape),
+            // parsed never executed. Browser order: the submit's
+            // onclick runs before the form's onsubmit.
+            val (fields, applied) =
+                    applyOnclickFieldAssignments(
+                            listOf(submit.onclick, formAttrs["onsubmit"]),
+                            hiddenFields,
+                            formName = formAttrs["name"]?.takeIf { it.isNotEmpty() },
+                            formId = formAttrs["id"]?.takeIf { it.isNotEmpty() },
+                    )
             candidates.add(
                     CaptiveAction.FormSubmit(
                             url = actionUrl,
-                            label = label.trim(),
+                            label = submit.label.trim(),
                             method = method,
-                            fields = hiddenFields + listOfNotNull(submitField),
-                            disabled = disabled,
+                            fields = fields + listOfNotNull(submit.field),
+                            disabled = submit.disabled,
+                            appliedOnclickFields = applied,
                     )
             )
         }
@@ -791,6 +998,12 @@ internal sealed class CaptiveAttemptOutcome {
             /** Portal page as fetched (pre-submit), for the slice-2
              * fingerprint / redacted capture. Never logged raw. */
             val page: CaptivePageSnapshot? = null,
+            /** Page the submit itself returned (plan 4.141), after
+             * redirects. On submitted-not-validated this — not the
+             * pre-submit page — is fingerprinted/captured: it is
+             * the portal's answer, and discarding it made the
+             * 2026-12-28 LA Fitness failure undiagnosable. */
+            val responsePage: CaptivePageSnapshot? = null,
     ) : CaptiveAttemptOutcome()
 
     data class Bailed(
@@ -810,6 +1023,45 @@ internal sealed class CaptiveAttemptOutcome {
             val host: String?,
             val page: CaptivePageSnapshot? = null,
     ) : CaptiveAttemptOutcome()
+}
+
+
+/**
+ * One-line summary of a submit response for the INFO log
+ * (plan 4.141): status, final host+path (never the query —
+ * tokens ride portal URLs), body size, and how the response
+ * page itself classifies. Logged for every submit, validated
+ * or not, so the next submitted-not-validated is diagnosable
+ * from diagnostics alone, capture toggle or not.
+ */
+internal fun captiveSubmitResponseLog(response: CaptiveFetchedPage): String {
+    val parsed =
+            try {
+                URL(response.url)
+            } catch (_: Exception) {
+                null
+            }
+    val host = parsed?.host?.takeIf { it.isNotEmpty() } ?: "?"
+    val path = redactSecrets(parsed?.path?.takeIf { it.isNotEmpty() } ?: "/")
+    val classification =
+            when {
+                response.status == 204 -> "probe-passed"
+                response.body.isBlank() -> "empty"
+                else ->
+                        when (val result = classifyCaptivePage(response.body, response.url)) {
+                            is CaptiveClassification.Accept ->
+                                    "accept label=\"" +
+                                            redactSecrets(result.action.label)
+                                                    .replace(Regex("""[\r\n"]+"""), " ")
+                                                    .take(48) + "\""
+                            is CaptiveClassification.Wait -> "wait:${result.reason}"
+                            is CaptiveClassification.Bail -> "bail:${result.reason}"
+                        }
+            }
+    return "captive-portal: submit response status=${response.status} " +
+            "host=$host path=$path " +
+            "bodyBytes=${response.body.toByteArray(Charsets.UTF_8).size} " +
+            "class=$classification"
 }
 
 /** Make an exception message safe and useful for the INFO log:
@@ -994,14 +1246,21 @@ internal class CaptivePortalHandler<N>(
                         "captive-portal: submitted for $key host=${outcome.host} but network " +
                                 "did not validate within ${validatedWaitMs}ms"
                 )
+                // Plan 4.141: fingerprint/capture the submit
+                // RESPONSE page — the portal's answer — falling
+                // back to the pre-submit page only when the
+                // response carried no body to capture.
+                val evidencePage =
+                        outcome.responsePage?.takeIf { it.html.isNotBlank() }
+                                ?: outcome.page
                 logInfo(
                         captiveStructuralFingerprint(
                                 "submitted-not-validated",
-                                outcome.page,
+                                evidencePage,
                                 outcome.host,
                         )
                 )
-                captureOnce("submitted-not-validated", outcome.page)
+                captureOnce("submitted-not-validated", evidencePage)
                 CaptiveHandlerResult.SUBMITTED_NOT_VALIDATED
             }
         }
@@ -1044,7 +1303,10 @@ internal data class CaptiveFetchedPage(val status: Int, val url: String, val bod
  */
 internal class CaptiveCountdownRunner(
         private val fetch: (String) -> CaptiveFetchedPage,
-        private val submit: (CaptiveAction) -> Unit,
+        /** Submits the action and returns the response page
+         * (plan 4.141: status/final URL/body are logged and, on
+         * submitted-not-validated, captured). */
+        private val submit: (CaptiveAction) -> CaptiveFetchedPage,
         private val snapshot: (CaptiveFetchedPage) -> CaptivePageSnapshot,
         private val isValidated: () -> Boolean = { false },
         private val isNetworkAlive: () -> Boolean = { true },
@@ -1158,11 +1420,21 @@ internal class CaptiveCountdownRunner(
             when (val classification = classifyCaptivePage(page.body, page.url)) {
                 is CaptiveClassification.Accept -> {
                     val action = classification.action
-                    try {
-                        submit(action)
-                    } catch (e: Exception) {
-                        return bailFromError(e)
+                    if (action is CaptiveAction.FormSubmit &&
+                                    action.appliedOnclickFields.isNotEmpty()
+                    ) {
+                        logInfo(
+                                "captive-portal: onclick assignments applied " +
+                                        "fields=${action.appliedOnclickFields}"
+                        )
                     }
+                    val submitResponse =
+                            try {
+                                submit(action)
+                            } catch (e: Exception) {
+                                return bailFromError(e)
+                            }
+                    logInfo(captiveSubmitResponseLog(submitResponse))
                     if (!action.disabled || clockMs() >= deadlineMs) {
                         if (waiting) {
                             logInfo(
@@ -1179,6 +1451,7 @@ internal class CaptiveCountdownRunner(
                                 hostOf(action.url) ?: lastHost ?: "?",
                                 action.label,
                                 pageSnapshot,
+                                snapshot(submitResponse),
                         )
                     }
                     // Disabled pending a timer: the submit above may
@@ -1680,24 +1953,32 @@ internal class CaptivePortalFetcher(
         return runner.run(PROBE_URL)
     }
 
-    private fun submit(action: CaptiveAction) {
-        when (action) {
-            is CaptiveAction.Link -> requestFollowingRedirects("GET", action.url, null)
-            is CaptiveAction.FormSubmit -> {
-                val encoded =
-                        action.fields.joinToString("&") { (name, value) ->
-                            "${URLEncoder.encode(name, "UTF-8")}=" +
-                                    URLEncoder.encode(value, "UTF-8")
+    private fun submit(action: CaptiveAction): CaptiveFetchedPage {
+        val response =
+                when (action) {
+                    is CaptiveAction.Link ->
+                            requestFollowingRedirects("GET", action.url, null)
+                    is CaptiveAction.FormSubmit -> {
+                        val encoded =
+                                action.fields.joinToString("&") { (name, value) ->
+                                    "${URLEncoder.encode(name, "UTF-8")}=" +
+                                            URLEncoder.encode(value, "UTF-8")
+                                }
+                        if (action.method == "POST") {
+                            requestFollowingRedirects("POST", action.url, encoded)
+                        } else {
+                            val separator = if (action.url.contains('?')) "&" else "?"
+                            val url =
+                                    if (encoded.isEmpty()) action.url
+                                    else action.url + separator + encoded
+                            requestFollowingRedirects("GET", url, null)
                         }
-                if (action.method == "POST") {
-                    requestFollowingRedirects("POST", action.url, encoded)
-                } else {
-                    val separator = if (action.url.contains('?')) "&" else "?"
-                    val url = if (encoded.isEmpty()) action.url else action.url + separator + encoded
-                    requestFollowingRedirects("GET", url, null)
+                    }
                 }
-            }
-        }
+        // Plan 4.141: the response is evidence, not exhaust —
+        // the runner logs it and the handler captures it when
+        // the network never validates.
+        return CaptiveFetchedPage(response.status, response.url, response.body)
     }
 
     private fun requestFollowingRedirects(

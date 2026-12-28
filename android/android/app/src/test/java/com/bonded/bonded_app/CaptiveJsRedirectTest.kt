@@ -46,7 +46,7 @@ class CaptiveJsRedirectTest {
             logs: MutableList<String> = mutableListOf(),
     ) = CaptiveCountdownRunner(
             fetch = { transport.fetch(it) },
-            submit = { transport.submits.add(it) },
+            submit = { transport.submits.add(it); CaptiveFetchedPage(200, probeUrl, "") },
             snapshot = { CaptivePageSnapshot(it.body, it.url) },
             clockMs = { clock.nowMs },
             sleepMs = { clock.nowMs += it },

@@ -601,8 +601,19 @@ class CaptiveCaptureTest {
                 section.toByteArray(Charsets.UTF_8).size <=
                         CAPTIVE_CAPTURE_JS_MAX_BYTES + 2048,
         )
-        assertTrue(section.contains("[truncated:"))
+        // Smallest-first (4.141): the twelve small scripts render
+        // ahead of the huge one; the cap skips the rest.
+        assertTrue(section.contains("var s1 = 1"))
         assertTrue(section.contains("skipped: capture script cap"))
+        // A lone huge script still truncates at the per-script cap.
+        val bigOnly =
+                buildCaptiveScriptsSection(
+                        CaptivePageSnapshot(
+                                html = "<html><head><script>$bigInline</script></head></html>",
+                                pageUrl = "http://portal.example.net/",
+                        )
+                )
+        assertTrue(bigOnly.contains("[truncated:"))
         // No scripts: no section.
         assertEquals(
                 "",

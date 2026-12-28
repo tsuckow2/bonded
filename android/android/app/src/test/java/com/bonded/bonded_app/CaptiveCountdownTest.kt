@@ -65,7 +65,7 @@ class CaptiveCountdownTest {
             onWaiting: () -> Unit = {},
     ) = CaptiveCountdownRunner(
             fetch = { transport.fetch(it) },
-            submit = { transport.submits.add(it) },
+            submit = { transport.submits.add(it); CaptiveFetchedPage(200, portalUrl, "") },
             snapshot = { CaptivePageSnapshot(it.body, it.url) },
             isValidated = validated,
             isNetworkAlive = alive,
