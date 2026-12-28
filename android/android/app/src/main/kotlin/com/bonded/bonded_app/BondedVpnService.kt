@@ -441,9 +441,9 @@ internal fun relayedPeerStatToMap(peer: RelayedPeerStat): Map<String, Any?> =
         )
 
 class BondedVpnService : VpnService() {
-    private var vpnInterface: ParcelFileDescriptor? = null
-    private var packetIoThread: Thread? = null
-    private var inboundDrainThread: Thread? = null
+    @Volatile private var vpnInterface: ParcelFileDescriptor? = null
+    @Volatile private var packetIoThread: Thread? = null
+    @Volatile private var inboundDrainThread: Thread? = null
     private var sessionMonitorThread: Thread? = null
     private var networkPathManager: AndroidNetworkPathManager? = null
 
@@ -456,6 +456,20 @@ class BondedVpnService : VpnService() {
     private val captiveInFlight = mutableSetOf<String>()
     private val captiveRetryScheduled = mutableSetOf<String>()
     private var captiveNotificationCancel: ScheduledFuture<*>? = null
+
+    /** TUN re-establish on local-subnet change (plan 4.135):
+     * decider + single-thread scheduler for debounced route
+     * checks. [tunSwapLock] serializes interface swaps against
+     * shutdown; [tunGeneration] retires packet-IO threads bound
+     * to a superseded interface (they drain, then close it). */
+    private val tunReestablishDecider = TunReestablishDecider()
+    private val tunSwapLock = Any()
+    @Volatile private var tunGeneration = 0L
+    private var tunRouteExecutor: ScheduledExecutorService? = null
+    private var tunRouteCheckFuture: ScheduledFuture<*>? = null
+    @Volatile private var inboundDrainGeneration = -1L
+    @Volatile private var outboundGeneration = -1L
+    @Volatile private var lastTunRouteMonitorCheckMs = 0L
     private var multicastLock: WifiManager.MulticastLock? = null
     private var peerDiscoveryWindow: PeerDiscoveryWindowScheduler? = null
     private var activeDeviceId: String? = null
@@ -683,105 +697,18 @@ class BondedVpnService : VpnService() {
 
         if (vpnInterface == null) {
             try {
+                val routeState = currentLocalRouteState()
                 android.util.Log.d(
                         "BondedVPN",
-                        "Establishing VPN interface: address=10.8.0.2/32 + fd00:10:8::2/128, mtu=1420, route=0.0.0.0/0 + ::/0"
+                        "Establishing VPN interface: address=10.8.0.2/32 + fd00:10:8::2/128, mtu=1420, allowLocalTraffic=${routeState.allowLocalTraffic}, excludedV4=${routeState.subnets.ipv4.size}, excludedV6=${routeState.subnets.ipv6.size}"
                 )
-                val builder =
-                        Builder()
-                                .setSession("Bonded")
-                                .setMtu(1420)
-                                .addAddress("10.8.0.2", 32)
-                                // IPv6 capture, fail-closed: an IPv6
-                                // address on the TUN plus IPv6 routes, so
-                                // IPv6 traffic enters the tunnel instead
-                                // of bypassing the VPN on the physical
-                                // network. The server does not forward
-                                // IPv6 today — captured v6 packets are
-                                // dropped at the server ingest gate — so
-                                // captured v6 fails rather than leaks, and
-                                // dual-stack clients fall back to IPv4
-                                // through the tunnel. The ULA mirrors the
-                                // IPv4 numbering: gateway fd00:10:8::1,
-                                // this client fd00:10:8::2.
-                                .addAddress("fd00:10:8::2", 128)
-                if (AppSettingsStore.allowLocalTraffic(this)) {
-                    // Local traffic mode: route everything EXCEPT the
-                    // subnets this device is directly attached to. The
-                    // physical interfaces keep their own connected routes,
-                    // which win by longest-prefix match, so LAN traffic
-                    // never enters the TUN. Builder has no exclusion API,
-                    // hence the complement CIDR set. Routes are fixed at
-                    // establish time: joining a new network needs a
-                    // reconnect before its subnet is excluded.
-                    val localSubnets = connectedIpv4Subnets()
-                    val routes = excludeSubnets(localSubnets)
-                    for (route in routes) {
-                        builder.addRoute(route.toAddressString(), route.prefix)
-                    }
-                    // Same complement for IPv6: attached v6 subnets stay
-                    // local, everything else is captured into the TUN
-                    // (and dropped at the server gate, fail-closed).
-                    val localV6Subnets = connectedIpv6Subnets()
-                    val v6Routes = excludeIpv6Subnets(localV6Subnets)
-                    for (route in v6Routes) {
-                        builder.addRoute(route.toAddressString(), route.prefix)
-                    }
-                    android.util.Log.i(
-                            "BondedVPN",
-                            "Local traffic mode: ${localSubnets.size} local subnets excluded, ${routes.size} routes added; IPv6: ${localV6Subnets.size} local subnets excluded, ${v6Routes.size} routes added",
-                    )
-                } else {
-                    builder.addRoute("0.0.0.0", 0)
-                    builder.addRoute("::", 0)
-                }
-                // DNS goes through the tunnel to the bonded server itself,
-                // which resolves with its own resolvers. No public fallback
-                // is added on purpose: a fallback would leak queries around
-                // the server whenever tunnel DNS is slow or down.
-                builder.addDnsServer("10.8.0.1")
-
-                // User-chosen app exclusions: these apps bypass the VPN
-                // entirely. This is NOT the reverted own-package exclusion
-                // above — our own package is never in this list (the
-                // channel filters it out), so control-plane traffic stays
-                // routable. Uninstalled packages are skipped silently.
-                for (pkg in AppSettingsStore.excludedAppPackages(this)) {
-                    if (pkg == packageName) continue
-                    try {
-                        builder.addDisallowedApplication(pkg)
-                    } catch (e: PackageManager.NameNotFoundException) {
-                        android.util.Log.w(
-                                "BondedVPN",
-                                "Skipping excluded app that is not installed: $pkg",
-                        )
-                    }
-                }
-
-                // Keep the app process itself outside the VPN so control-plane sockets
-                // (session establishment, pairing, health probes) are never captured.
-                // This makes startup resilient even when per-socket protect(fd) fails.
-                // Don't do this. It causes problems if we want to route some traffic through the
-                // VPN
-                // try {
-                //     builder.addDisallowedApplication(packageName)
-                //     android.util.Log.i(
-                //             "BondedVPN",
-                //             "Added disallowed application for VPN bypass: $packageName"
-                //     )
-                // } catch (e: PackageManager.NameNotFoundException) {
-                //     android.util.Log.w(
-                //             "BondedVPN",
-                //             "Failed to add disallowed application $packageName: ${e.message}"
-                //     )
-                // }
-
-                vpnInterface = builder.establish()
+                vpnInterface = buildVpnBuilder(routeState).establish()
                 if (vpnInterface == null) {
                     throw IllegalStateException(
                             "VpnService.Builder.establish() returned null (VPN permission missing or revoked)",
                     )
                 }
+                tunReestablishDecider.onEstablished(routeState)
                 android.util.Log.d("BondedVPN", "VPN interface established successfully")
                 // Mark service running as soon as TUN exists so status checks reflect
                 // VPN establishment even if later session/foreground steps degrade.
@@ -824,6 +751,19 @@ class BondedVpnService : VpnService() {
         intent?.getStringExtra(EXTRA_RESTORE_NOTE)?.let { note ->
             diagLogInfo("$note; session started")
         }
+        // Local-traffic state in the diagnostics ring (4.135):
+        // whether the bypass is on and how much it excludes was
+        // invisible in field logs during the 2026-12-27 episode.
+        tunReestablishDecider.establishedState()?.let { state ->
+            diagLogInfo(
+                    "local-traffic: session started allowLocal=${state.allowLocalTraffic} " +
+                            "excludedV4=${state.subnets.ipv4.size} " +
+                            "excludedV6=${state.subnets.ipv6.size}"
+            )
+        }
+        // Networks may have changed during startup; the debounced
+        // check re-establishes only if routes actually went stale.
+        scheduleTunRouteCheck()
         return START_STICKY
     }
 
@@ -845,6 +785,17 @@ class BondedVpnService : VpnService() {
         }
         shutdownInProgress = true
 
+        // Serialize with a TUN re-establish in flight (4.135):
+        // either the swap completes first (and this teardown
+        // closes the new interface) or shutdown wins and the
+        // swap's post-establish check aborts it.
+        synchronized(tunSwapLock) {
+            tunRouteCheckFuture?.cancel(false)
+            tunRouteCheckFuture = null
+            tunRouteExecutor?.shutdownNow()
+            tunRouteExecutor = null
+            tunReestablishDecider.reset()
+        }
         stopPacketIoLoop()
         stopSessionMonitor()
         // Battery profiler: flush the open hour's aggregates so the
@@ -911,12 +862,250 @@ class BondedVpnService : VpnService() {
                 .build()
     }
 
+    /** Current local-traffic route state from settings + attached
+     * local subnets (plan 4.135). */
+    private fun currentLocalRouteState(): LocalRouteState =
+            LocalRouteState.of(
+                    AppSettingsStore.allowLocalTraffic(this),
+                    connectedIpv4Subnets(),
+                    connectedIpv6Subnets(),
+            )
+
     /**
-     * Connected IPv4 subnets of the physical networks, for local-traffic
-     * mode. Every attached subnet counts as local — including the
-     * cellular interface's carrier range, which holds no internet
-     * destinations anyway. The TUN itself is not listed yet at establish
-     * time, so the tunnel's own 10.8.0.0/24 is never excluded.
+     * Build the VpnService.Builder for [routeState]. Shared by the
+     * initial establish and by TUN re-establish on local-subnet
+     * change (plan 4.135) so a swap can never drift from the
+     * original interface parameters — only the routes change.
+     */
+    private fun buildVpnBuilder(routeState: LocalRouteState): Builder {
+        val builder =
+                Builder()
+                        .setSession("Bonded")
+                        .setMtu(1420)
+                        .addAddress("10.8.0.2", 32)
+                        // IPv6 capture, fail-closed: an IPv6
+                        // address on the TUN plus IPv6 routes, so
+                        // IPv6 traffic enters the tunnel instead
+                        // of bypassing the VPN on the physical
+                        // network. The server does not forward
+                        // IPv6 today — captured v6 packets are
+                        // dropped at the server ingest gate — so
+                        // captured v6 fails rather than leaks, and
+                        // dual-stack clients fall back to IPv4
+                        // through the tunnel. The ULA mirrors the
+                        // IPv4 numbering: gateway fd00:10:8::1,
+                        // this client fd00:10:8::2.
+                        .addAddress("fd00:10:8::2", 128)
+        if (routeState.allowLocalTraffic) {
+            // Local traffic mode: route everything EXCEPT the
+            // subnets this device is directly attached to. The
+            // physical interfaces keep their own connected routes,
+            // which win by longest-prefix match, so LAN traffic
+            // never enters the TUN. Builder has no exclusion API,
+            // hence the complement CIDR set. Routes are fixed at
+            // establish time; when the attached subnet set changes
+            // the TUN is re-established with fresh routes (4.135).
+            for (route in excludeSubnets(routeState.subnets.ipv4.toList())) {
+                builder.addRoute(route.toAddressString(), route.prefix)
+            }
+            // Same complement for IPv6: attached v6 subnets stay
+            // local, everything else is captured into the TUN
+            // (and dropped at the server gate, fail-closed).
+            for (route in excludeIpv6Subnets(routeState.subnets.ipv6.toList())) {
+                builder.addRoute(route.toAddressString(), route.prefix)
+            }
+        } else {
+            builder.addRoute("0.0.0.0", 0)
+            builder.addRoute("::", 0)
+        }
+        // DNS goes through the tunnel to the bonded server itself,
+        // which resolves with its own resolvers. No public fallback
+        // is added on purpose: a fallback would leak queries around
+        // the server whenever tunnel DNS is slow or down.
+        builder.addDnsServer("10.8.0.1")
+
+        // User-chosen app exclusions: these apps bypass the VPN
+        // entirely. Our own package is never in this list (the
+        // channel filters it out), so control-plane traffic stays
+        // routable. Uninstalled packages are skipped silently.
+        for (pkg in AppSettingsStore.excludedAppPackages(this)) {
+            if (pkg == packageName) continue
+            try {
+                builder.addDisallowedApplication(pkg)
+            } catch (e: PackageManager.NameNotFoundException) {
+                android.util.Log.w(
+                        "BondedVPN",
+                        "Skipping excluded app that is not installed: $pkg",
+                )
+            }
+        }
+        return builder
+    }
+
+    private fun tunRouteExecutor(): ScheduledExecutorService =
+            tunRouteExecutor
+                    ?: Executors.newSingleThreadScheduledExecutor { runnable ->
+                                Thread(runnable, "bonded-tun-routes").apply {
+                                    isDaemon = true
+                                }
+                            }
+                            .also { tunRouteExecutor = it }
+
+    /**
+     * Schedule a debounced local-route check (plan 4.135). Called
+     * on network topology changes, path-set changes, settings
+     * toggles, and as a session-monitor backstop. Coalesced: a
+     * pending check is replaced, and the decider's debounce clock
+     * only restarts when the observed state actually changes.
+     * Cheap no-op when local traffic is off and was off at
+     * establish (routes cannot be stale then).
+     */
+    fun scheduleTunRouteCheck(delayMs: Long = 0L) {
+        if (shutdownInProgress || vpnInterface == null) return
+        if (!AppSettingsStore.allowLocalTraffic(this) &&
+                        tunReestablishDecider.establishedState()?.allowLocalTraffic != true
+        ) {
+            return
+        }
+        synchronized(tunSwapLock) {
+            tunRouteCheckFuture?.cancel(false)
+            tunRouteCheckFuture =
+                    try {
+                        tunRouteExecutor().schedule(
+                                { checkTunRoutes() },
+                                delayMs,
+                                TimeUnit.MILLISECONDS,
+                        )
+                    } catch (_: Exception) {
+                        null
+                    }
+        }
+    }
+
+    private fun checkTunRoutes() {
+        synchronized(tunSwapLock) {
+            if (shutdownInProgress || vpnInterface == null || !running) return
+            val current = currentLocalRouteState()
+            when (val decision =
+                            tunReestablishDecider.observe(
+                                    current,
+                                    SystemClock.elapsedRealtime(),
+                            )) {
+                is TunReestablishDecision.Schedule ->
+                    scheduleTunRouteCheck(decision.delayMs)
+                is TunReestablishDecision.Reestablish ->
+                    reestablishTun(decision.state)
+                TunReestablishDecision.None -> {}
+            }
+        }
+    }
+
+    /**
+     * Re-establish the TUN with routes for [state], swapping the
+     * fd under the running session (plan 4.135). Caller holds
+     * [tunSwapLock]. Android seamless-handover semantics: the new
+     * interface deactivates the old on success, both fds stay
+     * valid, outgoing packets route to the new interface, and a
+     * failed establish leaves the old interface untouched — so
+     * establish first, swap readers/writers, and let the retired
+     * outbound thread drain and close the old fd. The native
+     * session, transports, and flow state are never touched; the
+     * only cost is brief packet loss, which TCP retransmits.
+     */
+    private fun reestablishTun(state: LocalRouteState) {
+        val oldPfd = vpnInterface ?: return
+        val oldState = tunReestablishDecider.establishedState()
+        val newPfd =
+                try {
+                    buildVpnBuilder(state).establish()
+                } catch (e: Exception) {
+                    android.util.Log.e(
+                            "BondedVPN",
+                            "TUN re-establish failed, keeping current interface: ${e.message}",
+                            e,
+                    )
+                    null
+                }
+        if (newPfd == null) {
+            // Consent revoked or system refusal: old TUN untouched.
+            diagLogInfo(
+                    "local-traffic: TUN re-establish failed, keeping current routes " +
+                            "allowLocal=${state.allowLocalTraffic} " +
+                            "excludedV4=${state.subnets.ipv4.size} " +
+                            "excludedV6=${state.subnets.ipv6.size}"
+            )
+            when (val retry =
+                            tunReestablishDecider.onReestablishFailed(
+                                    SystemClock.elapsedRealtime()
+                            )) {
+                is TunReestablishDecision.Schedule -> scheduleTunRouteCheck(retry.delayMs)
+                else -> {}
+            }
+            return
+        }
+        if (shutdownInProgress) {
+            // Shutdown raced the swap and owns teardown; the new
+            // interface must not resurrect a stopping VPN.
+            try {
+                newPfd.close()
+            } catch (_: Exception) {}
+            return
+        }
+        val oldOutboundThread = packetIoThread
+        vpnInterface = newPfd
+        val generation = ++tunGeneration
+        tunReestablishDecider.onReestablishSucceeded(state)
+        // Inbound: native writer swap is atomic under its mutex
+        // (dup + replace); on failure the drain thread takes over
+        // on the new fd.
+        nativeTunFdWriteAvailable = configureNativeTunFd(newPfd)
+        if (packetIoRunning) {
+            startOutboundThread(newPfd, generation)
+            if (!nativeTunFdWriteAvailable) {
+                startInboundDrainThreadIfNeeded(newPfd, generation)
+            }
+        }
+        if (oldOutboundThread?.isAlive != true) {
+            // No retired reader to drain/close the old interface.
+            try {
+                oldPfd.close()
+            } catch (_: Exception) {}
+        }
+        diagLogInfo(
+                "local-traffic: TUN re-established " +
+                        "allowLocal=${oldState?.allowLocalTraffic}->${state.allowLocalTraffic} " +
+                        "excludedV4=${oldState?.subnets?.ipv4?.size}->${state.subnets.ipv4.size} " +
+                        "excludedV6=${oldState?.subnets?.ipv6?.size}->${state.subnets.ipv6.size} " +
+                        "nativeTunFd=$nativeTunFdWriteAvailable"
+        )
+    }
+
+    /**
+     * Whether [network] is a local network whose subnets local-traffic
+     * mode excludes (plan 4.135). VPN networks never count — at
+     * re-establish time our own TUN is in allNetworks, and excluding
+     * 10.8.0.2/32 / fd00:10:8::2/128 would punch the tunnel's own
+     * addresses out of its routes. Cellular never counts either: the
+     * carrier range holds no local devices, and its address churn
+     * would otherwise trigger pointless re-establishes (and a stale
+     * carrier exclusion after churn). Wi-Fi, ethernet, and other
+     * attached transports (tethering etc.) are local.
+     */
+    private fun isLocalNetwork(manager: ConnectivityManager, network: Network): Boolean {
+        val caps =
+                try {
+                    manager.getNetworkCapabilities(network)
+                } catch (_: Exception) {
+                    null
+                }
+                        ?: return false
+        return !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
+                !caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+    }
+
+    /**
+     * Connected IPv4 subnets of the local networks, for local-traffic
+     * mode. See [isLocalNetwork] for what counts as local.
      */
     private fun connectedIpv4Subnets(): List<Ipv4Cidr> {
         val manager =
@@ -924,6 +1113,7 @@ class BondedVpnService : VpnService() {
                         ?: return emptyList()
         val subnets = mutableListOf<Ipv4Cidr>()
         for (network in manager.allNetworks) {
+            if (!isLocalNetwork(manager, network)) continue
             val props =
                     try {
                         manager.getLinkProperties(network)
@@ -942,10 +1132,9 @@ class BondedVpnService : VpnService() {
     }
 
     /**
-     * IPv6 mirror of [connectedIpv4Subnets]: every attached non-loopback
-     * IPv6 prefix, so local-traffic mode can exclude it from the IPv6
-     * capture. The TUN itself is not listed yet at establish time, so
-     * the tunnel's own fd00:10:8::/64 is never excluded.
+     * IPv6 mirror of [connectedIpv4Subnets]: every attached local
+     * non-loopback IPv6 prefix, so local-traffic mode can exclude it
+     * from the IPv6 capture.
      */
     private fun connectedIpv6Subnets(): List<Ipv6Cidr> {
         val manager =
@@ -953,6 +1142,7 @@ class BondedVpnService : VpnService() {
                         ?: return emptyList()
         val subnets = mutableListOf<Ipv6Cidr>()
         for (network in manager.allNetworks) {
+            if (!isLocalNetwork(manager, network)) continue
             val props =
                     try {
                         manager.getLinkProperties(network)
@@ -1018,7 +1208,7 @@ class BondedVpnService : VpnService() {
 
     private fun startPacketIoLoopIfNeeded() {
         val pfd = vpnInterface ?: return
-        if (packetIoThread?.isAlive == true) {
+        if (packetIoThread?.isAlive == true && outboundGeneration == tunGeneration) {
             return
         }
 
@@ -1036,7 +1226,27 @@ class BondedVpnService : VpnService() {
             )
         }
 
-        // Outbound thread: reads raw IP packets from TUN and hands them to native.
+        startOutboundThread(pfd, tunGeneration)
+
+        if (!nativeTunFdWriteAvailable) {
+            // Fallback path: keep legacy inbound polling if native fd handoff fails.
+            startInboundDrainThreadIfNeeded(pfd, tunGeneration)
+        }
+    }
+
+    /**
+     * Outbound reader for one TUN interface generation (plan
+     * 4.135). When a re-establish supersedes this interface, the
+     * thread drains packets already queued on the old fd (Android
+     * routes new packets to the new interface, but the old queue
+     * is still valid), then closes the old interface — the retired
+     * reader is the only closer, so the fd cannot be closed under
+     * its own poll. The FileInputStream is never closed: it wraps
+     * the ParcelFileDescriptor's fd, and closing the stream would
+     * close that fd under the native writer and drain thread.
+     */
+    private fun startOutboundThread(pfd: ParcelFileDescriptor, generation: Long) {
+        outboundGeneration = generation
         packetIoThread =
                 thread(name = "bonded-vpn-outbound", start = true) {
                     val input = FileInputStream(pfd.fileDescriptor)
@@ -1058,85 +1268,111 @@ class BondedVpnService : VpnService() {
                     val pollFd = StructPollfd()
                     pollFd.fd = pfd.fileDescriptor
                     pollFd.events = OsConstants.POLLIN.toShort()
+                    var drainDeadlineMs = 0L
                     try {
                         while (packetIoRunning) {
+                            val retired = generation != tunGeneration
+                            if (retired) {
+                                if (drainDeadlineMs == 0L) {
+                                    drainDeadlineMs =
+                                            SystemClock.elapsedRealtime() +
+                                                    TUN_DRAIN_TIMEOUT_MS
+                                } else if (SystemClock.elapsedRealtime() >
+                                                drainDeadlineMs
+                                ) {
+                                    break
+                                }
+                            }
                             val ready =
                                     try {
                                         Os.poll(
                                                 arrayOf(pollFd),
-                                                OUTBOUND_POLL_TIMEOUT_MS
+                                                if (retired) TUN_DRAIN_POLL_TIMEOUT_MS
+                                                else OUTBOUND_POLL_TIMEOUT_MS
                                         )
                                     } catch (e: ErrnoException) {
                                         if (e.errno == OsConstants.EINTR) {
                                             continue
                                         }
-                                        android.util.Log.e(
-                                                "BondedVPN",
-                                                "VPN outbound poll failed: ${e.message}",
-                                                e
-                                        )
+                                        if (!retired) {
+                                            android.util.Log.e(
+                                                    "BondedVPN",
+                                                    "VPN outbound poll failed: ${e.message}",
+                                                    e
+                                            )
+                                        }
                                         break
                                     }
                             if (ready <= 0) {
-                                // Timeout: re-check packetIoRunning.
+                                // Timeout: a retired interface with
+                                // nothing queued is drained; the live
+                                // one re-checks packetIoRunning.
+                                if (retired) break
                                 continue
                             }
                             if (isTunFdDead(pollFd.revents)) {
-                                android.util.Log.w(
-                                        "BondedVPN",
-                                        "VPN outbound poll: TUN fd closed (revents=${pollFd.revents})"
-                                )
+                                if (!retired) {
+                                    android.util.Log.w(
+                                            "BondedVPN",
+                                            "VPN outbound poll: TUN fd closed (revents=${pollFd.revents})"
+                                    )
+                                }
                                 break
                             }
                             if ((pollFd.revents.toInt() and OsConstants.POLLIN) == 0) {
+                                if (retired) break
                                 continue
                             }
                             val readBytes = input.read(buffer)
                             if (readBytes <= 0) {
+                                if (retired) break
                                 continue
                             }
 
                             processOutboundPacket(buffer, readBytes)
                         }
                     } catch (e: Exception) {
-                        android.util.Log.e(
-                                "BondedVPN",
-                                "VPN outbound loop exception: ${e.message}",
-                                e
-                        )
-                        if (packetIoRunning) {
-                            emitEvent("error", "VPN outbound loop stopped: ${e.message}")
+                        if (generation == tunGeneration) {
+                            android.util.Log.e(
+                                    "BondedVPN",
+                                    "VPN outbound loop exception: ${e.message}",
+                                    e
+                            )
+                            if (packetIoRunning) {
+                                emitEvent("error", "VPN outbound loop stopped: ${e.message}")
+                            }
                         }
                     } finally {
-                        try {
-                            input.close()
-                        } catch (_: Exception) {}
+                        if (generation != tunGeneration) {
+                            // Retired interface, drained: close it.
+                            // (On shutdown stopPacketIoLoop bumps
+                            // the generation, so this also closes
+                            // the final interface; the service's
+                            // own close is then a no-op.)
+                            try {
+                                pfd.close()
+                            } catch (_: Exception) {}
+                        }
                     }
                 }
-
-        if (!nativeTunFdWriteAvailable) {
-            // Fallback path: keep legacy inbound polling if native fd handoff fails.
-            startInboundDrainThreadIfNeeded(pfd)
-        }
     }
 
-    private fun startInboundDrainThreadIfNeeded(pfd: ParcelFileDescriptor) {
-        if (inboundDrainThread?.isAlive == true) {
+    private fun startInboundDrainThreadIfNeeded(
+            pfd: ParcelFileDescriptor,
+            generation: Long = tunGeneration,
+    ) {
+        if (inboundDrainThread?.isAlive == true && inboundDrainGeneration == generation) {
             return
         }
+        // A drain thread for a retired interface exits on its
+        // generation check; wake it from its idle sleep.
+        inboundDrainThread?.interrupt()
+        inboundDrainGeneration = generation
         inboundDrainThread =
                 thread(name = "bonded-vpn-inbound", start = true) {
                     val output = FileOutputStream(pfd.fileDescriptor)
-                    // True when this thread exits because the native
-                    // fd handoff took over mid-session (as opposed to
-                    // shutdown). In that case the stream must NOT be
-                    // closed: it wraps the live TUN fd, which the
-                    // outbound thread still reads from — closing it
-                    // would break the session. The ParcelFileDescriptor
-                    // still owns the fd and closes it at shutdown.
-                    var handoffTakeover = false
                     try {
-                        while (packetIoRunning) {
+                        while (packetIoRunning && generation == tunGeneration) {
                             val inbound = pollInboundPacket()
                             if (inbound == null || inbound.isEmpty()) {
                                 // Queue empty. If the native fd handoff
@@ -1153,7 +1389,6 @@ class BondedVpnService : VpnService() {
                                         "BondedVPN",
                                         "Inbound drain exiting: native TUN fd handoff active, queue drained"
                                     )
-                                    handoffTakeover = true
                                     break
                                 }
                                 // If nothing was available, sleep briefly to avoid busy-spinning.
@@ -1170,23 +1405,22 @@ class BondedVpnService : VpnService() {
                             output.write(inbound)
                         }
                     } catch (_: InterruptedException) {
-                        // Normal shutdown signal.
+                        // Normal shutdown / generation-retire signal.
                     } catch (e: Exception) {
-                        android.util.Log.e(
-                                "BondedVPN",
-                                "VPN inbound drain exception: ${e.message}",
-                                e
-                        )
-                        if (packetIoRunning) {
-                            emitEvent("error", "VPN inbound drain stopped: ${e.message}")
-                        }
-                    } finally {
-                        if (!handoffTakeover) {
-                            try {
-                                output.close()
-                            } catch (_: Exception) {}
+                        if (generation == tunGeneration) {
+                            android.util.Log.e(
+                                    "BondedVPN",
+                                    "VPN inbound drain exception: ${e.message}",
+                                    e
+                            )
+                            if (packetIoRunning) {
+                                emitEvent("error", "VPN inbound drain stopped: ${e.message}")
+                            }
                         }
                     }
+                    // Never close the stream: it wraps the
+                    // ParcelFileDescriptor's fd, owned by the
+                    // service / retired outbound reader (4.135).
                 }
     }
 
@@ -1207,6 +1441,11 @@ class BondedVpnService : VpnService() {
 
     private fun stopPacketIoLoop() {
         packetIoRunning = false
+        // Retire packet-IO threads bound to the current interface;
+        // the outbound reader closes it after draining (4.135).
+        tunGeneration++
+        inboundDrainGeneration = -1L
+        outboundGeneration = -1L
         packetIoThread?.interrupt()
         packetIoThread = null
         inboundDrainThread?.interrupt()
@@ -1263,6 +1502,18 @@ class BondedVpnService : VpnService() {
                             // otherwise. Runs on this existing tick;
                             // the lookup itself is a background thread.
                             maybeRefreshServerDns(snapshot)
+                            // Local-route backstop (4.135): topology
+                            // callbacks are the primary trigger; this
+                            // existing tick catches a missed callback
+                            // or a settings toggle within one monitor
+                            // period. No-op when local traffic is off;
+                            // throttled so the 1 s UI cadence does not
+                            // scan subnets every tick.
+                            val routeCheckNowMs = SystemClock.elapsedRealtime()
+                            if (routeCheckNowMs - lastTunRouteMonitorCheckMs >= 15_000L) {
+                                lastTunRouteMonitorCheckMs = routeCheckNowMs
+                                scheduleTunRouteCheck()
+                            }
                             monitorTick += 1
                             if (monitorTick % 5L == 0L) {
                                 android.util.Log.i(
@@ -1641,6 +1892,12 @@ class BondedVpnService : VpnService() {
     private external fun nativeRefreshServerAddress(resolvedServerAddress: String): Boolean
 
     private external fun nativeSetDisplayInteractive(interactive: Boolean): Boolean
+
+    /** Manual diagnostics upload (4.137): BLOCKS until the
+     * uploader reports (30 s bound). Call off the platform
+     * thread. Returns a DIAG_UPLOAD_* code: 0 uploaded,
+     * 1 nothing to upload, 2 unavailable, 3 failed, 4 timeout. */
+    private external fun nativeUploadDiagnosticsNow(): Int
     private external fun nativeSetDeviceIdleMode(idle: Boolean): Boolean
 
     private external fun nativeUpdatePaths(
@@ -2222,6 +2479,9 @@ class BondedVpnService : VpnService() {
                                 onCaptivePortal = { network, binding ->
                                     dispatchCaptivePortal(network, binding)
                                 },
+                                onTopologyChanged = {
+                                    scheduleTunRouteCheck()
+                                },
                         )
                         .also { manager -> networkPathManager = manager }
     }
@@ -2298,6 +2558,10 @@ class BondedVpnService : VpnService() {
                                         binding.bindAddress in manager.activeBindAddresses(),
                         suspended = binding.suspended,
                 )
+        // Fetcher for this attempt, kept so the capture path can
+        // fetch external scripts over the same network/cookies
+        // after the capture gates pass (plan 4.136).
+        var attemptFetcher: CaptivePortalFetcher? = null
         val handler =
                 CaptivePortalHandler(
                         budget = captiveBudget,
@@ -2331,6 +2595,7 @@ class BondedVpnService : VpnService() {
                                                 )
                                             },
                                     )
+                                    .also { attemptFetcher = it }
                                     .run()
                         },
                         logInfo = { message -> diagLogInfo(message) },
@@ -2353,6 +2618,9 @@ class BondedVpnService : VpnService() {
                         },
                         captureSink = { reason, block ->
                             captiveCaptureLog(reason, block)
+                        },
+                        captureScripts = { page ->
+                            attemptFetcher?.fetchCaptureScripts(page) ?: emptyList()
                         },
                 )
         val result = handler.onCaptive(network, key, eligible)
@@ -2508,6 +2776,9 @@ class BondedVpnService : VpnService() {
         // without waiting for the next window. No-op when the window
         // scheduler is not running (peer sharing off).
         peerDiscoveryWindow?.burst()
+        // Attached subnets may have changed with the path set:
+        // refresh local-traffic routes if they went stale (4.135).
+        scheduleTunRouteCheck()
         // Re-read the current list inside the lock (never the
         // callback's snapshot): rapid callbacks serialize here, and
         // the last one to run always sends the freshest list, so the
@@ -2647,6 +2918,11 @@ class BondedVpnService : VpnService() {
         private const val CAPTIVE_BAIL_LINGER_MS = 20_000L
         private const val INBOUND_IDLE_SLEEP_MS = 1L
         private const val OUTBOUND_POLL_TIMEOUT_MS = 1000
+        // Retired-interface drain (4.135): short polls until the
+        // old queue is empty, bounded so a busy old fd cannot keep
+        // the thread (and interface) alive indefinitely.
+        private const val TUN_DRAIN_POLL_TIMEOUT_MS = 50
+        private const val TUN_DRAIN_TIMEOUT_MS = 2_000L
         private const val MAX_PENDING_OUTBOUND_PACKETS = 256
         private const val MAX_PENDING_FLUSH_PER_CYCLE = 16
         private const val MAX_PENDING_FLUSH_ON_SESSION_START = 128
@@ -2756,6 +3032,19 @@ class BondedVpnService : VpnService() {
             }
         }
 
+        /** Manual diagnostics upload (4.137). BLOCKS up to 30 s —
+         * call on a spawned thread. 2 (unavailable) when no
+         * service instance/session/uploader. */
+        fun uploadDiagnosticsNow(): Int {
+            val service = activeInstance ?: return 2
+            if (!running) return 2
+            return try {
+                service.nativeUploadDiagnosticsNow()
+            } catch (_: Exception) {
+                3
+            }
+        }
+
         fun resetPath(pathIndex: Int): Boolean {
             val service = activeInstance ?: return false
             return try {
@@ -2818,6 +3107,13 @@ class BondedVpnService : VpnService() {
          * No-op when no session is running. */
         fun rescanCaptivePortals() {
             activeInstance?.rescanCaptivePortals()
+        }
+
+        /** Local-traffic toggle changed (plan 4.135): apply live
+         * via TUN re-establish when a session is running; no-op
+         * otherwise (the stored setting applies on next connect). */
+        fun refreshLocalTrafficRoutes() {
+            activeInstance?.scheduleTunRouteCheck()
         }
 
         fun protectDatagramSocketForDebug(socket: DatagramSocket): Boolean {

@@ -434,7 +434,8 @@ class _ServerConfigScreenState extends State<ServerConfigScreen> {
                   (editing) => setState(() => _isAnyFieldEditing = editing),
               decoration: InputDecoration(
                 hintText: '900',
-                helperText: 'How often the log uploads (60–3600 seconds)',
+                helperText:
+                    'How often the log uploads (60–3600 seconds). While the screen is on, uploads run at least every 60 seconds; use Details → Upload diagnostics now for an immediate upload.',
                 filled: true,
                 fillColor: Colors.grey[100],
               ),

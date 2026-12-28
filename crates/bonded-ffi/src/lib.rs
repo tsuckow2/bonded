@@ -49,6 +49,47 @@ static TUN_WRITER: OnceLock<Mutex<Option<File>>> = OnceLock::new();
 
 static LAST_NATIVE_ERROR: Mutex<Option<String>> = Mutex::new(None);
 
+/// The live session's diagnostics control (4.137), registered by
+/// the sink when it spawns the uploader. Weak: the worker and
+/// uploader own the strong refs, and the worker deactivates the
+/// control on exit, so a manual press after session stop fails
+/// fast instead of uploading under a dead session.
+static DIAGNOSTICS_CONTROL: Mutex<
+    Option<std::sync::Weak<bonded_client::diagnostics::DiagnosticsControl>>,
+> = Mutex::new(None);
+
+/// Manual diagnostics upload outcome codes (4.137), shared by the
+/// JNI and desktop C surfaces.
+pub(crate) const DIAG_UPLOAD_UPLOADED: i32 = 0;
+pub(crate) const DIAG_UPLOAD_NOTHING: i32 = 1;
+pub(crate) const DIAG_UPLOAD_UNAVAILABLE: i32 = 2;
+pub(crate) const DIAG_UPLOAD_FAILED: i32 = 3;
+pub(crate) const DIAG_UPLOAD_TIMEOUT: i32 = 4;
+
+/// Request a manual diagnostics upload and block for its outcome
+/// (bounded). Callers must not be on a UI thread — the Android
+/// side spawns a thread for this. Force-sent past the hash gate
+/// by the uploader; see `DiagnosticsControl`.
+pub(crate) fn upload_diagnostics_now_blocking() -> i32 {
+    use bonded_client::diagnostics::ManualUploadOutcome;
+    let control = DIAGNOSTICS_CONTROL
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|weak| weak.upgrade());
+    let Some(control) = control else {
+        return DIAG_UPLOAD_UNAVAILABLE;
+    };
+    let rx = control.request_manual_upload();
+    match rx.recv_timeout(std::time::Duration::from_secs(30)) {
+        Ok(ManualUploadOutcome::Uploaded) => DIAG_UPLOAD_UPLOADED,
+        Ok(ManualUploadOutcome::NothingToUpload) => DIAG_UPLOAD_NOTHING,
+        Ok(ManualUploadOutcome::Unavailable) => DIAG_UPLOAD_UNAVAILABLE,
+        Ok(ManualUploadOutcome::Failed(_)) => DIAG_UPLOAD_FAILED,
+        Err(_) => DIAG_UPLOAD_TIMEOUT,
+    }
+}
+
 /// Per-session grade ownership (4.117 slice 2).
 ///
 /// Grades live on the session handle ([`AndroidSessionHandle::grades`]),
@@ -1261,6 +1302,7 @@ impl SessionLoopSink for AndroidSessionSink {
         &self,
         config: &ClientConfig,
         dozing: Arc<AtomicBool>,
+        control: Arc<bonded_client::diagnostics::DiagnosticsControl>,
     ) {
         // Periodic diagnostics upload (Android only): silent on
         // success by design; only failures surface as warnings
@@ -1277,11 +1319,14 @@ impl SessionLoopSink for AndroidSessionSink {
                     alog_warn!("{message}");
                 }),
                 Some(dozing),
+                Arc::clone(&control),
             );
+            *DIAGNOSTICS_CONTROL.lock().unwrap() =
+                Some(Arc::downgrade(&control));
         }
         #[cfg(not(target_os = "android"))]
         {
-            let _ = (config, dozing);
+            let _ = (config, dozing, control);
         }
     }
 
@@ -2991,6 +3036,19 @@ pub extern "system" fn Java_com_bonded_bonded_1app_BondedVpnService_nativeSetDev
     idle: jni::sys::jboolean,
 ) -> jni::sys::jboolean {
     send_path_control(PathControl::DeviceIdleMode { idle: idle != 0 }) as jni::sys::jboolean
+}
+
+/// Manual diagnostics upload (4.137): blocks until the uploader
+/// reports an outcome (30 s bound) — the Kotlin caller runs this
+/// on a spawned thread, never the platform thread. Returns a
+/// DIAG_UPLOAD_* code.
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bonded_bonded_1app_BondedVpnService_nativeUploadDiagnosticsNow(
+    _env: jni::JNIEnv,
+    _obj: jni::objects::JObject,
+) -> jni::sys::jint {
+    upload_diagnostics_now_blocking()
 }
 
 #[cfg(target_os = "android")]

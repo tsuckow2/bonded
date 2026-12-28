@@ -16,8 +16,11 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::Hasher;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use tokio::sync::Notify;
+use tokio::time::Instant;
 
 use bonded_core::auth::sign_bytes;
 use bonded_core::config::ClientConfig;
@@ -38,6 +41,127 @@ pub type DiagnosticsErrorSink = Arc<dyn Fn(String) + Send + Sync>;
 /// full period later.
 const FIRST_UPLOAD_DELAY_SECS: u64 = 15;
 
+/// Cadence cap while the display is interactive (4.137): someone
+/// looking at the phone is usually debugging, and a 900 s wait to
+/// see an attempt's outcome is the pain this removes. Screen-off
+/// keeps the configured period, which is also the data/retention
+/// mitigation: at 60 s a full 512 KiB tail is ~30 MB/h and the
+/// server's 192-file prune retains only ~3.2 h, so this cadence
+/// must never run unattended.
+pub const SCREEN_ON_PERIOD_SECS: u64 = 60;
+
+/// Effective upload period for a configured period and display
+/// state (4.137). Pure; unit-tested.
+pub fn effective_period_secs(configured_secs: u64, display_interactive: bool) -> u64 {
+    if display_interactive {
+        configured_secs.min(SCREEN_ON_PERIOD_SECS)
+    } else {
+        configured_secs
+    }
+}
+
+/// Whether a screen-on transition should upload promptly instead
+/// of waiting out the timer (4.137): yes when no upload has
+/// happened yet in this session or the last attempt is at least
+/// one screen-on period old. Pure; unit-tested.
+pub fn screen_on_prompt_due(secs_since_last_attempt: Option<u64>) -> bool {
+    match secs_since_last_attempt {
+        None => true,
+        Some(elapsed) => elapsed >= SCREEN_ON_PERIOD_SECS,
+    }
+}
+
+/// Outcome of a manual "upload now" request (4.137), reported to
+/// the UI — the one exception to silent-success, because the user
+/// explicitly asked. Periodic uploads stay silent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ManualUploadOutcome {
+    /// The server accepted the log (force-sent even if unchanged).
+    Uploaded,
+    /// Log was empty or all Tier 1 noise; nothing was sent.
+    NothingToUpload,
+    /// No live uploader (session stopped / diagnostics off).
+    Unavailable,
+    /// Upload attempted and failed; carries the error text.
+    Failed(String),
+}
+
+/// Shared control surface for one session's uploader (4.137):
+/// display state in, manual requests in, wakeups out. Created by
+/// the session worker, fed from the same
+/// `PathControl::DisplayInteractive` signal the peer pacing uses —
+/// no parallel screen watcher.
+pub struct DiagnosticsControl {
+    display_interactive: AtomicBool,
+    active: AtomicBool,
+    wake: Notify,
+    manual: Mutex<Vec<mpsc::Sender<ManualUploadOutcome>>>,
+}
+
+impl DiagnosticsControl {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            // Matches SessionRuntime's default; the platform layer
+            // pushes the real state at session start.
+            display_interactive: AtomicBool::new(true),
+            active: AtomicBool::new(true),
+            wake: Notify::new(),
+            manual: Mutex::new(Vec::new()),
+        })
+    }
+
+    pub fn display_interactive(&self) -> bool {
+        self.display_interactive.load(Ordering::Relaxed)
+    }
+
+    /// Record a display transition and wake the uploader so its
+    /// timer reacts now, not at the next period boundary.
+    pub fn set_display_interactive(&self, interactive: bool) {
+        if self
+            .display_interactive
+            .swap(interactive, Ordering::Relaxed)
+            != interactive
+        {
+            self.wake.notify_one();
+        }
+    }
+
+    /// Queue a manual upload; the receiver gets exactly one
+    /// outcome. Multiple queued requests coalesce into one upload
+    /// and all receive its outcome. The caller may block on the
+    /// receiver (the FFI does, on a UI-spawned thread, with a
+    /// timeout).
+    pub fn request_manual_upload(&self) -> mpsc::Receiver<ManualUploadOutcome> {
+        let (tx, rx) = mpsc::channel();
+        if !self.active.load(Ordering::Relaxed) {
+            let _ = tx.send(ManualUploadOutcome::Unavailable);
+            return rx;
+        }
+        self.manual.lock().unwrap().push(tx);
+        self.wake.notify_one();
+        rx
+    }
+
+    /// Session ended: uploader exits, queued manual requests are
+    /// answered Unavailable, later requests fail fast.
+    pub fn deactivate(&self) {
+        self.active.store(false, Ordering::Relaxed);
+        self.wake.notify_one();
+    }
+
+    fn is_active(&self) -> bool {
+        self.active.load(Ordering::Relaxed)
+    }
+
+    fn take_manual(&self) -> Vec<mpsc::Sender<ManualUploadOutcome>> {
+        std::mem::take(&mut *self.manual.lock().unwrap())
+    }
+
+    fn has_manual(&self) -> bool {
+        !self.manual.lock().unwrap().is_empty()
+    }
+}
+
 /// Spawn the periodic uploader. Returns immediately; the task runs
 /// until the runtime drops it (session end).
 ///
@@ -55,6 +179,7 @@ pub fn spawn_diagnostics_uploader(
     log_source: DiagnosticsLogSource,
     on_error: DiagnosticsErrorSink,
     dozing: Option<Arc<AtomicBool>>,
+    control: Arc<DiagnosticsControl>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let keypair = match load_or_create_device_keypair(
@@ -66,12 +191,14 @@ pub fn spawn_diagnostics_uploader(
                 on_error(format!(
                     "Diagnostics upload disabled: failed to load device keypair: {err:#}"
                 ));
+                for tx in control.take_manual() {
+                    let _ = tx.send(ManualUploadOutcome::Unavailable);
+                }
                 return;
             }
         };
-        let period_secs = clamp_diagnostics_period_secs(
-            config.client.diagnostics_upload_period_secs,
-        );
+        let configured_secs =
+            clamp_diagnostics_period_secs(config.client.diagnostics_upload_period_secs);
         let mut uploader = DiagnosticsUploader {
             config,
             keypair,
@@ -79,22 +206,119 @@ pub fn spawn_diagnostics_uploader(
             last_uploaded_hash: None,
         };
         let dozing = dozing.unwrap_or_default();
-        tokio::time::sleep(Duration::from_secs(FIRST_UPLOAD_DELAY_SECS)).await;
+        let mut last_attempt: Option<Instant> = None;
+        let mut next_due = Instant::now() + Duration::from_secs(FIRST_UPLOAD_DELAY_SECS);
         loop {
-            // 4.77: while dozing, skip the upload attempt entirely
-            // (no network, no hash update) and sleep out the period
-            // — the next iteration after wake uploads the deferred
-            // content. Silent by design, like a successful upload.
-            if !dozing.load(Ordering::Relaxed) {
-                if let Some(contents) = log_source() {
-                    if let Err(err) = uploader.upload_if_changed(&contents).await {
-                        on_error(format!("Diagnostics upload failed: {err:#}"));
+            if !control.is_active() {
+                for tx in control.take_manual() {
+                    let _ = tx.send(ManualUploadOutcome::Unavailable);
+                }
+                return;
+            }
+            // Manual requests queued while an upload was in flight
+            // (or before the first delay elapsed) run immediately.
+            if control.has_manual() {
+                let waiters = control.take_manual();
+                let outcome = run_manual_upload(&mut uploader, &log_source, &on_error).await;
+                last_attempt = Some(Instant::now());
+                next_due = last_attempt.unwrap()
+                    + Duration::from_secs(effective_period_secs(
+                        configured_secs,
+                        control.display_interactive(),
+                    ));
+                for tx in waiters {
+                    let _ = tx.send(outcome.clone());
+                }
+                continue;
+            }
+            tokio::select! {
+                _ = tokio::time::sleep_until(next_due) => {
+                    // 4.77: while dozing, skip the attempt entirely
+                    // (no network, no hash update); deferred content
+                    // rides the next upload after wake. Silent by
+                    // design, like a successful upload.
+                    if !dozing.load(Ordering::Relaxed) {
+                        if let Some(contents) = log_source() {
+                            if let Err(err) = uploader
+                                .upload(&contents, false)
+                                .await
+                            {
+                                on_error(format!(
+                                    "Diagnostics upload failed: {err:#}"
+                                ));
+                            }
+                        }
+                        last_attempt = Some(Instant::now());
+                    }
+                    next_due = Instant::now()
+                        + Duration::from_secs(effective_period_secs(
+                            configured_secs,
+                            control.display_interactive(),
+                        ));
+                }
+                _ = control.wake.notified() => {
+                    if !control.is_active() || control.has_manual() {
+                        continue;
+                    }
+                    // Display transition: react now. Screen-on with
+                    // a stale last attempt uploads promptly (the
+                    // debugging case); otherwise the deadline is
+                    // simply last-attempt + effective period, so
+                    // screen-off stretches the wait and screen-on
+                    // shortens it, with no extra burst either way.
+                    let interactive = control.display_interactive();
+                    let elapsed = last_attempt
+                        .map(|at| at.elapsed().as_secs());
+                    if interactive && screen_on_prompt_due(elapsed) {
+                        // Never-uploaded sessions keep the short
+                        // first-upload delay instead of firing at
+                        // session start.
+                        if last_attempt.is_some() {
+                            next_due = Instant::now();
+                        }
+                    } else if let Some(at) = last_attempt {
+                        next_due = at
+                            + Duration::from_secs(effective_period_secs(
+                                configured_secs,
+                                interactive,
+                            ));
                     }
                 }
             }
-            tokio::time::sleep(Duration::from_secs(period_secs)).await;
         }
     })
+}
+
+/// One manual upload (4.137): force-sent past the hash gate (the
+/// user wants a file to land now), through the same filter/cap
+/// path, and NOT deferred by Doze — an explicit press wins.
+/// Failure still goes through `on_error` so it rides the next
+/// upload, in addition to the UI outcome.
+async fn run_manual_upload(
+    uploader: &mut DiagnosticsUploader,
+    log_source: &DiagnosticsLogSource,
+    on_error: &DiagnosticsErrorSink,
+) -> ManualUploadOutcome {
+    let Some(contents) = log_source() else {
+        return ManualUploadOutcome::NothingToUpload;
+    };
+    match uploader.upload(&contents, true).await {
+        Ok(UploadOutcome::Uploaded) => ManualUploadOutcome::Uploaded,
+        Ok(UploadOutcome::Unchanged) => ManualUploadOutcome::Uploaded,
+        Ok(UploadOutcome::Nothing) => ManualUploadOutcome::NothingToUpload,
+        Err(err) => {
+            on_error(format!("Diagnostics upload failed: {err:#}"));
+            ManualUploadOutcome::Failed(format!("{err:#}"))
+        }
+    }
+}
+
+enum UploadOutcome {
+    Uploaded,
+    /// Hash gate: identical to the last successful upload.
+    Unchanged,
+    /// Empty or all-noise log; nothing sent.
+    Nothing,
 }
 
 struct DiagnosticsUploader {
@@ -106,12 +330,13 @@ struct DiagnosticsUploader {
 
 impl DiagnosticsUploader {
     /// Upload `contents` (tail-capped) unless they are byte-identical
-    /// to the last successful upload. Returns Ok when there is nothing
-    /// to do or the server accepted the upload; a server rejection is
-    /// an Err (the bootstrap helper errors on any non-200).
-    async fn upload_if_changed(&mut self, contents: &str) -> anyhow::Result<()> {
+    /// to the last successful upload. `force` (manual request,
+    /// 4.137) skips only the hash gate — filter and cap still apply.
+    /// A server rejection is an Err (the bootstrap helper errors on
+    /// any non-200).
+    async fn upload(&mut self, contents: &str, force: bool) -> anyhow::Result<UploadOutcome> {
         if contents.is_empty() {
-            return Ok(());
+            return Ok(UploadOutcome::Nothing);
         }
         // Drop Tier 1 noise before the tail cap, so the 512 KiB cap
         // retains relevant history instead of discarding older relevant
@@ -120,12 +345,12 @@ impl DiagnosticsUploader {
         let filtered = filter_diagnostics_noise(contents);
         if filtered.trim().is_empty() {
             // Nothing but routine noise: nothing worth uploading.
-            return Ok(());
+            return Ok(UploadOutcome::Nothing);
         }
         let log_text = tail_cap_log(&filtered);
         let hash = content_hash(log_text.as_bytes());
-        if self.last_uploaded_hash == Some(hash) {
-            return Ok(());
+        if !force && self.last_uploaded_hash == Some(hash) {
+            return Ok(UploadOutcome::Unchanged);
         }
         let bootstrap_address = self.config.client.server_public_address.trim();
         if bootstrap_address.is_empty() {
@@ -154,7 +379,7 @@ impl DiagnosticsUploader {
             {
                 Ok(_) => {
                     self.last_uploaded_hash = Some(hash);
-                    return Ok(());
+                    return Ok(UploadOutcome::Uploaded);
                 }
                 Err(err) => errors.push(format!("scheme={scheme:?}: {err:#}")),
             }
@@ -212,8 +437,7 @@ fn is_diagnostics_noise_line(line: &str) -> bool {
     message.starts_with("Sending heartbeat ping seq=")
         || message.starts_with("Heartbeat pong received: seq=")
         || message.starts_with("Heartbeat pong received: rtt=")
-        || (message.starts_with("protect_fd(fd=")
-            && message.trim_end().ends_with("-> true"))
+        || (message.starts_with("protect_fd(fd=") && message.trim_end().ends_with("-> true"))
         || (message.starts_with("bind_socket_to_network(fd=")
             && message.trim_end().ends_with("-> true"))
 }
@@ -281,6 +505,60 @@ mod tests {
     use super::*;
 
     #[test]
+    fn effective_period_caps_at_screen_on_cadence() {
+        // 4.137: screen on caps at 60 s, screen off is configured.
+        assert_eq!(effective_period_secs(900, true), 60);
+        assert_eq!(effective_period_secs(900, false), 900);
+        assert_eq!(effective_period_secs(3600, true), 60);
+        assert_eq!(effective_period_secs(3600, false), 3600);
+        // Configured at/below the cap is unchanged either way.
+        assert_eq!(effective_period_secs(60, true), 60);
+        assert_eq!(effective_period_secs(60, false), 60);
+        assert_eq!(effective_period_secs(30, true), 30);
+    }
+
+    #[test]
+    fn screen_on_prompt_due_only_when_stale() {
+        assert!(screen_on_prompt_due(None));
+        assert!(screen_on_prompt_due(Some(60)));
+        assert!(screen_on_prompt_due(Some(899)));
+        assert!(!screen_on_prompt_due(Some(0)));
+        assert!(!screen_on_prompt_due(Some(59)));
+    }
+
+    #[test]
+    fn manual_request_after_deactivate_is_unavailable() {
+        let control = DiagnosticsControl::new();
+        control.deactivate();
+        let rx = control.request_manual_upload();
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+            ManualUploadOutcome::Unavailable
+        );
+    }
+
+    #[test]
+    fn manual_requests_coalesce_and_display_transitions_wake() {
+        let control = DiagnosticsControl::new();
+        let rx1 = control.request_manual_upload();
+        let rx2 = control.request_manual_upload();
+        assert!(control.has_manual());
+        let waiters = control.take_manual();
+        assert_eq!(waiters.len(), 2);
+        for tx in waiters {
+            let _ = tx.send(ManualUploadOutcome::Uploaded);
+        }
+        assert_eq!(rx1.recv().unwrap(), ManualUploadOutcome::Uploaded);
+        assert_eq!(rx2.recv().unwrap(), ManualUploadOutcome::Uploaded);
+        // Display state flips are recorded; same-state is a no-op.
+        assert!(control.display_interactive());
+        control.set_display_interactive(false);
+        assert!(!control.display_interactive());
+        control.set_display_interactive(true);
+        assert!(control.display_interactive());
+    }
+
+    #[test]
     fn tail_cap_keeps_short_logs_untouched() {
         assert_eq!(tail_cap_log("a\nb\n"), "a\nb\n");
     }
@@ -338,16 +616,12 @@ mod tests {
         assert!(!filtered.contains("Sending heartbeat ping"));
         assert!(!filtered.contains("Heartbeat pong received"));
         assert!(!filtered.contains("protect_fd(fd=881) -> true"));
-        assert!(
-            !filtered.contains(
-                "bind_socket_to_network(fd=980, bind_address=172.20.72.101) -> true"
-            )
-        );
+        assert!(!filtered
+            .contains("bind_socket_to_network(fd=980, bind_address=172.20.72.101) -> true"));
         // Failure variants and Tier 2/3 lines survive.
         assert!(filtered.contains("protect_fd(fd=881) -> false"));
-        assert!(filtered.contains(
-            "bind_socket_to_network(fd=980, bind_address=172.20.72.101) -> false"
-        ));
+        assert!(filtered
+            .contains("bind_socket_to_network(fd=980, bind_address=172.20.72.101) -> false"));
         assert!(filtered.contains("PeerShare: dialing back"));
         assert!(filtered.contains("Relay dial failed"));
         assert!(filtered.contains("QUIC accept failed"));

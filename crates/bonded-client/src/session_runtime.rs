@@ -109,6 +109,7 @@ use bytes::Bytes;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use crate::diagnostics::DiagnosticsControl;
 use crate::path_supervisor::{
     spawn_path_supervisor, PathIndexMap, PathSupervisorState, PathsUpdate, RedialOutcome,
 };
@@ -1652,7 +1653,12 @@ pub trait SessionLoopSink: Send + Sync {
     /// (Android only; a no-op elsewhere or when uploads are
     /// disabled). Called once, inside the worker's async context,
     /// with the session's shared Doze flag.
-    fn spawn_diagnostics_uploader(&self, config: &ClientConfig, dozing: Arc<AtomicBool>);
+    fn spawn_diagnostics_uploader(
+        &self,
+        config: &ClientConfig,
+        dozing: Arc<AtomicBool>,
+        control: Arc<DiagnosticsControl>,
+    );
 }
 
 /// The transport kind name for one session transport, for the
@@ -2125,10 +2131,31 @@ impl<H: PlatformHooks> SessionRuntime<H> {
         // Created even when diagnostics uploads are disabled — the
         // peer runtime still needs it.
         let device_idle_mode_flag = Arc::new(AtomicBool::new(false));
+        // Diagnostics control (4.137): screen-on cadence + manual
+        // upload, fed from the same DisplayInteractive signal as
+        // peer pacing. Deactivated when this worker exits so a
+        // manual press can never upload under a dead session.
+        let diagnostics_control = DiagnosticsControl::new();
+        // Deactivate on every exit path (establish failure,
+        // shutdown, error): the detached uploader task then exits
+        // and manual requests fail fast instead of uploading
+        // under a dead session.
+        struct DeactivateDiagnosticsOnDrop(Arc<DiagnosticsControl>);
+        impl Drop for DeactivateDiagnosticsOnDrop {
+            fn drop(&mut self) {
+                self.0.deactivate();
+            }
+        }
+        let _diagnostics_guard =
+            DeactivateDiagnosticsOnDrop(Arc::clone(&diagnostics_control));
         // Periodic diagnostics upload (Android only; the sink is a
         // no-op elsewhere or when uploads are disabled): silent on
         // success by design; only failures surface as warnings.
-        sink.spawn_diagnostics_uploader(&config, Arc::clone(&device_idle_mode_flag));
+        sink.spawn_diagnostics_uploader(
+            &config,
+            Arc::clone(&device_idle_mode_flag),
+            Arc::clone(&diagnostics_control),
+        );
         tracing::info!("Worker: establishing transport paths");
         // Bench instrumentation (quic-probe-diag): the WAN-session
         // dials observably never invoked the network-bind callback
@@ -2574,6 +2601,8 @@ impl<H: PlatformHooks> SessionRuntime<H> {
                                 last_transport_change,
                             );
                             peer_pacing_idle.store(pacing_idle, Ordering::Relaxed);
+                            diagnostics_control
+                                .set_display_interactive(interactive);
                             tracing::debug!(
                                 "Worker: display interactive={interactive}"
                             );
@@ -6096,7 +6125,12 @@ mod tests {
             });
         }
 
-        fn spawn_diagnostics_uploader(&self, _config: &ClientConfig, _dozing: Arc<AtomicBool>) {
+        fn spawn_diagnostics_uploader(
+            &self,
+            _config: &ClientConfig,
+            _dozing: Arc<AtomicBool>,
+            _control: Arc<DiagnosticsControl>,
+        ) {
             self.record(SinkCall::SpawnDiagnostics);
         }
 

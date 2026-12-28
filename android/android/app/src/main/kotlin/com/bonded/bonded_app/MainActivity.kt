@@ -702,6 +702,16 @@ class MainActivity : FlutterActivity() {
                                 result.success(-1)
                             }
                         }
+                        "uploadDiagnosticsNow" -> {
+                            // Blocks up to 30 s in native code:
+                            // run off the platform thread, reply
+                            // back on it.
+                            Thread {
+                                val code =
+                                        BondedVpnService.uploadDiagnosticsNow()
+                                runOnUiThread { result.success(code) }
+                            }.start()
+                        }
                         "getVpnStatus" -> {
                             result.success(BondedVpnService.isRunning())
                         }
@@ -793,6 +803,9 @@ class MainActivity : FlutterActivity() {
                             }
                             (args?.get("allowLocalTraffic") as? Boolean)?.let {
                                 AppSettingsStore.setAllowLocalTraffic(this@MainActivity, it)
+                                // Apply live via TUN re-establish
+                                // when a session is running (4.135).
+                                BondedVpnService.refreshLocalTrafficRoutes()
                             }
                             (args?.get("batterySaver") as? Boolean)?.let {
                                 AppSettingsStore.setBatterySaver(this@MainActivity, it)
