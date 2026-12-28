@@ -55,6 +55,18 @@ class PairingService {
     }
   }
 
+  /// Manual diagnostics upload (4.137): force-sends the log now
+  /// through the running session's uploader. Returns the native
+  /// outcome code: 0 uploaded, 1 nothing to upload,
+  /// 2 unavailable (no session/uploader), 3 failed, 4 timeout.
+  static Future<int> uploadDiagnosticsNow() async {
+    try {
+      return await _channel.invokeMethod<int>('uploadDiagnosticsNow') ?? 2;
+    } on PlatformException {
+      return 3;
+    }
+  }
+
   /// Retrieve all paired servers.
   static Future<List<Map<String, dynamic>>> getPairedServers() async {
     try {

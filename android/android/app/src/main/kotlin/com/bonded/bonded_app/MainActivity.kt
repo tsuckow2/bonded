@@ -702,6 +702,16 @@ class MainActivity : FlutterActivity() {
                                 result.success(-1)
                             }
                         }
+                        "uploadDiagnosticsNow" -> {
+                            // Blocks up to 30 s in native code:
+                            // run off the platform thread, reply
+                            // back on it.
+                            Thread {
+                                val code =
+                                        BondedVpnService.uploadDiagnosticsNow()
+                                runOnUiThread { result.success(code) }
+                            }.start()
+                        }
                         "getVpnStatus" -> {
                             result.success(BondedVpnService.isRunning())
                         }

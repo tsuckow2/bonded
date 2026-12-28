@@ -636,6 +636,17 @@ pub extern "C" fn bonded_display_interactive(interactive: c_int) -> c_int {
     }
 }
 
+/// Manual diagnostics upload (4.137): blocks until the uploader
+/// reports (30 s bound) — call off the UI thread. Returns a
+/// DIAG_UPLOAD_* code (0 uploaded, 1 nothing to upload,
+/// 2 unavailable/no uploader, 3 failed, 4 timeout), not a
+/// BONDED_ERR_* code. Desktop sessions do not spawn the uploader
+/// today, so this returns 2 there until they do.
+#[unsafe(no_mangle)]
+pub extern "C" fn bonded_upload_diagnostics_now() -> c_int {
+    super::upload_diagnostics_now_blocking()
+}
+
 /// Tell the worker whether the device is in idle mode (Doze).
 /// Returns `BONDED_OK` or `BONDED_ERR_NO_SESSION`.
 #[unsafe(no_mangle)]

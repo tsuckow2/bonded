@@ -26,6 +26,7 @@ class _DetailsScreenState extends State<DetailsScreen> {
 
   SessionStatus _status = SessionStatus.empty;
   bool _vpnRunning = false;
+  bool _uploadingDiagnostics = false;
   PairedServer? _pairedServer;
   StreamSubscription<BackgroundServiceEvent>? _eventsSubscription;
   Timer? _pollTimer;
@@ -84,6 +85,26 @@ class _DetailsScreenState extends State<DetailsScreen> {
     } catch (_) {
       // Details still work without paired-server metadata.
     }
+  }
+
+  /// Manual diagnostics upload (4.137): force-send now, with
+  /// transient feedback — the explicit-press exception to
+  /// silent-success periodic uploads.
+  Future<void> _uploadDiagnosticsNow() async {
+    if (_uploadingDiagnostics) return;
+    setState(() => _uploadingDiagnostics = true);
+    final code = await PairingService.uploadDiagnosticsNow();
+    if (!mounted) return;
+    setState(() => _uploadingDiagnostics = false);
+    final message = switch (code) {
+      0 => 'Diagnostic log uploaded',
+      1 => 'Nothing to upload yet',
+      2 => 'Diagnostics upload unavailable — connect first',
+      4 => 'Diagnostics upload timed out',
+      _ => 'Diagnostics upload failed',
+    };
+    ScaffoldMessenger.of(context)
+        .showSnackBar(SnackBar(content: Text(message)));
   }
 
   Future<void> _refreshStatus({bool sampleLoss = false}) async {
@@ -288,14 +309,55 @@ class _DetailsScreenState extends State<DetailsScreen> {
                         : '${_pairedServer!.peerShareRelayBandwidthKbps} kbps',
                   ),
                   ('Active peer relays', '${_status.peerRelayCount}'),
+                ],
+              ),
+            ],
+            if (_pairedServer != null) ...[
+              const SizedBox(height: 12),
+              _Card(
+                title: 'Diagnostics',
+                rows: [
                   (
-                    'Diagnostics upload',
+                    'Upload',
                     _pairedServer!.diagnosticsUploadEnabled
-                        ? 'Every ${_pairedServer!.diagnosticsUploadPeriodSecs}s'
+                        ? 'Every ${_pairedServer!.diagnosticsUploadPeriodSecs}s (60s while screen on)'
                         : 'Off',
                   ),
                 ],
               ),
+              const SizedBox(height: 8),
+              ElevatedButton.icon(
+                onPressed:
+                    (_pairedServer!.diagnosticsUploadEnabled &&
+                        _vpnRunning &&
+                        !_uploadingDiagnostics)
+                    ? _uploadDiagnosticsNow
+                    : null,
+                icon: _uploadingDiagnostics
+                    ? const SizedBox(
+                        width: 18,
+                        height: 18,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(Icons.upload_file),
+                label: Text(
+                  _uploadingDiagnostics
+                      ? 'Uploading…'
+                      : 'Upload diagnostics now',
+                ),
+              ),
+              if (!_pairedServer!.diagnosticsUploadEnabled)
+                const Padding(
+                  padding: EdgeInsets.only(top: 4),
+                  child: Text(
+                    'Enable diagnostic log uploads in this server\'s configuration first.',
+                  ),
+                )
+              else if (!_vpnRunning)
+                const Padding(
+                  padding: EdgeInsets.only(top: 4),
+                  child: Text('Connect the VPN to upload diagnostics.'),
+                ),
             ],
             if (_status.interception != null) ...[
               const SizedBox(height: 12),

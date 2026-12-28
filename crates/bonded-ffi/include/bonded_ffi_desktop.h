@@ -200,6 +200,10 @@ int bonded_traffic_rules_update(const char *traffic_rules_json);
 /* Tell the worker whether the display is interactive (screen
  * on/off). Returns BONDED_OK or BONDED_ERR_NO_SESSION. */
 int bonded_display_interactive(int interactive);
+/* Manual diagnostics upload (4.137): blocks up to 30 s, call off
+ * the UI thread. Returns 0 uploaded, 1 nothing to upload,
+ * 2 unavailable, 3 failed, 4 timeout. */
+int bonded_upload_diagnostics_now(void);
 
 /* Tell the worker whether the device is in idle mode (Doze).
  * Returns BONDED_OK or BONDED_ERR_NO_SESSION. */
