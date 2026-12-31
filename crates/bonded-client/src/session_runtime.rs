@@ -374,7 +374,7 @@ impl SessionSummaryWindow {
             pct(self.inner_tcp.inbound_dup_ack),
         );
         let line = format!(
-            "session summary: transports={} active={} pongs={} rtt_min_ms={} rtt_avg_ms={} rtt_max_ms={} outbound_pkts={} outbound_bytes={} inbound_pkts={} inbound_bytes={} legs=[{}] inner_tcp=[{}] adaptive=[move={},spread={},dup_through={},dup_degraded={},stall_dup={},stall_ms_max={}]",
+            "session summary: transports={} active={} pongs={} rtt_min_ms={} rtt_avg_ms={} rtt_max_ms={} outbound_pkts={} outbound_bytes={} inbound_pkts={} inbound_bytes={} legs=[{}] inner_tcp=[{}] adaptive=[move={},spread={},dup_through={},dup_degraded={},stall_dup={},stall_ms_max={},latency_degrade={}]",
             transports,
             active_index,
             self.pongs,
@@ -393,6 +393,7 @@ impl SessionSummaryWindow {
             self.adaptive.duplicate_while_degraded,
             self.adaptive.stall_dup,
             self.adaptive.stall_ms_max,
+            self.adaptive.latency_degrade,
         );
         *self = Self::default();
         line
@@ -7080,7 +7081,7 @@ mod tests {
         let line = window.drain_line(2, 1, 1_000);
         assert_eq!(
             line,
-            "session summary: transports=2 active=1 pongs=3 rtt_min_ms=50 rtt_avg_ms=100 rtt_max_ms=150 outbound_pkts=2 outbound_bytes=1500 inbound_pkts=1 inbound_bytes=2000 legs=[0:out=1/1000,in=0/0,lost10s=none;1:out=1/500,in=1/2000,lost10s=none] inner_tcp=[out_retrans=none,in_retrans=none,out_dup_ack=none,in_dup_ack=none] adaptive=[move=0,spread=0,dup_through=0,dup_degraded=0,stall_dup=0,stall_ms_max=0]"
+            "session summary: transports=2 active=1 pongs=3 rtt_min_ms=50 rtt_avg_ms=100 rtt_max_ms=150 outbound_pkts=2 outbound_bytes=1500 inbound_pkts=1 inbound_bytes=2000 legs=[0:out=1/1000,in=0/0,lost10s=none;1:out=1/500,in=1/2000,lost10s=none] inner_tcp=[out_retrans=none,in_retrans=none,out_dup_ack=none,in_dup_ack=none] adaptive=[move=0,spread=0,dup_through=0,dup_degraded=0,stall_dup=0,stall_ms_max=0,latency_degrade=0]"
         );
         // Per-leg counters shift on transport removal (4.127):
         // leg 1's counters keep naming the same leg at index 0.

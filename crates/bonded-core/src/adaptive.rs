@@ -68,6 +68,18 @@
 //! Idle flows (no outbound) never trigger, spread flows already
 //! cover two legs, and pinned-rule flows are untouched.
 //!
+//! Latency-spike degradation (4.143): each leg also carries an
+//! EWMA RTT baseline from counted pong samples; a sustained spike
+//! (RTT above [`LATENCY_SPIKE_FLOOR_MS`] and
+//! [`LATENCY_SPIKE_RATIO`]x the leg's own baseline, on
+//! [`LATENCY_SPIKE_SAMPLES`] consecutive counted samples) marks
+//! the leg latency-degraded, feeding the same sustained
+//! duplication as recent loss. The baseline is per-leg, so a
+//! cellular leg's normal ~160 ms never fires against Wi-Fi's
+//! ~20 ms. Stall duplication takes precedence when both fire:
+//! it enters first (before hysteresis), and an already
+//! duplicating flow is never double-duplicated.
+//!
 //! Per-domain/IP rules still win: if a rule pins a flow to a mode,
 //! [`AdaptiveFlow::decide`] returns [`AdaptiveDecision::Pinned`]
 //! and the policy makes no decision — the caller uses the rule's
@@ -310,6 +322,49 @@ pub const STALL_EPISODE_SETTLE_COUNT: u32 = 3;
 /// (4.143, 120 s).
 pub const STALL_EPISODE_WINDOW_MS: u64 = 120_000;
 
+/// Absolute RTT floor for a latency spike (4.143, 300 ms): below
+/// this, even a large ratio over a fast baseline (20 ms -> 200 ms
+/// is 10x) is jitter an interactive flow absorbs; above it, the
+/// leg feels broken. The midnight window's 710 ms clears it.
+pub const LATENCY_SPIKE_FLOOR_MS: u64 = 300;
+
+/// Spike ratio over the leg's own EWMA baseline (4.143, 3x):
+/// per-leg, so cellular at a normal 160 ms baseline needs
+/// >480 ms to spike, while Wi-Fi at 20 ms is governed by the
+/// 300 ms floor.
+pub const LATENCY_SPIKE_RATIO: f64 = 3.0;
+
+/// Consecutive counted spike samples before a leg is
+/// latency-degraded (4.143): two, so a single pong spike never
+/// degrades a leg. Counted samples are at least
+/// [`LATENCY_SAMPLE_MIN_GAP_MS`] apart, matching the heartbeat
+/// cadence — the same pong re-observed on every packet is one
+/// sample, not many.
+pub const LATENCY_SPIKE_SAMPLES: u32 = 2;
+
+/// Minimum gap between counted RTT samples per leg (4.143, 4 s):
+/// active heartbeat pings run ~5 s, so this counts each pong
+/// once while ignoring per-packet re-observation of the same
+/// last-pong RTT signal.
+pub const LATENCY_SAMPLE_MIN_GAP_MS: u64 = 4_000;
+
+/// Baseline samples required before a spike can fire (4.143):
+/// a leg with no established normal has nothing to spike from.
+pub const LATENCY_MIN_BASELINE_SAMPLES: u32 = 3;
+
+/// EWMA weight for the per-leg RTT baseline (4.143). Updated
+/// only on non-spike samples, so a spike cannot drag its own
+/// baseline up and self-clear.
+pub const LATENCY_BASELINE_ALPHA: f64 = 0.25;
+
+/// Latency recovery: a counted sample below
+/// max([`LATENCY_RECOVER_RATIO`]x baseline,
+/// [`LATENCY_RECOVER_FLOOR_MS`]) clears latency-degraded
+/// (4.143) — hysteresis below the 3x/300 ms entry, so a leg
+/// hovering at the threshold does not flap.
+pub const LATENCY_RECOVER_RATIO: f64 = 2.0;
+pub const LATENCY_RECOVER_FLOOR_MS: u64 = 200;
+
 /// The placement a flow currently has.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Strategy {
@@ -412,6 +467,14 @@ pub struct AdaptiveContext {
     pub unanswered_since_ms: Option<u64>,
     pub unanswered_outbound_pkts: u32,
     pub last_inbound_ms: Option<u64>,
+    /// Bitmask of latency-degraded legs (4.143), bit i = leg i.
+    pub latency_degraded_mask: u64,
+}
+
+impl AdaptiveContext {
+    pub fn leg_latency_degraded(&self, leg: usize) -> bool {
+        leg < 64 && (self.latency_degraded_mask >> leg) & 1 == 1
+    }
 }
 
 /// One flow's adaptive state. Data-only, like
@@ -479,6 +542,11 @@ pub struct AdaptiveFlow {
     /// settles the flow on the target leg.
     stall_episodes: u32,
     stall_episode_window_start_ms: u64,
+    /// Sustained duplication was entered (at least partly) for
+    /// latency degradation (4.143): its exit then also requires
+    /// latency recovery, and unknown recent loss does not block
+    /// exit (a WireGuard leg has no loss signal to confirm).
+    sustained_via_latency: bool,
 }
 
 impl AdaptiveFlow {
@@ -509,6 +577,7 @@ impl AdaptiveFlow {
             stall_cooldown_until_ms: 0,
             stall_episodes: 0,
             stall_episode_window_start_ms: 0,
+            sustained_via_latency: false,
         };
         flow.set_baseline(signals, first_leg);
         flow
@@ -623,8 +692,21 @@ impl AdaptiveFlow {
                 self.set_baseline(signals, best);
                 return AdaptiveDecision::MoveTo(best);
             }
-            match signals[from].recent_loss_rate {
-                Some(rate) if rate.is_finite() && rate < SUSTAINED_DUP_OFF_RATE => {
+            if ctx.leg_latency_degraded(from) {
+                // Latency still spiking: not recovered, whatever
+                // the loss rate says (4.143).
+                self.recovered_since_ms = None;
+                return AdaptiveDecision::Stay;
+            }
+            let loss_recovered = match signals[from].recent_loss_rate {
+                Some(rate) if rate.is_finite() => rate < SUSTAINED_DUP_OFF_RATE,
+                // Unknown loss blocks a loss-entered exit (the
+                // recovery was never confirmed) but not a
+                // latency-entered one (4.143).
+                _ => self.sustained_via_latency,
+            };
+            match loss_recovered {
+                true => {
                     match self.recovered_since_ms {
                         None => {
                             self.recovered_since_ms = Some(now_ms);
@@ -634,6 +716,7 @@ impl AdaptiveFlow {
                             self.last_change_ms = Some(now_ms);
                             self.above_on_ticks = 0;
                             self.recovered_since_ms = None;
+                            self.sustained_via_latency = false;
                             self.set_baseline(signals, from);
                             return AdaptiveDecision::MoveTo(from);
                         }
@@ -698,7 +781,7 @@ impl AdaptiveFlow {
                 && leg < signals.len()
                 && !signals[leg].paused
             {
-                if let Some(target) = self.stall_dup_target(leg, signals) {
+                if let Some(target) = self.stall_dup_target(leg, signals, ctx) {
                     if now_ms.saturating_sub(self.stall_episode_window_start_ms)
                         >= STALL_EPISODE_WINDOW_MS
                     {
@@ -739,7 +822,12 @@ impl AdaptiveFlow {
             // the latest observation — a decide that returns early
             // (degraded with no better leg) still observed the
             // leg's recent loss.
-            if self.leg_recently_lossy(leg, signals) {
+            if self.leg_recently_lossy(leg, signals)
+                || (ctx.leg_latency_degraded(leg)
+                    && leg < signals.len()
+                    && signals[leg].grade != Some(99)
+                    && !signals[leg].paused)
+            {
                 self.above_on_ticks = self.above_on_ticks.saturating_add(1);
             } else {
                 self.above_on_ticks = 0;
@@ -786,8 +874,13 @@ impl AdaptiveFlow {
             // bulk only — a video call's small flows need
             // reliability as much as a download.
             if self.above_on_ticks >= SUSTAINED_DUP_ON_TICKS {
-                if let Some(target) = self.sustained_dup_target(leg, signals) {
-                    return self.start_sustained_duplication(leg, target, now_ms);
+                if let Some(target) = self.sustained_dup_target(leg, signals, ctx) {
+                    return self.start_sustained_duplication(
+                        leg,
+                        target,
+                        now_ms,
+                        ctx.leg_latency_degraded(leg),
+                    );
                 }
             }
 
@@ -988,9 +1081,14 @@ impl AdaptiveFlow {
     /// `None` when no leg qualifies — the flow stays, and the
     /// entry clock keeps counting, so it enters as soon as a
     /// healthy leg appears.
-    fn sustained_dup_target(&self, leg: usize, signals: &[PathSignal]) -> Option<usize> {
+    fn sustained_dup_target(
+        &self,
+        leg: usize,
+        signals: &[PathSignal],
+        ctx: &AdaptiveContext,
+    ) -> Option<usize> {
         best_transport_ranking(signals).into_iter().find(|&i| {
-            i != leg && {
+            i != leg && !ctx.leg_latency_degraded(i) && {
                 let sig = signals[i];
                 !sig.paused
                     && sig.grade != Some(99)
@@ -1016,9 +1114,14 @@ impl AdaptiveFlow {
     /// known-healthy would exclude it in the midnight shape
     /// (cellular idle, loss unmeasured) this mechanism exists
     /// for. The grade-99 rule itself is untouched.
-    fn stall_dup_target(&self, leg: usize, signals: &[PathSignal]) -> Option<usize> {
+    fn stall_dup_target(
+        &self,
+        leg: usize,
+        signals: &[PathSignal],
+        ctx: &AdaptiveContext,
+    ) -> Option<usize> {
         best_transport_ranking(signals).into_iter().find(|&i| {
-            i != leg && {
+            i != leg && !ctx.leg_latency_degraded(i) && {
                 let sig = signals[i];
                 !sig.paused
                     && match sig.recent_loss_rate.or(sig.loss_rate) {
@@ -1042,7 +1145,9 @@ impl AdaptiveFlow {
         leg: usize,
         target: usize,
         now_ms: u64,
+        via_latency: bool,
     ) -> AdaptiveDecision {
+        self.sustained_via_latency = via_latency;
         self.strategy = Strategy::DuplicatingWhileDegraded {
             from: leg,
             to: target,
@@ -1190,12 +1295,85 @@ pub struct AdaptiveDecisionCounts {
     /// INFO-only events, not per packet.
     pub stall_dup: u64,
     pub stall_ms_max: u64,
+    /// Legs entering latency-degraded (4.143) since last drain.
+    pub latency_degrade: u64,
+}
+
+/// Per-leg latency baseline/spike state (4.143). Fed the
+/// last-pong RTT signal on every pin; samples are counted at
+/// most once per [`LATENCY_SAMPLE_MIN_GAP_MS`] so per-packet
+/// re-observation of one pong is one sample.
+#[derive(Clone, Copy, Debug, Default)]
+struct LegLatency {
+    baseline_ms: Option<f64>,
+    baseline_samples: u32,
+    spike_samples: u32,
+    degraded: bool,
+    last_counted_ms: Option<u64>,
+}
+
+impl LegLatency {
+    /// Observe one signal; returns Some(true) on entering
+    /// degraded, Some(false) on exit, None otherwise. The
+    /// caller logs and counts entries.
+    fn observe(&mut self, rtt_ms: Option<u64>, now_ms: u64) -> Option<bool> {
+        let rtt = rtt_ms?;
+        if let Some(last) = self.last_counted_ms {
+            if now_ms.saturating_sub(last) < LATENCY_SAMPLE_MIN_GAP_MS {
+                return None;
+            }
+        }
+        self.last_counted_ms = Some(now_ms);
+        let baseline = match self.baseline_ms {
+            Some(baseline) => baseline,
+            None => {
+                self.baseline_ms = Some(rtt as f64);
+                self.baseline_samples = 1;
+                return None;
+            }
+        };
+        let spike = self.baseline_samples >= LATENCY_MIN_BASELINE_SAMPLES
+            && rtt > LATENCY_SPIKE_FLOOR_MS
+            && (rtt as f64) > LATENCY_SPIKE_RATIO * baseline;
+        if self.degraded {
+            let recover_below =
+                (LATENCY_RECOVER_RATIO * baseline).max(LATENCY_RECOVER_FLOOR_MS as f64);
+            if (rtt as f64) < recover_below {
+                self.degraded = false;
+                self.spike_samples = 0;
+                self.update_baseline(rtt);
+                return Some(false);
+            }
+            return None;
+        }
+        if spike {
+            self.spike_samples = self.spike_samples.saturating_add(1);
+            if self.spike_samples >= LATENCY_SPIKE_SAMPLES {
+                self.degraded = true;
+                return Some(true);
+            }
+            return None;
+        }
+        self.spike_samples = 0;
+        self.update_baseline(rtt);
+        None
+    }
+
+    fn update_baseline(&mut self, rtt_ms: u64) {
+        if let Some(baseline) = self.baseline_ms {
+            self.baseline_ms = Some(
+                baseline + LATENCY_BASELINE_ALPHA * (rtt_ms as f64 - baseline),
+            );
+            self.baseline_samples = self.baseline_samples.saturating_add(1);
+        }
+    }
 }
 
 #[derive(Default)]
 pub struct AdaptiveFlowTable {
     flows: HashMap<u64, AdaptiveFlowEntry>,
     decision_counts: AdaptiveDecisionCounts,
+    leg_latency: Vec<LegLatency>,
 }
 
 impl AdaptiveFlowTable {
@@ -1255,6 +1433,40 @@ impl AdaptiveFlowTable {
         signals: &[PathSignal],
         now_ms: u64,
     ) -> AdaptivePin {
+        // Latency baselines (4.143) observe on every packet,
+        // whatever this flow's mode: the tracker must be warm
+        // before an adaptive flow needs it, and sample counting
+        // is time-gated inside.
+        if self.leg_latency.len() < signals.len() {
+            self.leg_latency.resize(signals.len(), LegLatency::default());
+        }
+        let mut latency_degraded_mask = 0u64;
+        for (leg, sig) in signals.iter().enumerate() {
+            let state = &mut self.leg_latency[leg];
+            match state.observe(sig.rtt_ms, now_ms) {
+                Some(true) => {
+                    self.decision_counts.latency_degrade += 1;
+                    tracing::info!(
+                        leg,
+                        baseline_ms = state.baseline_ms.unwrap_or(0.0) as u64,
+                        rtt_ms = sig.rtt_ms.unwrap_or(0),
+                        "adaptive latency degrade entered"
+                    );
+                }
+                Some(false) => {
+                    tracing::info!(
+                        leg,
+                        baseline_ms = state.baseline_ms.unwrap_or(0.0) as u64,
+                        rtt_ms = sig.rtt_ms.unwrap_or(0),
+                        "adaptive latency degrade exited"
+                    );
+                }
+                None => {}
+            }
+            if state.degraded && leg < 64 {
+                latency_degraded_mask |= 1u64 << leg;
+            }
+        }
         let mode = engine.mode_for_packet_at(packet, now_ms);
         if mode != TrafficMode::Adaptive {
             return AdaptivePin {
@@ -1308,6 +1520,7 @@ impl AdaptiveFlowTable {
             unanswered_since_ms: entry.unanswered_since_ms,
             unanswered_outbound_pkts: entry.unanswered_outbound_pkts,
             last_inbound_ms: entry.last_inbound_ms,
+            latency_degraded_mask,
         };
         let strategy_before = entry.flow.strategy.clone();
         // The returned decision is already reflected in the flow's
@@ -1419,6 +1632,9 @@ impl AdaptiveFlowTable {
     /// Callers must call this at every transport-vec removal,
     /// exactly as they already adjust `active_index`.
     pub fn on_transport_removed(&mut self, removed: usize) -> usize {
+        if removed < self.leg_latency.len() {
+            self.leg_latency.remove(removed);
+        }
         fn remap(leg: usize, removed: usize) -> Option<usize> {
             match leg.cmp(&removed) {
                 std::cmp::Ordering::Less => Some(leg),
@@ -3504,6 +3720,7 @@ mod tests {
             unanswered_since_ms: Some(since),
             unanswered_outbound_pkts: pkts,
             last_inbound_ms: last_inbound,
+            latency_degraded_mask: 0,
         }
     }
 
@@ -3673,6 +3890,176 @@ mod tests {
         assert_eq!(
             flow.decide_ex(&obs, &signals, 400, &stall_ctx(0, 2, None)),
             AdaptiveDecision::Stay
+        );
+    }
+
+    // ---- 4.143 latency-spike degradation ----
+
+    fn feed_latency(state: &mut LegLatency, samples: &[(u64, u64)]) -> Vec<Option<bool>> {
+        samples
+            .iter()
+            .map(|(now, rtt)| state.observe(Some(*rtt), *now))
+            .collect()
+    }
+
+    #[test]
+    fn latency_spike_needs_two_counted_samples_and_recovers_with_hysteresis() {
+        let mut leg = LegLatency::default();
+        // Baseline ~20 ms (Wi-Fi), counted samples 5 s apart.
+        let events = feed_latency(
+            &mut leg,
+            &[(0, 20), (5_000, 22), (10_000, 18), (15_000, 20)],
+        );
+        assert!(events.iter().all(|e| e.is_none()));
+        assert!(!leg.degraded);
+        // Single 710 ms pong: spike sample 1, not degraded.
+        assert_eq!(leg.observe(Some(710), 20_000), None);
+        assert!(!leg.degraded);
+        // Same pong re-observed per packet 100 ms later: not a
+        // new counted sample, still not degraded.
+        assert_eq!(leg.observe(Some(710), 20_100), None);
+        assert!(!leg.degraded);
+        // Second counted spike sample: degraded.
+        assert_eq!(leg.observe(Some(690), 25_000), Some(true));
+        assert!(leg.degraded);
+        // 250 ms: above recover threshold max(2x~20, 200)=200,
+        // stays degraded (hysteresis).
+        assert_eq!(leg.observe(Some(250), 30_000), None);
+        assert!(leg.degraded);
+        // 150 ms: recovered.
+        assert_eq!(leg.observe(Some(150), 35_000), Some(false));
+        assert!(!leg.degraded);
+    }
+
+    #[test]
+    fn latency_cellular_normal_rtt_never_spikes_against_its_own_baseline() {
+        let mut leg = LegLatency::default();
+        // Cellular baseline ~160 ms; normal variation to 250 ms
+        // is under both the ratio (480) and would need the floor.
+        let events = feed_latency(
+            &mut leg,
+            &[
+                (0, 160),
+                (5_000, 170),
+                (10_000, 150),
+                (15_000, 160),
+                (20_000, 250),
+                (25_000, 240),
+                (30_000, 320),
+            ],
+        );
+        assert!(events.iter().all(|e| e.is_none()), "{events:?}");
+        assert!(!leg.degraded);
+        // Sustained 900 ms (>3x the drifted baseline, >300
+        // floor) does spike. (The 250-320 ms samples dragged the
+        // EWMA baseline up — gradual elevation is the new normal,
+        // not a spike; that is the intended distinction.)
+        assert_eq!(leg.observe(Some(900), 35_000), None);
+        assert_eq!(leg.observe(Some(920), 40_000), Some(true));
+        assert!(leg.degraded);
+    }
+
+    #[test]
+    fn latency_degraded_home_enters_sustained_duplication_and_exits_on_recovery() {
+        // Home leg latency-degraded, recent loss unknown (the
+        // WireGuard/idle shape): sustained duplication enters on
+        // the latency signal alone and exits 30 s after latency
+        // clears, unknown loss notwithstanding.
+        let signals = vec![
+            signal(Some(90), Some(710), None),
+            signal_recent(Some(80), Some(160), Some(0.0), Some(0.0)),
+        ];
+        let mut flow = AdaptiveFlow::new(&signals, 0, None);
+        flow.strategy = Strategy::Single(0);
+        let obs = FlowObservation { bytes_total: 10_000 };
+        let degraded = AdaptiveContext {
+            latency_degraded_mask: 0b01,
+            ..Default::default()
+        };
+        assert_eq!(flow.decide_ex(&obs, &signals, 1_000, &degraded), AdaptiveDecision::Stay);
+        assert_eq!(
+            flow.decide_ex(&obs, &signals, 2_000, &degraded),
+            AdaptiveDecision::DuplicateWhileDegraded { legs: vec![0, 1] }
+        );
+        // Latency still degraded at +40 s: no exit.
+        assert_eq!(flow.decide_ex(&obs, &signals, 42_000, &degraded), AdaptiveDecision::Stay);
+        // Latency clears: recovery clock starts, exit 30 s later.
+        let clear = AdaptiveContext::default();
+        assert_eq!(flow.decide_ex(&obs, &signals, 43_000, &clear), AdaptiveDecision::Stay);
+        assert_eq!(
+            flow.decide_ex(&obs, &signals, 73_000, &clear),
+            AdaptiveDecision::MoveTo(0)
+        );
+    }
+
+    #[test]
+    fn stall_and_latency_both_fire_duplicate_once_stall_first() {
+        // Both mechanisms qualify: stall entry (before
+        // hysteresis) wins, one duplication on [0, 1]; while
+        // stalled the latency machinery is not evaluated, so no
+        // double duplication. After progress returns the flow
+        // home, latency sustained duplication may then enter.
+        let signals = vec![
+            signal_recent(Some(90), Some(710), Some(0.0), Some(0.0)),
+            signal_recent(Some(80), Some(160), Some(0.0), Some(0.0)),
+        ];
+        let mut flow = AdaptiveFlow::new(&signals, 0, None);
+        flow.strategy = Strategy::Single(0);
+        let obs = FlowObservation { bytes_total: 10_000 };
+        let both = AdaptiveContext {
+            unanswered_since_ms: Some(0),
+            unanswered_outbound_pkts: 3,
+            last_inbound_ms: None,
+            latency_degraded_mask: 0b01,
+        };
+        assert_eq!(
+            flow.decide_ex(&obs, &signals, 400, &both),
+            AdaptiveDecision::DuplicateWhileStalled { legs: vec![0, 1] }
+        );
+        assert_eq!(flow.decide_ex(&obs, &signals, 900, &both), AdaptiveDecision::Stay);
+        // Progress: home again (cooldown applies to stall only).
+        let progressed = AdaptiveContext {
+            unanswered_since_ms: Some(950),
+            unanswered_outbound_pkts: 1,
+            last_inbound_ms: Some(1_000),
+            latency_degraded_mask: 0b01,
+        };
+        assert_eq!(
+            flow.decide_ex(&obs, &signals, 1_100, &progressed),
+            AdaptiveDecision::MoveTo(0)
+        );
+        // Latency still degraded: sustained duplication enters
+        // after the hysteresis interval + entry ticks.
+        let latency_only = AdaptiveContext {
+            latency_degraded_mask: 0b01,
+            ..Default::default()
+        };
+        assert_eq!(
+            flow.decide_ex(&obs, &signals, 7_000, &latency_only),
+            AdaptiveDecision::Stay
+        );
+        assert_eq!(
+            flow.decide_ex(&obs, &signals, 8_000, &latency_only),
+            AdaptiveDecision::DuplicateWhileDegraded { legs: vec![0, 1] }
+        );
+    }
+
+    #[test]
+    fn latency_degraded_leg_is_never_a_duplicate_target() {
+        let signals = three_good_signals();
+        let mut flow = AdaptiveFlow::new(&signals, 0, None);
+        let obs = FlowObservation { bytes_total: 10_000 };
+        // Leg 1 latency-degraded: stall duplication skips it for
+        // leg 2.
+        let ctx = AdaptiveContext {
+            unanswered_since_ms: Some(0),
+            unanswered_outbound_pkts: 2,
+            last_inbound_ms: None,
+            latency_degraded_mask: 0b10,
+        };
+        assert_eq!(
+            flow.decide_ex(&obs, &signals, 400, &ctx),
+            AdaptiveDecision::DuplicateWhileStalled { legs: vec![0, 2] }
         );
     }
 }
