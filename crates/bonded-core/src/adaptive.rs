@@ -52,6 +52,22 @@
 //! target: unknown loss is neither a degradation nor a known-healthy
 //! leg (the 4.49 discipline).
 //!
+//! Stall duplication (4.143): pinning's downside is that a flow
+//! inherits its leg's bad moments, and the escapes above fire on
+//! leg death, loss, or grade drop — none of which a pure latency
+//! stall produces (2026-12-31 midnight: loss 0%, RTT max 710 ms,
+//! cellular idle, flow felt dead). So a Single flow whose outbound
+//! packets have gone unanswered — no inbound packet for the flow —
+//! for [`STALL_DUP_AFTER_MS`] is duplicated onto the best
+//! alternative leg until inbound progress resumes, then returns
+//! home under a cooldown; repeated episodes, or no progress for
+//! [`STALL_DUP_MAX_MS`], settle it on the target leg instead.
+//! Progress is inbound-packet arrival for the flow: the simplest
+//! reliable signal both pin points already observe
+//! ([`AdaptiveFlowTable::note_inbound`]), no inner-TCP parsing.
+//! Idle flows (no outbound) never trigger, spread flows already
+//! cover two legs, and pinned-rule flows are untouched.
+//!
 //! Per-domain/IP rules still win: if a rule pins a flow to a mode,
 //! [`AdaptiveFlow::decide`] returns [`AdaptiveDecision::Pinned`]
 //! and the policy makes no decision — the caller uses the rule's
@@ -253,6 +269,47 @@ pub const SUSTAINED_DUP_ON_TICKS: u32 = 2;
 /// flapping.
 pub const DEMOTE_IDLE_MS: u64 = 30_000;
 
+/// How long a Single flow's outbound may go unanswered (no
+/// inbound packet for the flow) before stall duplication starts
+/// (4.143, 400 ms). Interactive pain starts well under a second;
+/// 400 ms is above a healthy Wi-Fi/cellular round trip plus
+/// server think time for most requests, and a TCP retransmit
+/// (initial RTO ~200-400 ms) is typically the packet that crosses
+/// it, so the duplicated copy is the retransmit itself. Shorter
+/// would duplicate on ordinary jitter; longer re-creates the
+/// felt outage this exists to fix.
+pub const STALL_DUP_AFTER_MS: u64 = 400;
+
+/// Minimum unanswered outbound packets before stall duplication
+/// (4.143): the original plus at least one more (a retransmit or
+/// new data). One packet with no reply yet is just a request in
+/// flight; two unanswered means the sender itself already
+/// suspects loss/stall.
+pub const STALL_DUP_MIN_OUTBOUND_PKTS: u32 = 2;
+
+/// Longest stall duplication runs with no inbound progress
+/// (4.143, 10 s) before the flow settles on the target leg: the
+/// home leg is presumed bad beyond a transient stall, and
+/// paying 2x traffic indefinitely helps nothing. Settling is a
+/// move, never a reset — the connection survives on the target.
+pub const STALL_DUP_MAX_MS: u64 = 10_000;
+
+/// Cooldown after a stall episode ends before the same flow may
+/// stall-duplicate again (4.143, 10 s): bounds duplication to at
+/// most half the time for a permanently one-way flow (no replies
+/// ever expected), and stops progress/stall oscillation from
+/// flapping the placement.
+pub const STALL_DUP_COOLDOWN_MS: u64 = 10_000;
+
+/// Stall episodes within [`STALL_EPISODE_WINDOW_MS`] that settle
+/// the flow on the target leg instead of returning home (4.143):
+/// the home leg keeps stalling this flow, so stop going back.
+pub const STALL_EPISODE_SETTLE_COUNT: u32 = 3;
+
+/// Window over which stall episodes count toward settling
+/// (4.143, 120 s).
+pub const STALL_EPISODE_WINDOW_MS: u64 = 120_000;
+
 /// The placement a flow currently has.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Strategy {
@@ -283,6 +340,16 @@ pub enum Strategy {
     /// duplication returns home — moving the flow would be a move,
     /// not a recovery.
     DuplicatingWhileDegraded { from: usize, to: usize },
+    /// Duplicating on `from` and `to` because the flow stalled on
+    /// `from` (4.143): outbound unanswered for
+    /// [`STALL_DUP_AFTER_MS`]. Ends on inbound progress (return
+    /// home, or settle on `to` after repeated episodes) or after
+    /// [`STALL_DUP_MAX_MS`] with no progress (settle on `to`).
+    DuplicatingWhileStalled {
+        from: usize,
+        to: usize,
+        since_ms: u64,
+    },
 }
 
 /// What the policy tells the caller to do with one flow.
@@ -316,6 +383,12 @@ pub enum AdaptiveDecision {
     /// [`AdaptiveDecision::MoveTo`] on the home leg), never to the
     /// duplicate target.
     DuplicateWhileDegraded { legs: Vec<usize> },
+    /// Duplicate the flow on these transports because it stalled
+    /// on its home leg (4.143). Returned once, on entry; while
+    /// stalled, `decide` returns [`AdaptiveDecision::Stay`]. The
+    /// exit is a [`AdaptiveDecision::MoveTo`] (home on progress,
+    /// target on repeated episodes / max duration).
+    DuplicateWhileStalled { legs: Vec<usize> },
 }
 
 /// One flow's observed shape, as the caller reports it each tick.
@@ -325,6 +398,20 @@ pub struct FlowObservation {
     /// Cumulative bytes observed on this flow so far (both
     /// directions, as the caller counts them).
     pub bytes_total: u64,
+}
+
+/// Per-flow progress context the table supplies alongside the
+/// observation (4.143): whether the flow's outbound is being
+/// answered. `unanswered_since_ms` is when the oldest currently
+/// unanswered outbound packet was sent (`None` when inbound
+/// progress has answered everything); `last_inbound_ms` is the
+/// last inbound packet for the flow, the progress signal stall
+/// duplication exits on.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AdaptiveContext {
+    pub unanswered_since_ms: Option<u64>,
+    pub unanswered_outbound_pkts: u32,
+    pub last_inbound_ms: Option<u64>,
 }
 
 /// One flow's adaptive state. Data-only, like
@@ -384,6 +471,14 @@ pub struct AdaptiveFlow {
     /// so demotion never applies to it.
     last_bytes_total: u64,
     last_activity_ms: u64,
+    /// Stall-duplication cooldown (4.143): no new episode before
+    /// this time. 0 = no cooldown.
+    stall_cooldown_until_ms: u64,
+    /// Stall episodes in the current window (4.143) and when the
+    /// window opened; reaching [`STALL_EPISODE_SETTLE_COUNT`]
+    /// settles the flow on the target leg.
+    stall_episodes: u32,
+    stall_episode_window_start_ms: u64,
 }
 
 impl AdaptiveFlow {
@@ -411,6 +506,9 @@ impl AdaptiveFlow {
             seen_signals: !signals.is_empty(),
             last_bytes_total: 0,
             last_activity_ms: now_ms,
+            stall_cooldown_until_ms: 0,
+            stall_episodes: 0,
+            stall_episode_window_start_ms: 0,
         };
         flow.set_baseline(signals, first_leg);
         flow
@@ -439,6 +537,19 @@ impl AdaptiveFlow {
         obs: &FlowObservation,
         signals: &[PathSignal],
         now_ms: u64,
+    ) -> AdaptiveDecision {
+        self.decide_ex(obs, signals, now_ms, &AdaptiveContext::default())
+    }
+
+    /// [`AdaptiveFlow::decide`] with the table's per-flow progress
+    /// context (4.143 stall duplication). Plain `decide` supplies
+    /// an empty context, which can never stall-trigger.
+    pub fn decide_ex(
+        &mut self,
+        obs: &FlowObservation,
+        signals: &[PathSignal],
+        now_ms: u64,
+        ctx: &AdaptiveContext,
     ) -> AdaptiveDecision {
         // 1. Pinned: an explicit rule governs this flow. The policy
         // makes no decision at all — it does not even look at the
@@ -536,6 +647,78 @@ impl AdaptiveFlow {
                 }
             }
             return AdaptiveDecision::Stay;
+        }
+
+        // 2c. Stall duplication (4.143): exit on inbound progress
+        // (return home, unless episodes keep recurring — then
+        // settle on the target), or settle on the target after
+        // STALL_DUP_MAX_MS with no progress. Like the other
+        // duplication exits this is not gated by the hysteresis
+        // interval; the cooldown below is its damping. While
+        // stalled, no other mechanism is evaluated: the flow is
+        // already duplicating on the two legs any of them would
+        // pick, so nothing can double-duplicate.
+        if let Strategy::DuplicatingWhileStalled { from, to, since_ms } = self.strategy {
+            let progressed = ctx
+                .last_inbound_ms
+                .map_or(false, |inbound| inbound > since_ms);
+            let timed_out = now_ms.saturating_sub(since_ms) >= STALL_DUP_MAX_MS;
+            if progressed || timed_out {
+                let settle_on_target =
+                    timed_out || self.stall_episodes >= STALL_EPISODE_SETTLE_COUNT;
+                let leg = if settle_on_target { to } else { from };
+                self.strategy = Strategy::Single(leg);
+                self.last_change_ms = Some(now_ms);
+                self.stall_cooldown_until_ms = now_ms + STALL_DUP_COOLDOWN_MS;
+                if settle_on_target {
+                    self.stall_episodes = 0;
+                }
+                self.above_on_ticks = 0;
+                self.recovered_since_ms = None;
+                self.set_baseline(signals, leg);
+                return AdaptiveDecision::MoveTo(leg);
+            }
+            return AdaptiveDecision::Stay;
+        }
+
+        // 2d. Stall entry (4.143): a Single flow whose outbound
+        // has gone unanswered long enough duplicates onto the
+        // best alternative. Before the hysteresis gate: a stall
+        // is an emergency escape, and its own cooldown — not the
+        // 5 s decision interval — is the anti-flap damping. A
+        // spread flow already covers two legs; a pinned flow
+        // returned above; an idle flow has no unanswered outbound
+        // and never triggers.
+        if let Strategy::Single(leg) = self.strategy {
+            if now_ms >= self.stall_cooldown_until_ms
+                && ctx.unanswered_outbound_pkts >= STALL_DUP_MIN_OUTBOUND_PKTS
+                && ctx.unanswered_since_ms.map_or(false, |since| {
+                    now_ms.saturating_sub(since) >= STALL_DUP_AFTER_MS
+                })
+                && leg < signals.len()
+                && !signals[leg].paused
+            {
+                if let Some(target) = self.stall_dup_target(leg, signals) {
+                    if now_ms.saturating_sub(self.stall_episode_window_start_ms)
+                        >= STALL_EPISODE_WINDOW_MS
+                    {
+                        self.stall_episodes = 0;
+                        self.stall_episode_window_start_ms = now_ms;
+                    }
+                    self.stall_episodes = self.stall_episodes.saturating_add(1);
+                    self.strategy = Strategy::DuplicatingWhileStalled {
+                        from: leg,
+                        to: target,
+                        since_ms: now_ms,
+                    };
+                    self.last_change_ms = Some(now_ms);
+                    self.above_on_ticks = 0;
+                    self.recovered_since_ms = None;
+                    return AdaptiveDecision::DuplicateWhileStalled {
+                        legs: vec![leg, target],
+                    };
+                }
+            }
         }
 
         // 3. Hysteresis: at most one strategy change per
@@ -822,6 +1005,30 @@ impl AdaptiveFlow {
         })
     }
 
+    /// The best alternative for stall duplication (4.143): best
+    /// by ranking other than `leg`, not paused, and not known-bad
+    /// (measured recent/cumulative loss at or below
+    /// [`DEGRADE_LOSS_RATE`] when known). Unlike sustained
+    /// duplication's target, unknown loss and a grade-99 idle leg
+    /// ARE acceptable: the home copy is still sent, so exploring
+    /// an idle leg costs only the duplicate, and the idle leg is
+    /// exactly the escape a stalled flow needs — requiring
+    /// known-healthy would exclude it in the midnight shape
+    /// (cellular idle, loss unmeasured) this mechanism exists
+    /// for. The grade-99 rule itself is untouched.
+    fn stall_dup_target(&self, leg: usize, signals: &[PathSignal]) -> Option<usize> {
+        best_transport_ranking(signals).into_iter().find(|&i| {
+            i != leg && {
+                let sig = signals[i];
+                !sig.paused
+                    && match sig.recent_loss_rate.or(sig.loss_rate) {
+                        Some(rate) if rate.is_finite() => rate <= DEGRADE_LOSS_RATE,
+                        _ => true,
+                    }
+            }
+        })
+    }
+
     /// Begin sustained duplication (4.121 slice 5): duplicate on
     /// the home leg and the healthy target until the home leg
     /// recovers, then the caller re-asks and the policy returns
@@ -923,6 +1130,12 @@ struct AdaptiveFlowEntry {
     flow: AdaptiveFlow,
     bytes_total: u64,
     last_seen_ms: u64,
+    /// Stall progress tracking (4.143): oldest unanswered
+    /// outbound packet time + count since last inbound; cleared
+    /// by any inbound packet for the flow.
+    unanswered_since_ms: Option<u64>,
+    unanswered_outbound_pkts: u32,
+    last_inbound_ms: Option<u64>,
 }
 
 /// The table key for a packet: the direction-independent
@@ -971,6 +1184,12 @@ pub struct AdaptiveDecisionCounts {
     pub promote_to_spread: u64,
     pub duplicate_through: u64,
     pub duplicate_while_degraded: u64,
+    /// Stall-duplication episodes started (4.143) and the longest
+    /// unanswered age that triggered one, so a stall episode is
+    /// visible in the summary even though per-flow lines are
+    /// INFO-only events, not per packet.
+    pub stall_dup: u64,
+    pub stall_ms_max: u64,
 }
 
 #[derive(Default)]
@@ -1039,7 +1258,13 @@ impl AdaptiveFlowTable {
         let mode = engine.mode_for_packet_at(packet, now_ms);
         if mode != TrafficMode::Adaptive {
             return AdaptivePin {
-                candidates: engine.order_for_packet_at(packet, count, active_index, signals, now_ms),
+                candidates: engine.order_for_packet_at(
+                    packet,
+                    count,
+                    active_index,
+                    signals,
+                    now_ms,
+                ),
                 duplicate: mode == TrafficMode::Redundant,
             };
         }
@@ -1061,17 +1286,30 @@ impl AdaptiveFlowTable {
                     flow: AdaptiveFlow::new(signals, now_ms, None),
                     bytes_total: 0,
                     last_seen_ms: now_ms,
+                    unanswered_since_ms: None,
+                    unanswered_outbound_pkts: 0,
+                    last_inbound_ms: None,
                 },
             );
         }
         let entry = self.flows.get_mut(&key).expect("flow just inserted");
-        entry.bytes_total = entry
-            .bytes_total
-            .saturating_add(packet.len() as u64);
+        entry.bytes_total = entry.bytes_total.saturating_add(packet.len() as u64);
         entry.last_seen_ms = now_ms;
+        // Stall progress (4.143): this outbound packet joins the
+        // unanswered set; note_inbound clears it on any reply.
+        if entry.unanswered_since_ms.is_none() {
+            entry.unanswered_since_ms = Some(now_ms);
+        }
+        entry.unanswered_outbound_pkts = entry.unanswered_outbound_pkts.saturating_add(1);
         let obs = FlowObservation {
             bytes_total: entry.bytes_total,
         };
+        let ctx = AdaptiveContext {
+            unanswered_since_ms: entry.unanswered_since_ms,
+            unanswered_outbound_pkts: entry.unanswered_outbound_pkts,
+            last_inbound_ms: entry.last_inbound_ms,
+        };
+        let strategy_before = entry.flow.strategy.clone();
         // The returned decision is already reflected in the flow's
         // strategy — decide updates state to match — so the
         // placement below reads the strategy, not the decision.
@@ -1081,19 +1319,46 @@ impl AdaptiveFlowTable {
         // line per packet would spam diagnostics. The flow key is
         // the direction-independent table key, so one flow's lines
         // correlate across its lifetime.
-        let decision = entry.flow.decide(&obs, signals, now_ms);
+        let decision = entry.flow.decide_ex(&obs, signals, now_ms, &ctx);
         match &decision {
             AdaptiveDecision::MoveTo(_) => self.decision_counts.move_to += 1,
-            AdaptiveDecision::PromoteToSpread(_) => {
-                self.decision_counts.promote_to_spread += 1
-            }
+            AdaptiveDecision::PromoteToSpread(_) => self.decision_counts.promote_to_spread += 1,
             AdaptiveDecision::DuplicateThrough { .. } => {
                 self.decision_counts.duplicate_through += 1
             }
             AdaptiveDecision::DuplicateWhileDegraded { .. } => {
                 self.decision_counts.duplicate_while_degraded += 1
             }
+            AdaptiveDecision::DuplicateWhileStalled { legs } => {
+                self.decision_counts.stall_dup += 1;
+                let stall_ms = ctx
+                    .unanswered_since_ms
+                    .map_or(0, |since| now_ms.saturating_sub(since));
+                self.decision_counts.stall_ms_max = self.decision_counts.stall_ms_max.max(stall_ms);
+                // INFO (4.143): one line per stall episode, flow
+                // hash only — never a 5-tuple. This is the line
+                // that proves/disproves the midnight diagnosis.
+                tracing::info!(
+                    flow = format!("{key:#018x}"),
+                    from_leg = legs.first().copied().unwrap_or(0),
+                    to_leg = legs.get(1).copied().unwrap_or(0),
+                    stall_ms,
+                    "adaptive stall duplication started"
+                );
+            }
             AdaptiveDecision::Stay | AdaptiveDecision::Pinned => {}
+        }
+        if let Strategy::DuplicatingWhileStalled { from, to, since_ms } = strategy_before {
+            if let Strategy::Single(leg) = entry.flow.strategy {
+                tracing::info!(
+                    flow = format!("{key:#018x}"),
+                    from_leg = from,
+                    to_leg = to,
+                    settled_leg = leg,
+                    duration_ms = now_ms.saturating_sub(since_ms),
+                    "adaptive stall duplication ended"
+                );
+            }
         }
         if decision != AdaptiveDecision::Stay {
             // DEBUG (4.138): per-flow lines flooded diagnostics
@@ -1128,6 +1393,12 @@ impl AdaptiveFlowTable {
         if let Some(entry) = self.flows.get_mut(&table_key(packet)) {
             entry.bytes_total = entry.bytes_total.saturating_add(packet.len() as u64);
             entry.last_seen_ms = now_ms;
+            // Inbound progress (4.143): answers the unanswered
+            // outbound set and is the signal stall duplication
+            // exits on at the next outbound packet.
+            entry.unanswered_since_ms = None;
+            entry.unanswered_outbound_pkts = 0;
+            entry.last_inbound_ms = Some(now_ms);
         }
     }
 
@@ -1183,6 +1454,16 @@ impl AdaptiveFlowTable {
                         (Some(from), Some(to)) => {
                             Some(Strategy::DuplicatingWhileDegraded { from, to })
                         }
+                        _ => None,
+                    }
+                }
+                Strategy::DuplicatingWhileStalled { from, to, since_ms } => {
+                    match (remap(*from, removed), remap(*to, removed)) {
+                        (Some(from), Some(to)) => Some(Strategy::DuplicatingWhileStalled {
+                            from,
+                            to,
+                            since_ms: *since_ms,
+                        }),
                         _ => None,
                     }
                 }
@@ -1281,7 +1562,8 @@ fn adaptive_candidates(
                 duplicate: true,
             }
         }
-        Strategy::DuplicatingWhileDegraded { from, to } => {
+        Strategy::DuplicatingWhileDegraded { from, to }
+        | Strategy::DuplicatingWhileStalled { from, to, .. } => {
             // Sustained duplication (4.121 slice 5): the same
             // two-leg fan-out as a handover, but open-ended — the
             // policy, not a window, ends it. The both-vanished
@@ -2186,10 +2468,15 @@ mod tests {
         let signals = three_good_signals();
         let mut table = AdaptiveFlowTable::new();
         let packet = udp_packet([93, 184, 216, 34], 51000, 1_000);
+        let reply = udp_reply_packet([93, 184, 216, 34], 51000, 100);
         for now_ms in [0u64, 100, 200, 500, 1_000] {
             let pin = table.pin_for_packet(&engine, &packet, 3, 0, &signals, now_ms);
             assert_eq!(pin.candidates, vec![0, 1, 2]);
             assert!(!pin.duplicate);
+            // Healthy flow: replies answer the outbound (4.143
+            // stall duplication would otherwise — correctly —
+            // duplicate an unanswered flow).
+            table.note_inbound(&reply, now_ms + 10);
         }
         assert_eq!(table.len(), 1);
         // Empty transport set: the active transport is the only
@@ -2207,9 +2494,11 @@ mod tests {
         let signals = three_good_signals();
         let mut table = AdaptiveFlowTable::new();
         let packet = udp_packet([93, 184, 216, 34], 51000, 350_000);
+        let reply = udp_reply_packet([93, 184, 216, 34], 51000, 100);
         let mut pins = Vec::new();
         for now_ms in [0u64, 500, 1_000, 1_500, 2_000, 2_500] {
             pins.push(table.pin_for_packet(&engine, &packet, 3, 0, &signals, now_ms));
+            table.note_inbound(&reply, now_ms + 10);
         }
         // Under the 2 s age floor the flow stays single on leg 0.
         for pin in &pins[0..4] {
@@ -2235,6 +2524,7 @@ mod tests {
         let pin = table.pin_for_packet(&engine, &packet, 3, 0, &signals, 1_000);
         assert_eq!(pin.candidates, vec![0, 1, 2]);
         assert!(!pin.duplicate);
+        table.note_inbound(&udp_reply_packet([93, 184, 216, 34], 51000, 100), 1_010);
         // Leg 0 collapses 90 -> 60 at t = 2000 ms: duplicate
         // through the handover on [0, 1].
         signals[0] = signal(Some(60), Some(200), Some(0.05));
@@ -2279,7 +2569,11 @@ mod tests {
         let pin = table.pin_for_packet(&engine, &pinned, 3, 0, &signals, 1_000);
         assert_eq!(pin.candidates, vec![0, 1, 2]);
         assert!(pin.duplicate, "a redundant rule must fan out");
-        assert_eq!(table.len(), 0, "a pinned flow must not get an adaptive entry");
+        assert_eq!(
+            table.len(),
+            0,
+            "a pinned flow must not get an adaptive entry"
+        );
         // The same engine, an unmatched destination: adaptive
         // applies — best leg first, no fan-out.
         let free = udp_packet([203, 0, 113, 1], 51000, 10_000);
@@ -2304,7 +2598,11 @@ mod tests {
         let pin = table.pin_for_packet(&engine, &free, 3, 0, &signals, 1_000);
         assert_eq!(pin.candidates, vec![0, 1, 2]);
         assert!(pin.duplicate, "the redundant default must fan out");
-        assert_eq!(table.len(), 1, "a redundant flow must not get an adaptive entry");
+        assert_eq!(
+            table.len(),
+            1,
+            "a redundant flow must not get an adaptive entry"
+        );
     }
 
     #[test]
@@ -2336,7 +2634,11 @@ mod tests {
         tracing::subscriber::with_default(subscriber, || {
             tracing::info!("probe");
             assert!(
-                events.lock().expect("events lock").iter().any(|e| e.contains("probe")),
+                events
+                    .lock()
+                    .expect("events lock")
+                    .iter()
+                    .any(|e| e.contains("probe")),
                 "the capturing subscriber must see a direct probe event"
             );
             events.lock().expect("events lock").clear();
@@ -2344,8 +2646,10 @@ mod tests {
             let signals = three_good_signals();
             let mut table = AdaptiveFlowTable::new();
             let packet = udp_packet([93, 184, 216, 34], 51000, 350_000);
+            let reply = udp_reply_packet([93, 184, 216, 34], 51000, 100);
             for now_ms in [0u64, 500, 1_000, 1_500] {
                 table.pin_for_packet(&engine, &packet, 3, 0, &signals, now_ms);
+                table.note_inbound(&reply, now_ms + 10);
             }
             assert!(
                 events.lock().expect("events lock").is_empty(),
@@ -2392,7 +2696,7 @@ mod tests {
                 events[0]
             );
             assert!(
-                events[0].contains("bytes_total=1750000"),
+                events[0].contains("bytes_total=1750400"),
                 "the line must carry the cumulative bytes: {}",
                 events[0]
             );
@@ -2421,8 +2725,10 @@ mod tests {
         // Control: the ACK-only flow never promotes.
         let mut table = AdaptiveFlowTable::new();
         let mut pins = Vec::new();
+        let ack_reply = udp_reply_packet([93, 184, 216, 34], 51000, 100);
         for now_ms in [0u64, 500, 1_000, 1_500, 2_000, 2_500] {
             pins.push(table.pin_for_packet(&engine, &outbound, 3, 0, &signals, now_ms));
+            table.note_inbound(&ack_reply, now_ms + 10);
         }
         assert!(
             pins.iter().all(|pin| !pin.duplicate),
@@ -2643,13 +2949,7 @@ mod tests {
         signals[0] = signal_recent(Some(90), Some(20), Some(0.01), Some(0.04));
         let mut flow = AdaptiveFlow::new(&signals, 0, None);
         for (now_ms, bytes) in [(1_000u64, 1_000u64), (2_000, 2_000), (6_000, 3_000)] {
-            let d = flow.decide(
-                &FlowObservation {
-                    bytes_total: bytes,
-                },
-                &signals,
-                now_ms,
-            );
+            let d = flow.decide(&FlowObservation { bytes_total: bytes }, &signals, now_ms);
             assert_eq!(d, AdaptiveDecision::Stay, "4% recent loss must stay single");
         }
         assert_eq!(flow.strategy, Strategy::Single(0));
@@ -2659,13 +2959,7 @@ mod tests {
         let signals = three_good_signals();
         let mut flow = AdaptiveFlow::new(&signals, 0, None);
         for now_ms in [1_000u64, 2_000] {
-            let d = flow.decide(
-                &FlowObservation {
-                    bytes_total: 1_000,
-                },
-                &signals,
-                now_ms,
-            );
+            let d = flow.decide(&FlowObservation { bytes_total: 1_000 }, &signals, now_ms);
             assert_eq!(d, AdaptiveDecision::Stay);
         }
         assert_eq!(flow.strategy, Strategy::Single(0));
@@ -2705,32 +2999,14 @@ mod tests {
         // Below OFF (0.5%): the clock starts at t = 30000.
         let mut recovered = lossy_leg_signals();
         recovered[0] = signal_recent(Some(90), Some(20), Some(0.01), Some(0.005));
-        let d = flow.decide(
-            &FlowObservation {
-                bytes_total: 6_000,
-            },
-            &recovered,
-            30_000,
-        );
+        let d = flow.decide(&FlowObservation { bytes_total: 6_000 }, &recovered, 30_000);
         assert_eq!(d, AdaptiveDecision::Stay);
         // 29.999 s below OFF: not yet.
-        let d = flow.decide(
-            &FlowObservation {
-                bytes_total: 7_000,
-            },
-            &recovered,
-            59_999,
-        );
+        let d = flow.decide(&FlowObservation { bytes_total: 7_000 }, &recovered, 59_999);
         assert_eq!(d, AdaptiveDecision::Stay);
         // Exactly 30 s below OFF: exit — and home, not to the
         // duplicate target. This is a recovery, not a move.
-        let d = flow.decide(
-            &FlowObservation {
-                bytes_total: 8_000,
-            },
-            &recovered,
-            60_000,
-        );
+        let d = flow.decide(&FlowObservation { bytes_total: 8_000 }, &recovered, 60_000);
         assert_eq!(
             d,
             AdaptiveDecision::MoveTo(0),
@@ -2755,31 +3031,13 @@ mod tests {
         // flow never exits.
         let mut recovered = lossy_leg_signals();
         recovered[0] = signal_recent(Some(90), Some(20), Some(0.01), Some(0.005));
-        let d = flow.decide(
-            &FlowObservation {
-                bytes_total: 3_000,
-            },
-            &recovered,
-            10_000,
-        );
+        let d = flow.decide(&FlowObservation { bytes_total: 3_000 }, &recovered, 10_000);
         assert_eq!(d, AdaptiveDecision::Stay);
         let d = flow.decide(&FlowObservation { bytes_total: 4_000 }, &signals, 20_000);
         assert_eq!(d, AdaptiveDecision::Stay);
-        let d = flow.decide(
-            &FlowObservation {
-                bytes_total: 5_000,
-            },
-            &recovered,
-            30_000,
-        );
+        let d = flow.decide(&FlowObservation { bytes_total: 5_000 }, &recovered, 30_000);
         assert_eq!(d, AdaptiveDecision::Stay);
-        let d = flow.decide(
-            &FlowObservation {
-                bytes_total: 6_000,
-            },
-            &recovered,
-            55_000,
-        );
+        let d = flow.decide(&FlowObservation { bytes_total: 6_000 }, &recovered, 55_000);
         assert_eq!(
             d,
             AdaptiveDecision::Stay,
@@ -2790,13 +3048,7 @@ mod tests {
             Strategy::DuplicatingWhileDegraded { from: 0, to: 1 }
         );
         // 30 s sustained from the restart (t = 30000): exit home.
-        let d = flow.decide(
-            &FlowObservation {
-                bytes_total: 7_000,
-            },
-            &recovered,
-            60_000,
-        );
+        let d = flow.decide(&FlowObservation { bytes_total: 7_000 }, &recovered, 60_000);
         assert_eq!(d, AdaptiveDecision::MoveTo(0));
         assert_eq!(flow.strategy, Strategy::Single(0));
 
@@ -2816,7 +3068,13 @@ mod tests {
             AdaptiveDecision::Stay,
             "the first decide past the window only counts (one of two)"
         );
-        let d = flow.decide(&FlowObservation { bytes_total: 10_000 }, &signals, 70_000);
+        let d = flow.decide(
+            &FlowObservation {
+                bytes_total: 10_000,
+            },
+            &signals,
+            70_000,
+        );
         assert_eq!(
             d,
             AdaptiveDecision::DuplicateWhileDegraded { legs: vec![0, 1] },
@@ -2830,13 +3088,7 @@ mod tests {
         let signals = vec![signal_recent(Some(90), Some(20), Some(0.01), Some(0.06))];
         let mut flow = AdaptiveFlow::new(&signals, 0, None);
         for now_ms in [1_000u64, 2_000, 6_000] {
-            let d = flow.decide(
-                &FlowObservation {
-                    bytes_total: 1_000,
-                },
-                &signals,
-                now_ms,
-            );
+            let d = flow.decide(&FlowObservation { bytes_total: 1_000 }, &signals, now_ms);
             assert_eq!(d, AdaptiveDecision::Stay);
         }
         assert_eq!(flow.strategy, Strategy::Single(0));
@@ -2853,13 +3105,7 @@ mod tests {
         ];
         let mut flow = AdaptiveFlow::new(&signals, 0, None);
         for now_ms in [1_000u64, 2_000, 3_000] {
-            let d = flow.decide(
-                &FlowObservation {
-                    bytes_total: 1_000,
-                },
-                &signals,
-                now_ms,
-            );
+            let d = flow.decide(&FlowObservation { bytes_total: 1_000 }, &signals, now_ms);
             assert_eq!(d, AdaptiveDecision::Stay);
         }
         assert_eq!(flow.strategy, Strategy::Single(0));
@@ -2868,13 +3114,7 @@ mod tests {
         // enters at once.
         let mut recovered = signals.clone();
         recovered[1] = signal_recent(Some(80), Some(40), Some(0.02), Some(0.01));
-        let d = flow.decide(
-            &FlowObservation {
-                bytes_total: 2_000,
-            },
-            &recovered,
-            4_000,
-        );
+        let d = flow.decide(&FlowObservation { bytes_total: 2_000 }, &recovered, 4_000);
         assert_eq!(
             d,
             AdaptiveDecision::DuplicateWhileDegraded { legs: vec![0, 1] },
@@ -2893,13 +3133,7 @@ mod tests {
         let mut flow = AdaptiveFlow::new(&signals, 0, None);
         assert_eq!(flow.strategy, Strategy::Single(0));
         for now_ms in [1_000u64, 2_000] {
-            let d = flow.decide(
-                &FlowObservation {
-                    bytes_total: 1_000,
-                },
-                &signals,
-                now_ms,
-            );
+            let d = flow.decide(&FlowObservation { bytes_total: 1_000 }, &signals, now_ms);
             assert_eq!(
                 d,
                 AdaptiveDecision::Stay,
@@ -2918,13 +3152,7 @@ mod tests {
             signal_recent(Some(50), Some(120), Some(0.05), Some(0.08)),
         ];
         for now_ms in [1_000u64, 2_000, 3_000] {
-            let d = flow.decide(
-                &FlowObservation {
-                    bytes_total: 1_000,
-                },
-                &signals,
-                now_ms,
-            );
+            let d = flow.decide(&FlowObservation { bytes_total: 1_000 }, &signals, now_ms);
             assert_eq!(
                 d,
                 AdaptiveDecision::Stay,
@@ -2945,13 +3173,7 @@ mod tests {
         ];
         let mut flow = AdaptiveFlow::new(&signals, 0, None);
         for now_ms in [1_000u64, 2_000, 3_000] {
-            let d = flow.decide(
-                &FlowObservation {
-                    bytes_total: 1_000,
-                },
-                &signals,
-                now_ms,
-            );
+            let d = flow.decide(&FlowObservation { bytes_total: 1_000 }, &signals, now_ms);
             assert_eq!(
                 d,
                 AdaptiveDecision::Stay,
@@ -2969,13 +3191,7 @@ mod tests {
         ];
         let mut flow = AdaptiveFlow::new(&signals, 0, None);
         for now_ms in [1_000u64, 2_000] {
-            let d = flow.decide(
-                &FlowObservation {
-                    bytes_total: 1_000,
-                },
-                &signals,
-                now_ms,
-            );
+            let d = flow.decide(&FlowObservation { bytes_total: 1_000 }, &signals, now_ms);
             assert_eq!(
                 d,
                 AdaptiveDecision::Stay,
@@ -3013,13 +3229,7 @@ mod tests {
         ];
         let mut flow = AdaptiveFlow::new(&signals, 0, None);
         for now_ms in [1_000u64, 2_000] {
-            let d = flow.decide(
-                &FlowObservation {
-                    bytes_total: 1_000,
-                },
-                &signals,
-                now_ms,
-            );
+            let d = flow.decide(&FlowObservation { bytes_total: 1_000 }, &signals, now_ms);
             assert_eq!(
                 d,
                 AdaptiveDecision::Stay,
@@ -3090,13 +3300,11 @@ mod tests {
         let pin = table.pin_for_packet(&engine, &packet, 3, 0, &signals, 1_000);
         assert_eq!(pin.candidates, vec![0, 1, 2]);
         assert!(!pin.duplicate);
+        table.note_inbound(&udp_reply_packet([93, 184, 216, 34], 51000, 100), 1_010);
         // Second: enters sustained duplication — two legs, fan-out.
         let pin = table.pin_for_packet(&engine, &packet, 3, 0, &signals, 2_000);
         assert_eq!(pin.candidates, vec![0, 1]);
-        assert!(
-            pin.duplicate,
-            "the lossy leg must duplicate, got {pin:?}"
-        );
+        assert!(pin.duplicate, "the lossy leg must duplicate, got {pin:?}");
         // Still lossy: keeps duplicating.
         let pin = table.pin_for_packet(&engine, &packet, 3, 0, &signals, 5_000);
         assert_eq!(pin.candidates, vec![0, 1]);
@@ -3108,10 +3316,7 @@ mod tests {
         recovered[0] = signal_recent(Some(90), Some(20), Some(0.01), Some(0.005));
         let pin = table.pin_for_packet(&engine, &packet, 3, 0, &recovered, 10_000);
         assert_eq!(pin.candidates, vec![0, 1]);
-        assert!(
-            pin.duplicate,
-            "recovery under 30 s must keep duplicating"
-        );
+        assert!(pin.duplicate, "recovery under 30 s must keep duplicating");
         // t = 40000: exactly 30 s below OFF — back home, single
         // send on leg 0 with the other legs as failover.
         let pin = table.pin_for_packet(&engine, &packet, 3, 0, &recovered, 40_000);
@@ -3271,6 +3476,9 @@ mod tests {
                     flow,
                     bytes_total: 0,
                     last_seen_ms: 0,
+                    unanswered_since_ms: None,
+                    unanswered_outbound_pkts: 0,
+                    last_inbound_ms: None,
                 },
             );
         }
@@ -3287,5 +3495,184 @@ mod tests {
             }
         );
         assert_eq!(table.flows[&5].flow.strategy, Strategy::Single(1));
+    }
+
+    // ---- 4.143 stall duplication ----
+
+    fn stall_ctx(since: u64, pkts: u32, last_inbound: Option<u64>) -> AdaptiveContext {
+        AdaptiveContext {
+            unanswered_since_ms: Some(since),
+            unanswered_outbound_pkts: pkts,
+            last_inbound_ms: last_inbound,
+        }
+    }
+
+    #[test]
+    fn stall_triggers_duplication_then_progress_returns_home() {
+        let signals = three_good_signals();
+        let mut flow = AdaptiveFlow::new(&signals, 0, None);
+        let obs = FlowObservation {
+            bytes_total: 10_000,
+        };
+        // Unanswered 399 ms: not yet.
+        assert_eq!(
+            flow.decide_ex(&obs, &signals, 399, &stall_ctx(0, 2, None)),
+            AdaptiveDecision::Stay
+        );
+        // 400 ms, 2 outbound: duplicate onto leg 1.
+        assert_eq!(
+            flow.decide_ex(&obs, &signals, 400, &stall_ctx(0, 2, None)),
+            AdaptiveDecision::DuplicateWhileStalled { legs: vec![0, 1] }
+        );
+        // Still no progress: stay duplicating, no re-entry.
+        assert_eq!(
+            flow.decide_ex(&obs, &signals, 900, &stall_ctx(0, 5, None)),
+            AdaptiveDecision::Stay
+        );
+        // Inbound progress at 1000: return home.
+        assert_eq!(
+            flow.decide_ex(&obs, &signals, 1_100, &stall_ctx(1_050, 1, Some(1_000))),
+            AdaptiveDecision::MoveTo(0)
+        );
+        assert_eq!(flow.strategy, Strategy::Single(0));
+    }
+
+    #[test]
+    fn stall_needs_two_unanswered_and_idle_never_triggers() {
+        let signals = three_good_signals();
+        let mut flow = AdaptiveFlow::new(&signals, 0, None);
+        let obs = FlowObservation { bytes_total: 1_000 };
+        // One packet unanswered for ages: a request in flight.
+        assert_eq!(
+            flow.decide_ex(&obs, &signals, 60_000, &stall_ctx(0, 1, None)),
+            AdaptiveDecision::Stay
+        );
+        // Idle: no unanswered outbound at all.
+        assert_eq!(
+            flow.decide_ex(&obs, &signals, 60_000, &AdaptiveContext::default()),
+            AdaptiveDecision::Stay
+        );
+        assert_eq!(flow.strategy, Strategy::Single(0));
+    }
+
+    #[test]
+    fn stall_cooldown_prevents_flap_and_repeated_episodes_settle_on_target() {
+        let signals = three_good_signals();
+        let mut flow = AdaptiveFlow::new(&signals, 0, None);
+        let obs = FlowObservation {
+            bytes_total: 10_000,
+        };
+        let mut t = 0u64;
+        for episode in 1..=3 {
+            let d = flow.decide_ex(&obs, &signals, t + 400, &stall_ctx(t, 2, None));
+            assert_eq!(
+                d,
+                AdaptiveDecision::DuplicateWhileStalled { legs: vec![0, 1] },
+                "episode {episode}"
+            );
+            // Progress 100 ms later.
+            let end = t + 500;
+            let d = flow.decide_ex(&obs, &signals, end + 50, &stall_ctx(end, 1, Some(end)));
+            if episode < 3 {
+                assert_eq!(
+                    d,
+                    AdaptiveDecision::MoveTo(0),
+                    "episode {episode} returns home"
+                );
+                // Immediate re-stall inside cooldown: no duplication.
+                assert_eq!(
+                    flow.decide_ex(
+                        &obs,
+                        &signals,
+                        end + 1_000,
+                        &stall_ctx(end + 500, 3, Some(end))
+                    ),
+                    AdaptiveDecision::Stay,
+                    "cooldown must block episode {} flap",
+                    episode + 1
+                );
+            } else {
+                assert_eq!(
+                    d,
+                    AdaptiveDecision::MoveTo(1),
+                    "third episode settles on target"
+                );
+            }
+            t = end + STALL_DUP_COOLDOWN_MS + 1_000;
+        }
+        assert_eq!(flow.strategy, Strategy::Single(1));
+    }
+
+    #[test]
+    fn stall_max_duration_settles_on_target_without_progress() {
+        let signals = three_good_signals();
+        let mut flow = AdaptiveFlow::new(&signals, 0, None);
+        let obs = FlowObservation {
+            bytes_total: 10_000,
+        };
+        assert_eq!(
+            flow.decide_ex(&obs, &signals, 400, &stall_ctx(0, 2, None)),
+            AdaptiveDecision::DuplicateWhileStalled { legs: vec![0, 1] }
+        );
+        assert_eq!(
+            flow.decide_ex(
+                &obs,
+                &signals,
+                400 + STALL_DUP_MAX_MS,
+                &stall_ctx(0, 9, None)
+            ),
+            AdaptiveDecision::MoveTo(1)
+        );
+        assert_eq!(flow.strategy, Strategy::Single(1));
+    }
+
+    #[test]
+    fn stall_untouched_for_pinned_and_spread_flows() {
+        let signals = three_good_signals();
+        let obs = FlowObservation {
+            bytes_total: 10_000,
+        };
+        let mut pinned = AdaptiveFlow::new(&signals, 0, Some(TrafficMode::BestTransport));
+        assert_eq!(
+            pinned.decide_ex(&obs, &signals, 10_000, &stall_ctx(0, 5, None)),
+            AdaptiveDecision::Pinned
+        );
+        let mut spread = AdaptiveFlow::new(&signals, 0, None);
+        spread.strategy = Strategy::Spread(vec![0, 1]);
+        assert_eq!(
+            spread.decide_ex(&obs, &signals, 10_000, &stall_ctx(0, 5, None)),
+            AdaptiveDecision::Stay
+        );
+        assert_eq!(spread.strategy, Strategy::Spread(vec![0, 1]));
+    }
+
+    #[test]
+    fn stall_target_may_be_idle_grade99_leg_but_not_paused_or_known_bad() {
+        // Midnight shape: Wi-Fi home, cellular idle grade 99 with
+        // unmeasured loss — the escape leg.
+        let signals = vec![
+            signal(Some(90), Some(20), Some(0.0)),
+            signal(Some(99), Some(160), None),
+        ];
+        let mut flow = AdaptiveFlow::new(&signals, 0, None);
+        flow.strategy = Strategy::Single(0);
+        let obs = FlowObservation {
+            bytes_total: 10_000,
+        };
+        assert_eq!(
+            flow.decide_ex(&obs, &signals, 400, &stall_ctx(0, 2, None)),
+            AdaptiveDecision::DuplicateWhileStalled { legs: vec![0, 1] }
+        );
+        // Paused alternative: no duplication.
+        let signals = vec![
+            signal(Some(90), Some(20), Some(0.0)),
+            signal_paused(Some(80), Some(160), Some(0.0), Some(0.0)),
+        ];
+        let mut flow = AdaptiveFlow::new(&signals, 0, None);
+        flow.strategy = Strategy::Single(0);
+        assert_eq!(
+            flow.decide_ex(&obs, &signals, 400, &stall_ctx(0, 2, None)),
+            AdaptiveDecision::Stay
+        );
     }
 }
